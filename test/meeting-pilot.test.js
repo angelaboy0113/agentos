@@ -98,7 +98,7 @@ test('a new member joins once, resumes recorded pages on restart and publishes o
   const input = {...event,content:'记录会议 123 456 789'};
   assert.equal(await pilot.handle({...input,agent_profile:'other'},{agent,content:input.content}),null);
   const receive = () => handleLarkCliEvent(context,input);
-  const requests = await Promise.all([receive(),handleLarkCliEvent(context,{...input,content:'会议号：123 456 789'})]);
+  const requests = await Promise.all([receive(),handleLarkCliEvent(context,{...input,message_type:'post',content:'会议号123 456 789'})]);
   assert.deepEqual(requests.map(x => x.meetingPilot).sort(),['accepted','duplicate']);
   await Promise.all(pilot.inFlight.values());
   assert.equal(joins,1);
@@ -170,12 +170,16 @@ test('host AI summary wait survives retries and document failure sends Word priv
 test('Feishu adapter checks a current internal participant before join and rejects foreign document access', async () => {
   const requests = [];
   let participant = inMeeting.participants[0];
+  const pastId = '1234567890122';
   let members = [];
   let xml = '';
   const transport = createMeetingTransport({config:{feishu:{}}},settings,async (args, options) => {
     requests.push(args.slice(0,3));
     const [module,action,route] = args;
-    if (module === 'api' && route.endsWith('/list_by_no')) return {data:{meeting_briefs:[inMeeting]}};
+    if (module === 'api' && route.endsWith('/list_by_no')) return {data:{meeting_briefs:[
+      {id:pastId,meeting_no:number}, {id:meetingId,meeting_no:number},
+    ]}};
+    if (module === 'api' && route.endsWith('/'+pastId)) return {data:{meeting:{...inMeeting,id:pastId,status:3}}};
     if (module === 'api' && route.endsWith('/'+meetingId)) return {data:{meeting:{...inMeeting,participants:[participant]}}};
     if (module === 'api' && action === 'POST') return {data:{document:{document_id:'token'}}};
     if (module === 'api' && route.endsWith('/raw_content')) return {data:{content:xml.replace(/<[^>]+>/g,' ')}};

@@ -196,7 +196,7 @@ export class MeetingPilot {
 
   async handle(event, {agent, content}) {
     if (event.chat_type !== 'group' || event.sender_type !== 'user' || event.chat_id !== this.settings.chatId
-      || !['text', undefined].includes(event.message_type) || event.agent_profile !== this.settings.profile
+      || !['text', 'post', undefined].includes(event.message_type) || event.agent_profile !== this.settings.profile
       || agent?.profile !== this.settings.profile || !agent.systemAssistant || !agent.appId
       || resolveProjectId(this.context.projects,event.chat_id,event.agent_profile) !== this.settings.projectId
       || !/^ou_[A-Za-z0-9]+$/.test(event.sender_id ?? '') || !event.message_id) return null;

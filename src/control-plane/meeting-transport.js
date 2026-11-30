@@ -46,11 +46,17 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
         meeting_no:number, start_time:String(end - 90*24*60*60 + 1), end_time:String(end), page_size:100,
       });
       if (!Array.isArray(data?.meeting_briefs) || data.has_more) throw meetingError('meeting_lookup_unavailable');
-      const candidates = data.meeting_briefs.filter(item => item.meeting_no === number && item.status === 2);
-      if (candidates.length === 0) return null;
-      if (candidates.length !== 1 || !/^\d+$/.test(candidates[0].id)) throw meetingError('meeting_lookup_unavailable');
-      const meeting = await details(candidates[0].id);
-      if (meeting.meeting_no !== number || meeting.status !== 2) return null;
+      // Feishu's meeting-number lists can omit status, even for ongoing meetings.
+      const running = [];
+      const candidates = data.meeting_briefs.filter(item => item.meeting_no === number);
+      for (const id of new Set(candidates.map(item => item.id))) {
+        if (!/^\d+$/.test(id ?? '')) throw meetingError('meeting_lookup_unavailable');
+        const meeting = await details(id);
+        if (meeting.meeting_no === number && meeting.status === 2) running.push(meeting);
+      }
+      if (running.length === 0) return null;
+      if (running.length !== 1) throw meetingError('meeting_lookup_unavailable');
+      const [meeting] = running;
       if (!(meeting.participants ?? []).some(item => item.id === sender && item.user_type === 1
         && item.status === 2 && item.is_external === false)) throw meetingError('meeting_requester_unverified');
       return meeting;
