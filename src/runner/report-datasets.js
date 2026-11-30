@@ -42,12 +42,26 @@ export class ReportDatasets {
   for(let offset=0;offset<=this.maxRows;){
    await this.check();const size=Math.min(batch,this.maxRows-offset+1);
    const keyset=statement.cursor,cursorParams=[];
-   const after=keyset&&cursor?keyset.expressions.map((expression,i)=>'('+[...keyset.expressions.slice(0,i).map((previous,j)=>{cursorParams.push(cursor[j]);return previous+' = ?';}),(()=>{cursorParams.push(cursor[i]);return expression+' > ?';})()].join(' AND ')+')').join(' OR '):null;
+   const bindCursor=index=>{
+    cursorParams.push(cursor[index]);
+    return keyset.exactIntegers?.[index]?'CAST(? AS DECIMAL(65,0))':'?';
+   };
+   const after=keyset&&cursor?keyset.expressions.map((expression,i)=>{
+    const equal=keyset.expressions.slice(0,i).map((previous,j)=>previous+' = '+bindCursor(j));
+    return '(' + [...equal,expression+' > '+bindCursor(i)].join(' AND ') + ')';
+   }).join(' OR '):null;
    const marker=statement.sql.includes(' GROUP BY ')?' GROUP BY ':' ORDER BY ';
    const sql=after?statement.sql.replace(marker,` AND (${after})${marker}`):statement.sql;
    let page;try{[page]=await execute({sql:`${sql} LIMIT ${size}${keyset?'':` OFFSET ${offset}`}`},[...statement.params,...cursorParams]);}catch(error){if(error.code==='REMOTE_PAGE_TOO_LARGE'&&batch>1){batch=Math.max(1,Math.floor(batch/2));continue;}throw error;}
    await this.check();pages++;if(!Array.isArray(page)||page.length>size)throw new ReportInputError('报表分页返回异常');
+   let next=cursor;
    for(const row of page){
+    if(keyset){
+     const key=keyset.columns.map(column=>row[column]);
+     if(key.some(value=>value===null||value===undefined)||next?.every((value,index)=>String(value)===String(key[index])))
+      throw new ReportInputError('游标主键为空或分页边界出现重复；本次结果不能作为完整数据集，请核验后重读');
+     next=key;
+    }
     if(rows.length===this.maxRows)break;
     const clean=Object.fromEntries(statement.columns.map(c=>{const v=statement.jsonColumns?.includes(c)&&row[c]!==null?mysqlJsonText(row[c]):row[c];if(v!==null&&!['string','number','bigint'].includes(typeof v))throw new ReportInputError(`报表含不支持的字段值：列${c}，类型${v instanceof Date?'Date':Array.isArray(v)?'array':typeof v}；日期应由驱动dateStrings保留原值，结构化字段须先核实类型，不可猜值或删列`);if(typeof v==='number'&&!Number.isSafeInteger(v))throw new ReportInputError('报表数值未以精确字符串返回，停止导出');return [c,v===null?null:this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),String(v))];}));
     if(statement.rowKey)clean[statement.rowKey.column]=hash(statement.rowKey.fields.map(c=>clean[c]));
@@ -57,7 +71,7 @@ export class ReportDatasets {
    if(page.length<size){complete=true;break;}
    if(page.length>this.maxRows-offset)break;
    offset+=page.length;
-   if(keyset&&page.length){const next=keyset.columns.map(k=>page.at(-1)[k]);if(next.some(v=>v===null||v===undefined)||JSON.stringify(next)===JSON.stringify(cursor))throw new ReportInputError('游标主键为空或没有前进；保留已有证据，不能跳行或改用抽样');cursor=next;}
+   if(keyset&&page.length)cursor=next;
    if(statement.batchSize&&page.length){const average=Buffer.byteLength(JSON.stringify(page))/page.length;batch=Math.max(1,Math.min(statement.cursor?5000:500,Math.floor(2000000/Math.max(1,average*1.5))));}
   }
   await progress('collected');

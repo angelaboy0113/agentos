@@ -101,6 +101,13 @@ export function questionView(state, questionId, projects = {}) {
   const prdAnswerVersion = prdFormVersion(q, job);
   const prdClarification = Boolean(prdAnswerVersion && (q.prd.intake || needsPrdAnswer(job)));
   const prdDeliveryComplete = prdDelivered(q, job);
+  const sequence = useJob && q.sequenceDocument?.jobId===job.id
+    && q.sequenceDocument.generation===q.generation ? q.sequenceDocument : null;
+  if (sequence?.phase==='delivered') card.body.elements.push({tag:'markdown',content:`[打开飞书时序图（提问者可读）](${sequence.url})`});
+  if (sequence?.phase==='failed') {
+    if(card.header.template==='green')card.header.template='orange';
+    card.body.elements.push({tag:'markdown',content:'飞书时序图尚未完成发布或权限核验，已保留分析结果。'});
+  }
   if (q.prd) {
     const d = q.prd.delivery;
     card.header.subtitle.content = `${q.id} · PRD 需求工作台${prdDeliveryComplete ? ' · 飞书评审稿已送达' : ''}`;
@@ -184,7 +191,7 @@ export function questionView(state, questionId, projects = {}) {
 // Fence a snapshot against incoming replies, transitions and result changes between read and publish.
 function sourceVersion(state, id) {
   const q = state.questions[id];
-  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, q.prd?.delivery?.updatedAt, q.prd?.intake,
+  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, q.prd?.delivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
     // Heartbeats/progress may arrive during name lookup. They must not starve
     // publication; question rounds, status and accepted results still fence it.
     state.jobs.filter((j) => j.questionId === id).map((j) => [j.id, j.status, j.stage, j.nextJobId, jobActionVersion(j), j.result]),

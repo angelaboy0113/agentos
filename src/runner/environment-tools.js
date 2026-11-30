@@ -23,6 +23,7 @@ import { databaseEndpoints, schedulerConfiguration,configurationValues } from '.
 const secretName = /password|passwd|secret|token|credential|private.?key|身份证|手机号|银行卡/i;
 const ident = x => typeof x === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(x);
 const numericTypes = new Set(['tinyint','smallint','mediumint','int','integer','bigint','decimal','numeric','float','double','real']);
+const integerTypes = new Set(['tinyint','smallint','mediumint','int','integer','bigint']);
 function safeStructured(value,depth=0,seen=new WeakSet()){
  if(value===null||value===undefined)return null;
  if(['string','number','boolean'].includes(typeof value))return value;
@@ -207,7 +208,13 @@ export function groupedDatasetStatement(args,tables,types,q,valueSets=new Map(),
    if((args.join?.type??'inner')==='inner'&&leftPk?.length===1&&leftPk[0]===args.join.leftColumn&&groupNames.includes(args.join.rightColumn))keys=[args.join.rightColumn,...keys.filter(k=>k!==args.join.rightColumn)];
    else if((args.join?.type??'inner')==='left')keys=[];
   }
-  if(keys.length)cursor={columns:keys,expressions:keys.map(k=>alias+'`'+k+'`')};
+  const keyTypes=keys.map(k=>types.get(owner)?.get(k));
+  // MySQL can compare BIGINT to a string bind as DOUBLE. Cast the parameter
+  // rather than the indexed column, preserving signed and unsigned integers.
+  if(keys.length && !keyTypes.some(type=>numericTypes.has(type)&&!integerTypes.has(type))){
+   cursor={columns:keys,expressions:keys.map(k=>alias+'`'+k+'`')};
+   if(keyTypes.some(type=>integerTypes.has(type)))cursor.exactIntegers=keyTypes.map(type=>integerTypes.has(type));
+  }
  }
  const singleton=cursor&&(!linked||(owner===args.rightTable&&(args.join?.type??'inner')==='inner'&&primaryKeys.get(args.leftTable)?.length===1&&primaryKeys.get(args.leftTable)[0]===args.join.leftColumn));
  const rawProjection=singleton&&args.aggregates.every(a=>a.op==='count'&&(a.column==null||a.column===pk[0]&&(!linked||a.table===owner)));

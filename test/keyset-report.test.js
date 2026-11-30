@@ -23,6 +23,24 @@ test('wide singleton records order only by verified primary cursor; nonunique gr
  const fast=groupedDatasetStatement(args,tables,types,q,new Map(),new Map([['events',['ID']]]));assert.match(fast.sql,/ORDER BY `ID`$/);assert.doesNotMatch(fast.sql,/GROUP BY/);assert.deepEqual(fast.columns,['ID','object','amount','note','records']);
  const grouped=groupedDatasetStatement({...args,groupColumns:['object','amount','note']},tables,types,q,new Map(),new Map([['events',['ID']]]));assert.equal(grouped.cursor,undefined);assert.match(grouped.sql,/GROUP BY `object`, `amount`, `note` ORDER BY `object`, `amount`, `note`$/);
 });
+test('BIGINT keyset parameters retain precision and repeated boundary rows cannot be saved as complete', async () => {
+ const tables=new Map([['roles',['id']]]),types=new Map([['roles',new Map([['id','bigint']])]]);
+ const query=groupedDatasetStatement({table:'roles',groupColumns:['id'],aggregates:[{op:'count',as:'n'}]},
+  tables,types,{tables:['*']},new Map(),new Map([['roles',['id']]]));
+ assert.deepEqual(query.cursor.exactIntegers,[true]);
+ const ids=['1876553489913942017','1876553489913942018','1876553489913942019'];
+ for(const duplicate of [false,true]){
+  const dataset=new ReportDatasets({maxRows:'all'});let call=0;
+  const pending=dataset.collect({...query,batchSize:1},async({sql},params)=>{
+   if(call++===0)return [[{id:ids[0],n:'1'}]];
+   assert.match(sql,/`id` > CAST\(\? AS DECIMAL\(65,0\)\)/);
+   assert.deepEqual(params,[ids[0]]);
+   return [[...ids.slice(duplicate?0:1).map(id=>({id,n:'1'}))]];
+  });
+  if(duplicate)await assert.rejects(pending,/分页边界出现重复/);
+  else assert.deepEqual((await pending).preview.map(row=>row.id),ids);
+ }
+});
 test('collection progress reports row and page counts without exposing values or claiming saved completion',async()=>{
  const progress=[],d=new ReportDatasets({maxRows:'all',onProgress:p=>progress.push(p)}),rows=Array.from({length:1201},(_,i)=>({id:String(i),amount:'0.10'}));let offset=0;
  const out=await d.collect({sql:'SELECT id,amount FROM events ORDER BY id',params:[],columns:['id','amount'],batchSize:500},async({sql})=>{const size=Number(sql.match(/LIMIT (\d+)/)[1]),page=rows.slice(offset,offset+size);offset+=page.length;return [page];});assert.equal(out.complete,true);assert.equal(out.rowCount,1201);assert.equal(progress[0].phase,'starting');assert.equal(progress.at(-1).phase,'collected');assert.equal(progress.at(-1).rows,1201);assert.ok(progress.at(-1).pages>=2);assert.doesNotMatch(JSON.stringify(progress),/amount|0\.10/);

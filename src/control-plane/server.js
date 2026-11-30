@@ -31,6 +31,7 @@ import {WebsiteEvidenceDelivery,savePrdDesignReference} from './website-evidence
 import {BrowserInputError} from '../shared/browser-tool-input.js';
 import {recoverWebsiteToolLogin} from './website-credentials.js';
 import {ReportDelivery} from './report-delivery.js';
+import {SequenceDocumentDelivery} from './sequence-document.js';
 import {validateReportFiles} from '../shared/report-files.js';
 import { TeamKnowledgeService } from './team-knowledge.js';
 import { queryRejection } from '../shared/query-repair.js';
@@ -129,6 +130,9 @@ export async function createControlPlane(overrides = {}) {
   context.conversations = conversations;
   context.prd = new PrdWorkspace(context, overrides.prdSettings ?? await loadPrdWorkspace(config), overrides.prdDependencies);
   const meetingSettings = await loadMeetingPilot(config);
+  const sequenceOrigin=process.env.AGENTOS_SEQUENCE_DOCUMENT_ORIGIN??meetingSettings?.documentOrigin;
+  if(config.feishu.transport==='lark-cli'&&sequenceOrigin)
+    context.sequenceDocuments=new SequenceDocumentDelivery(context,sequenceOrigin,publishQuestion);
   if (meetingSettings) {
     if (!context.prd.chatIds.has(meetingSettings.chatId)) throw Error('Meeting pilot requires an existing PRD group');
     const pilots = new Map(meetingSettingsForAssistants(context, meetingSettings)
@@ -169,6 +173,7 @@ export async function createControlPlane(overrides = {}) {
     context.prd.resumeDraftImports().catch(() => console.error('[prd] Draft intake recovery failed'));
     context.prd.refreshOpenForms().catch(() => console.error('[prd] Card form refresh failed'));
     context.reports.recover().catch(()=>console.error('[report] recovery unavailable'));
+    context.sequenceDocuments?.recover().catch(()=>console.error('[sequence-document] recovery unavailable'));
     repairStaleTerminalQuestionCards(context).catch((error) => console.error('[card-repair]', error.message));
     context.knowledge.recover().catch(() => console.error('[knowledge] recovery unavailable'));
     conversations.start().catch((error) => console.error('[conversation-start]', error.message));
@@ -843,7 +848,10 @@ export async function notifyJobEvent(context, { job, event }) {
   if(['completed','failed','cancelled'].includes(event.type))void context.retention?.collectSnapshots?.().catch(()=>{});
   if (!job.chatId && !job.replyToMessageId) return;
   if (job.prd && ['completed','failed'].includes(event.type)) await context.prd?.onCompleted(await context.store.getJob(job.id));
-  if(event.type==='completed'&&!job.prd)await context.reports?.enqueue(await context.store.getJob(job.id));
+  if(event.type==='completed'&&!job.prd){
+    await context.reports?.enqueue(await context.store.getJob(job.id));
+    await context.sequenceDocuments?.start(job.id);
+  }
   if (context.cards?.enabled) {
     if (!['queued', 'started', 'completed', 'failed', 'cancelled', 'cancel_requested', 'progress'].includes(event.type)) return;
     if (event.type === 'progress' && !['codex_waiting', 'codex_working', 'connection_retry', 'model_capacity_retry', 'verification', 'tool_activity', 'prd_prototype_revision', 'native_image_generation'].includes(event.phase)) return;
