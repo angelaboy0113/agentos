@@ -44,7 +44,8 @@ export function meetingSettingsForAssistants(context, settings) {
       && (!agent.allowedChatIds || agent.allowedChatIds.includes(settings.chatId)))
     .flatMap(({profile}) => {
       const projectId = context.projects.chatProfileProjectMap?.[settings.chatId]?.[profile];
-      return projectId ? [{chatId:settings.chatId, documentOrigin:settings.documentOrigin, profile, projectId}] : [];
+      return projectId ? [{chatId:settings.chatId, documentOrigin:settings.documentOrigin, profile, projectId,
+        attendeeDelivery:settings.attendeeDelivery}] : [];
     });
 }
 
@@ -75,7 +76,7 @@ const singleLine = value => typeof value === 'string' ? value.replace(/[\u0000-\
 function timestamp(value) {
   if (!value) return null;
   const numeric = Number(value);
-  if (numeric > 0) return numeric >= 1e12 ? numeric : numeric*1000;
+  if (Number.isFinite(numeric)) return numeric > 0 ? (numeric >= 1e12 ? numeric : numeric*1000) : null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
 }
@@ -178,6 +179,20 @@ export function validateSummary(summary, sentences) {
       decisionSentenceIds:decision ? decisionSentenceIds : []}];
   });
   return validated;
+}
+
+export function meetingDistributionAudience(meeting, session) {
+  if (meeting?.id !== session.meetingId || meeting.meeting_no !== session.number || meeting.status !== 3
+    || !Array.isArray(meeting.participants)) throw meetingError('meeting_attendance_unverified');
+  const attended = meeting.participants.filter(person => {
+    const joined = timestamp(person.first_join_time);
+    const started = timestamp(meeting.start_time) ?? session.meetingStart;
+    return person.user_type === 1 && [2,4].includes(person.status) && joined && joined >= started && joined <= session.endedAt;
+  });
+  const internal = new Set(attended.filter(p => p.is_external === false && /^ou_[A-Za-z0-9]+$/.test(p.id ?? '')).map(p=>p.id));
+  const external = new Set(attended.filter(p => p.is_external === true).map(p=>p.id));
+  const host = meeting.host_user?.id;
+  return {internal:[...internal], external:external.size, host:internal.has(host) ? host : null};
 }
 
 export class MeetingPilot {
@@ -450,7 +465,7 @@ export class MeetingPilot {
       let link;
       if (!item.minutesFileMode) {
         try {
-          link = await this.transport.document(item,title,sections,{type:'openid',id:item.senderId,perm:'view'},item.privateDoc,() => this.save(item));
+          link = await this.transport.document(item,title,sections,{type:'openid',id:item.senderId,perm:'view'},item.privateDoc,() => this.save(item),{styled:true});
         } catch {
           item.minutesFileMode = true;
           await this.save(item);
@@ -460,6 +475,9 @@ export class MeetingPilot {
       else await this.transport.direct(item,'会议纪要已整理：'+link,'memo');
       item.minutesSent = true;
       await this.save(item);
+    }
+    if (this.settings.attendeeDelivery !== false && item.endedAt && !item.incomplete && !item.minutesFileMode && item.privateDoc.token) {
+      await this.distributeMinutes(item);
     }
     const shareable = item.summary.shareableRequirements;
     if (shareable.length && !item.previewSent) {
@@ -477,6 +495,38 @@ export class MeetingPilot {
     delete item.extracts;
     delete item.sentences;
     item.phase = 'complete';
+  }
+
+  async distributeMinutes(item) {
+    const delivery = item.attendeeDelivery ??= {sent:{}};
+    if (delivery.complete) return;
+    const token = item.privateDoc.token;
+    const link = new URL('/docx/'+token,this.settings.documentOrigin).href;
+    if (!delivery.audience) {
+      delivery.audience = meetingDistributionAudience(await this.transport.details(item.meetingId),item);
+      await this.save(item);
+    }
+    const {internal,external,host} = delivery.audience;
+    const recipients = internal.filter(id => id !== item.senderId);
+    const permitted = await this.transport.shareMinutes(item,token,recipients);
+    for (const id of recipients) {
+      if (delivery.sent[id] || !permitted.has(id)) continue;
+      try {
+        delivery.sent[id] = await this.transport.direct(item,'本场会议纪要已整理：'+link,'attendee-'+hash(id).slice(0,16),id);
+      } catch { continue; }
+      await this.save(item);
+    }
+    const missed = recipients.filter(id=>!delivery.sent[id]);
+    if (missed.length) {
+      await this.transport.direct(item,'会议纪要还有 '+missed.length+' 位内部参会同事暂未送达。', 'attendee-fail');
+    }
+    if (external && host) {
+      await this.transport.direct(item,'本场有 '+external+' 位外部参会者，系统未向他们发送纪要。请你确认纪要内容和对外分享范围后，再按会议要求另行分享。','external-review',host);
+    } else if (external) {
+      await this.transport.direct(item,'本场有外部参会者，暂无法核验主持人的内部身份。请联系会议主持人确认可分享内容。','external-review');
+    }
+    delivery.complete = true;
+    await this.save(item);
   }
 
   async publish(item) {

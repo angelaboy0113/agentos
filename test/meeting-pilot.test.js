@@ -3,7 +3,8 @@ import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { MeetingPilot, meetingSettingsForAssistants } from '../src/control-plane/meeting-pilot.js';
+import { MeetingPilot, meetingDistributionAudience, meetingSettingsForAssistants } from '../src/control-plane/meeting-pilot.js';
+import { meetingMinutesLayout } from '../src/control-plane/meeting-minutes-layout.js';
 import { createMeetingTransport, meetingError } from '../src/control-plane/meeting-transport.js';
 import { handleLarkCliEvent } from '../src/control-plane/server.js';
 
@@ -34,6 +35,45 @@ const step = async pilot => {
 };
 const speech = (id,text,time) => ({event_time:new Date(time).toISOString(),
   payload:{transcript_received_items:[{sentence_id:id, start_time_ms:new Date(time).toISOString(), text, speaker:{user_name:'甲'}}]}});
+
+test('private meeting distribution deduplicates real attendees, and alerts only the verified host about guests', async t => {
+  const participant = {user_type:1,status:4,is_external:false,first_join_time:String(baseTime/1000)};
+  const details = {...inMeeting,status:3,host_user:{id:'ou_host'},participants:[
+    {...participant,id:'ou_newmember'}, {...participant,id:'ou_host'}, {...participant,id:'ou_host'},
+    {...participant,id:'ou_guest',is_external:true}, {...participant,id:'ou_invited',first_join_time:'0'},
+    {...participant,id:'ou_bot',user_type:0}, {...participant,id:'ou_nogrant'},
+  ]};
+  const sent=[];
+  const {pilot}=await fixture(t,{
+    details:async()=>details,
+    shareMinutes:async (_,token,recipients)=>{
+      assert.equal(token,'known');
+      assert.deepEqual(recipients,['ou_host','ou_nogrant']);
+      return new Set(['ou_host']);
+    },
+    direct:async (session,body,key,recipient=session.senderId)=>{sent.push({body,key,recipient});return 'om_verified';},
+  });
+  const session={id:'mtg-0123456789abcdef',meetingId,number,endedAt:baseTime+60000,senderId:sender,privateDoc:{token:'known'}};
+  assert.throws(()=>meetingDistributionAudience({...details,status:2},session),{meetingCode:'meeting_attendance_unverified'});
+  await pilot.distributeMinutes(session);
+  await pilot.distributeMinutes(session);
+  assert.deepEqual(sent.map(x=>x.recipient),['ou_host',sender,'ou_host']);
+  assert.match(sent[0].body,/\/docx\/known/);
+  assert.match(sent[1].body,/1 位内部/);
+  assert.match(sent[2].body,/1 位外部/);
+  assert.deepEqual(session.attendeeDelivery.sent,{ou_host:'om_verified'});
+});
+
+test('meeting layout keeps native tables, decision callouts, and confines transcript times to the appendix', () => {
+  const layout=meetingMinutesLayout([
+    {head:'议题 1｜预算',lines:['最终决定｜继续核对','原话｜2026/11/30 13:30:00｜甲｜“继续核对”']},
+    {head:'待办',lines:['核对金额｜负责人 甲｜截止 待确认（2026/11/30 13:30:00）']},
+  ]);
+  assert.match(layout.body,/<table>/);
+  assert.match(layout.body,/<callout /);
+  assert.doesNotMatch(layout.body.split('附录')[0],/13:30:00/);
+  assert.match(layout.body.split('附录')[1],/13:30:00/);
+});
 
 async function fixture(t, transport, model = {summarizeMeeting:async () => output}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(),'agentos-meeting-test-'));

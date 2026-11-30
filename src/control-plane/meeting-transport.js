@@ -1,6 +1,7 @@
 import { writeFile, rm } from 'node:fs/promises';
 import { Document, Packer, Paragraph, HeadingLevel } from 'docx';
 import { runLarkCli } from './lark-cli.js';
+import { meetingMinutesLayout } from './meeting-minutes-layout.js';
 
 export const meetingError = code => Object.assign(new Error(code), { meetingCode: code });
 const normalized = text => String(text ?? '').replace(/\s+/g, '');
@@ -21,17 +22,22 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
     return data.meeting;
   }
 
-  async function ensureAudience(session, token, audience) {
+  async function documentMembers(token) {
     const permissions = (await drive('+permission-get-setting', token))?.permission_public;
     if (permissions?.link_share_entity !== 'closed' || permissions?.external_access_entity !== 'closed') {
       throw meetingError('document_acl_unverified');
     }
     const data = await drive('+member-list', token);
     if (!Array.isArray(data?.items) || data.has_more) throw meetingError('document_acl_unverified');
-    const allowed = data.items.every(item => item.member_type === 'appid' && item.member_id === session.appId
+    return data.items;
+  }
+
+  async function ensureAudience(session, token, audience) {
+    const members = await documentMembers(token);
+    const allowed = members.every(item => item.member_type === 'appid' && item.member_id === session.appId
       || item.member_type === audience.type && item.member_id === audience.id);
     if (!allowed) throw meetingError('document_acl_unverified');
-    return data.items.some(item => item.member_type === audience.type && item.member_id === audience.id
+    return members.some(item => item.member_type === audience.type && item.member_id === audience.id
       && ['edit', 'full_access', audience.perm].includes(item.perm));
   }
 
@@ -87,10 +93,32 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
     async reply(messageId, body) {
       return context.feishu.reply(messageId, body, {profile, replyInThread:true});
     },
-    async direct(session, message, key) {
-      const sent = await context.feishu.sendCheckinMessage({profile, receiveId:session.senderId,
+    async direct(session, message, key, recipient = session.senderId) {
+      const sent = await context.feishu.sendCheckinMessage({profile, receiveId:recipient,
         receiveIdType:'open_id', type:'text', content:{text:message}, uuid:session.id+'-'+key});
-      if (!(sent?.data?.message_id ?? sent?.message_id)) throw meetingError('meeting_dm_unverified');
+      const id = sent?.data?.message_id ?? sent?.message_id;
+      if (!id) throw meetingError('meeting_dm_unverified');
+      return id;
+    },
+    async shareMinutes(session, token, recipients) {
+      const allowed = new Set([session.senderId,...recipients]);
+      const checked = async () => {
+        const members = await documentMembers(token);
+        if (!members.every(m => (m.member_type === 'appid' && m.member_id === session.appId)
+          || (m.member_type === 'openid' && allowed.has(m.member_id)))) throw meetingError('document_acl_unverified');
+        return new Set(members.filter(m => m.member_type === 'openid' && ['view','edit','full_access'].includes(m.perm))
+          .map(m => m.member_id));
+      };
+      const existing = await checked();
+      for (const recipient of recipients) {
+        if (existing.has(recipient)) continue;
+        try {
+          await drive('+member-add', token, ['--member-id',recipient,'--member-type','openid','--perm','view','--yes']);
+        } catch {
+          // Read back every recipient before sending, even when the grant response was lost.
+        }
+      }
+      return checked();
     },
     async sendFile(session, title, sections, directory, kind = 'minutes') {
       const filename = session.id+(kind === 'preview' ? '-会议初稿预览.docx' : '-会议纪要.docx');
@@ -111,10 +139,11 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
         await rm(file, {force:true});
       }
     },
-    async document(session, title, sections, audience, state, save) {
-      const lines = sections.flatMap(section => [section.head, ...section.lines]);
+    async document(session, title, sections, audience, state, save, {styled = false} = {}) {
+      const layout = styled ? meetingMinutesLayout(sections) : null;
+      const lines = layout?.lines ?? sections.flatMap(section => [section.head, ...section.lines]);
       const xmlEscape = str => str.replace(/[<>&]/g, char => ({'<':'&lt;', '>':'&gt;', '&':'&amp;'})[char]);
-      const body = sections.map(({head, lines}) => '<h1>'+xmlEscape(head)+'</h1>\n'
+      const body = layout?.body ?? sections.map(({head, lines}) => '<h1>'+xmlEscape(head)+'</h1>\n'
         +lines.map(line => '<p>'+xmlEscape(line)+'</p>').join('\n')).join('\n');
       if (!state.token) {
         if (state.creating) throw meetingError('document_creation_unverified');
