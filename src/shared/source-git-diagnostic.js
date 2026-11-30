@@ -15,9 +15,11 @@ const labels = {
 };
 export function classifySourceGitError(error, operation) {
   const text = String(error.stderr ?? '');
+  const definiteTrustFailure = /self.signed|expir(?:ed|y)|not yet valid|hostname mismatch|does not match|no alternative certificate subject|revoked/i.test(text);
+  const trustFailure = /certificate[^\n]*(?:problem|verif|expir|not trusted|not yet valid|does not match|revoked)|unable to get local issuer|self.signed certificate|hostname mismatch|no alternative certificate subject/i.test(text);
   const code = error.killed || error.signal === 'SIGKILL' ? 'SOURCE_GIT_TIMEOUT'
     : /authentication failed|could not read Username|terminal prompts disabled|permission denied \(publickey\)|HTTP[^\n]*\b40[13]\b/i.test(text) ? 'SOURCE_GIT_AUTH'
-    : /certificate (problem|verify failed|has expired)|unable to get local issuer|self.signed certificate/i.test(text) ? 'SOURCE_GIT_TRUST'
+    : trustFailure ? 'SOURCE_GIT_TRUST'
     : /no space left|disk quota|read-only file system|ENOSPC|EDQUOT/i.test(text) ? 'SOURCE_GIT_STORAGE'
     : /permission denied|operation not permitted|EACCES|EPERM/i.test(text) ? 'SOURCE_GIT_PERMISSION'
     : /smudge|filter-process|filter .* failed|git-lfs/i.test(text) ? 'SOURCE_GIT_FILTER'
@@ -28,7 +30,11 @@ export function classifySourceGitError(error, operation) {
   // An unclassified remote-read failure may also be transient. Retry only
   // these idempotent reads under the existing bounded request policy, retain
   // the unknown classification, and never replay local mutations or business.
-  return {code, operation, retryable: ['fetch', 'ls-remote'].includes(operation) && ['SOURCE_GIT_NETWORK', 'SOURCE_GIT_TIMEOUT', 'SOURCE_GIT_UNAVAILABLE'].includes(code),
+  // A generic chain-validation failure may come from a temporary endpoint or
+  // trust service failure. Repeat the same validated read; never relax TLS.
+  const temporaryTrustFailure = code === 'SOURCE_GIT_TRUST' && !definiteTrustFailure;
+  return {code, operation, retryable: ['fetch', 'ls-remote'].includes(operation)
+    && (temporaryTrustFailure || ['SOURCE_GIT_NETWORK', 'SOURCE_GIT_TIMEOUT', 'SOURCE_GIT_UNAVAILABLE'].includes(code)),
     exitCode: Number.isInteger(error.code) ? error.code : null};
 }
 export function sourceGitError(details) {

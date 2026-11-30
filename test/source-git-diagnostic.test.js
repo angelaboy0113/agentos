@@ -49,6 +49,31 @@ test('authentication, disk failure and non-read Git commands are never blindly r
   let calls=0;await assert.rejects(git('/cache',[operation],{execute:async()=>{calls++;throw error;},wait:async()=>assert.fail('unexpected retry')}));assert.equal(calls,1);
  }
 });
+test('generic TLS trust failures retry only validated origin reads and retain the diagnosis on exhaustion', async () => {
+  for (const operation of ['ls-remote', 'fetch']) {
+    const observations = [];
+    const args = [operation, 'origin', 'refs/heads/release'];
+    const execute = async (binary, argv, {env}) => {
+      observations.push([binary, argv, env.GIT_SSL_NO_VERIFY, env.GIT_SSL_CAINFO]);
+      if (observations.length === 1) throw failure('SSL certificate problem: unable to get local issuer certificate');
+      return {stdout: 'verified'};
+    };
+    assert.equal(await git('/source', args, {execute, wait: async () => {}}), 'verified');
+    assert.equal(observations.length, 2);
+    assert.deepEqual(observations[0], observations[1]);
+    await assert.rejects(git('/source', args, {
+      execute: async () => { throw failure('TLS certificate verification failed'); },
+      wait: async () => {},
+    }), error => error.code === 'SOURCE_GIT_TRUST' && error.sourceFailure.attempts === 3);
+  }
+  for (const text of ['SSL certificate has expired', 'SSL certificate problem: self-signed certificate',
+    'SSL: no alternative certificate subject name matches target host']) {
+    const outcome = classifySourceGitError(failure(text), 'ls-remote');
+    assert.equal(outcome.code, 'SOURCE_GIT_TRUST');
+    assert.equal(outcome.retryable, false);
+  }
+  assert.equal(classifySourceGitError(failure('TLS certificate verification failed'), 'checkout').retryable, false);
+});
 test('an unclassified idempotent remote read can recover without falsely labelling the cause',async()=>{
  let n=0;assert.equal(await git('/cache',['ls-remote','origin','refs/heads/prd'],{execute:async()=>{if(++n===1)throw failure('unknown');return{stdout:'fixed-sha'};},wait:async()=>{}}),'fixed-sha');assert.equal(n,2);
  n=0;await assert.rejects(git('/cache',['fetch','origin','fixed-sha'],{execute:async()=>{n++;throw failure('unknown');},wait:async()=>{}}),e=>e.code==='SOURCE_GIT_UNAVAILABLE'&&e.sourceFailure.attempts===3);assert.equal(n,3);
