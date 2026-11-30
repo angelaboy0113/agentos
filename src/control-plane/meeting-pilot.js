@@ -81,7 +81,7 @@ function timestamp(value) {
 }
 const localTime = ms => new Date(ms).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
 
-function extractTranscript(session, page, window, now) {
+export function extractTranscript(session, page, window, now) {
   const meeting = page?.meeting;
   if (meeting?.id !== session.meetingId || !Array.isArray(page.events)) throw meetingError('meeting_event_unverified');
   if (page.has_more === true && (!page.page_token || window.seenCursors.includes(page.page_token))) {
@@ -99,7 +99,7 @@ function extractTranscript(session, page, window, now) {
       session.sentences[id] = {text, start, speaker:singleLine(item.speaker?.user_name), revision};
     }
   }
-  if (!session.endedAt && (['ended','finished','completed','end',3,'3'].includes(meeting.status) || timestamp(meeting.end_time))) {
+  if (!session.endedAt && ['ended','finished','completed','end',3,'3'].includes(meeting.status)) {
     session.endedAt = timestamp(meeting.end_time) ?? now;
     session.terminalSeenAt = now;
   }
@@ -115,15 +115,31 @@ function extractTranscript(session, page, window, now) {
   }
 }
 
-function sectionsFor(session, preview = false) {
+export function sectionsFor(session, preview = false) {
   const entries = session.summary;
   const sections = [{head:'材料来源与覆盖', lines:[preview
     ? '此文档仅包含发起人审阅后明确发布的需求口径，可作为 PRD 初稿继续使用。'
-    : '仅根据助手收到的飞书转写整理。入会前、转写未开启期间及共享屏幕内容可能缺失。'
-      +'助手入会 '+localTime(session.joinedAt)+'，散会 '+localTime(session.endedAt)+'。'
+    : (session.coverageNote ?? '仅根据助手收到的飞书转写整理。入会前、转写未开启期间及共享屏幕内容可能缺失。')
+      +'助手入会 '+localTime(session.joinedAt)+'，'+(session.endedAt ? '散会 '+localTime(session.endedAt) : '截至 '+localTime(session.watermark ?? session.joinedAt))+'。'
       +'共收到 '+Object.keys(session.sentences).length+' 条去重发言。'
       +(session.incomplete ? '飞书转写读取窗口已过，末段覆盖无法核实。' : '')]}];
-  const categories = preview ? ['shareableRequirements'] : Object.keys(labels).filter(k => k !== 'shareableRequirements');
+  if (!preview) for (const [i,topic] of (entries.topics ?? []).entries()) {
+    const quotes = topic.decisionSentenceIds.map(id => {
+      const {start,speaker,text} = session.sentences[id];
+      const time = start > 1e12 ? localTime(start) : '转写位置 '+Math.floor(start/1000)+' 秒';
+      const clipped = Array.from(text);
+      return '原话｜'+time+(speaker?'｜'+speaker:'')+'｜“'+clipped.slice(0,160).join('')+(clipped.length>160?'…':'')+'”';
+    });
+    sections.push({head:'议题 '+(i+1)+'｜'+topic.title,lines:[
+      '为什么要做｜'+(topic.background || '转写中没有明确说明。'),
+      ...(topic.options.length ? topic.options.map((option,index) => '讨论方案 '+(index+1)+'｜'+option) : ['讨论方案｜转写中没有明确提到备选方案。']),
+      '最终决定｜'+(topic.decision || '待确认。'),
+      '决定理由｜'+(topic.rationale || '转写中没有明确说明。'),
+      ...quotes,
+    ]});
+  }
+  const categories = preview ? ['shareableRequirements'] : entries.topics?.length
+    ? ['actions','unresolved'] : Object.keys(labels).filter(k => k !== 'shareableRequirements');
   for (const category of categories) {
     const rows = entries[category];
     sections.push({head:preview?'已确认的业务口径':labels[category],
@@ -140,15 +156,28 @@ function sectionsFor(session, preview = false) {
   return sections;
 }
 
-function validateSummary(summary, sentences) {
-  return Object.fromEntries(Object.keys(labels).map(kind => {
+export function validateSummary(summary, sentences) {
+  const evidence = ids => Array.isArray(ids) ? [...new Set(ids.filter(id => Object.hasOwn(sentences,id)))] : [];
+  const validated = Object.fromEntries(Object.keys(labels).map(kind => {
     if (!Array.isArray(summary?.[kind])) throw meetingError('meeting_summary_invalid');
     return [kind, summary[kind].flatMap(item => {
       const text = singleLine(item.text);
-      const sentenceIds = Array.isArray(item.sentenceIds) ? [...new Set(item.sentenceIds.filter(id => Object.hasOwn(sentences,id)))] : [];
+      const sentenceIds = evidence(item.sentenceIds);
       return text && sentenceIds.length ? [{text, sentenceIds, owner:singleLine(item.owner), due:singleLine(item.due)}] : [];
     })];
   }));
+  validated.topics = (Array.isArray(summary?.topics) ? summary.topics : []).flatMap(topic => {
+    const title = singleLine(topic.title);
+    const sentenceIds = evidence(topic.sentenceIds);
+    if (!title || !sentenceIds.length) return [];
+    const decisionSentenceIds = evidence(topic.decisionSentenceIds).slice(0,3);
+    const decision = decisionSentenceIds.length ? singleLine(topic.decision) : '';
+    return [{title, sentenceIds, background:singleLine(topic.background),
+      options:(Array.isArray(topic.options)?topic.options:[]).map(singleLine).filter(Boolean),
+      decision, rationale:decision ? singleLine(topic.rationale) : '',
+      decisionSentenceIds:decision ? decisionSentenceIds : []}];
+  });
+  return validated;
 }
 
 export class MeetingPilot {
@@ -361,7 +390,7 @@ export class MeetingPilot {
       // watermark and extend the next request to include speech that arrives afterward.
       if (['meeting_event_cursor_invalid','meeting_event_unverified'].includes(error.meetingCode)) item.window = null;
       const details = await this.transport.details(item.meetingId).catch(() => null);
-      const end = timestamp(details?.end_time) ?? item.endedAt;
+      const end = details?.status === 3 ? timestamp(details.end_time) ?? item.endedAt ?? now : item.endedAt;
       if (details?.status === 3 && !item.endedAt && end) {
         item.endedAt = end;
         item.terminalSeenAt = now;

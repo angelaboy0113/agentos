@@ -25,6 +25,8 @@ const output = {
   actions:[{text:'回查接口状态', sentenceIds:['tail'], owner:'', due:''}],
   unresolved:[{text:'伪造编号不能写入纪要', sentenceIds:['fake'], owner:'', due:''}],
   shareableRequirements:[{text:'按售达方判断分流', sentenceIds:['abc'], owner:'', due:''}],
+  topics:[{title:'订单分流',background:'规则需要统一',options:['按售达方'],decision:'按售达方判断分流',
+    rationale:'统一分流入口',sentenceIds:['abc'],decisionSentenceIds:['unknown','abc']}],
 };
 const step = async pilot => {
   await pilot.tick();
@@ -121,6 +123,9 @@ test('a new member joins once, resumes recorded pages on restart and publishes o
   assert.equal(documents.length,1);
   assert.deepEqual(documents[0].audience,{type:'openid',id:sender,perm:'view'});
   assert.match(JSON.stringify(documents[0]),/负责人 待确认/);
+  assert.match(JSON.stringify(documents[0]),/议题 1｜订单分流/);
+  assert.match(JSON.stringify(documents[0]),/决定理由｜统一分流入口/);
+  assert.match(JSON.stringify(documents[0]),/原话｜.*甲｜“最终口径”/);
   assert.doesNotMatch(JSON.stringify(documents[0]),/伪造/);
   assert.deepEqual(messages.map(x => x.key),['memo','preview']);
   assert.ok(messages.every(x => x.senderId === sender));
@@ -214,7 +219,7 @@ test('Feishu adapter checks a current internal participant before join and rejec
 test('an empty unbound event window is retried with a later upper bound', async t => {
   const windows = [];
   const {pilot,clock} = await fixture(t,{
-    lookup:async () => inMeeting, details:async () => inMeeting, join:async () => {},
+    lookup:async () => inMeeting, details:async () => ({...inMeeting,end_time:inMeeting.start_time}), join:async () => {},
     reply:async () => {},
     events:async (_,window) => {
       windows.push(structuredClone(window));
@@ -226,9 +231,9 @@ test('an empty unbound event window is retried with a later upper bound', async 
   });
   await pilot.handle(event,{agent,content:'记录会议 '+number});
   await Promise.all(pilot.inFlight.values());
-  clock(baseTime+5000);
+  clock(baseTime+305_000);
   await step(pilot);
-  clock(baseTime+65_000);
+  clock(baseTime+365_000);
   await step(pilot);
   assert.equal(windows[0].start,windows[1].start);
   assert.ok(windows[1].end>windows[0].end);
