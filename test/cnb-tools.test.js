@@ -6,6 +6,23 @@ import path from 'node:path';
 import {createEnvironmentTools} from '../src/runner/environment-tools.js';
 import {loadEnvironments,catalog,planQuery,verifyApprovedPlan} from '../src/shared/environment-access.js';
 import {investigateEnvironment} from '../src/runner/environment-investigator.js';
+test('CNB follows explicit hasMore without inventing a total',async()=>{
+ const f=await fixture({handler:url=>{
+  const p=Number(new URL(url).searchParams.get('page'));
+  return Response.json({hasMore:p===1,data:[row(undefined,p)]});
+ }});
+ const args={repository:'org/alpha/service',limit:1};
+ const first=await f.tools.run('build_history',args);
+ assert.equal(first.nextPage,2);assert.equal(first.total,null);assert.equal(first.complete,false);
+ const last=await f.tools.run('build_history',{...args,page:first.nextPage});
+ assert.equal(last.nextPage,null);assert.equal(last.rows[0].sn,'cnb-a-item2');
+ const empty=await fixture({handler:()=>Response.json({hasMore:false,data:[]})});
+ assert.equal((await empty.tools.run('build_history',args)).complete,true);
+ for(const bad of [{hasMore:true,data:[]},{hasMore:'false',data:[]},{hasMore:true,total:1,data:[row()]}]){
+  const f=await fixture({handler:()=>Response.json(bad)});
+  await assert.rejects(f.tools.run('build_history',args),e=>e.code==='CNB_PAGINATION');
+ }
+});
 const config=(projectId='alpha',tier='prd',repo='org/alpha/service')=>({kind:'cnb',projectId,tier,credentialRef:'build-read',membersRead:true,ownerOpenIdsByProfile:{bot:['ou_owner']},cnb:{apiOrigin:'https://api.cnb.cool'},queries:{investigate:{mode:'investigate',reviewed:true,description:'Read pipeline metadata',parameters:[{name:'purpose',type:'string'}],maxRows:2,timeoutMs:1000,repositories:[repo]}}});
 const row=(repo='org/alpha/service',n=1)=>({slug:repo,sn:'cnb-a-item'+n,sha:'a'.repeat(40),sourceRef:'release/production',targetRef:'release/production',status:'success',title:'Deploy selected application',createTime:'2026-01-01T00:00:00+08:00',duration:1000,pipelineSuccessCount:1,pipelineTotalCount:1});
 async function fixture({e=config(),handler,authorize=async()=>{}}={}){const calls=[],cred={username:'cnb',password:'synthetic-PAT-secret'};const tools=await createEnvironmentTools(e,e.queries.investigate,cred,{authorize,pause:async()=>{},cnbFetch:async(url,options)=>{calls.push({url:new URL(url),options});return handler?handler(url,options):Response.json({total:1,data:[{...row(e.queries.investigate.repositories[0]),password:cred.password,variables:{secret:cred.password},pipelines:[{token:cred.password}],buildLogUrl:'https://untrusted.invalid/?token='+cred.password}]});}});return{tools,calls,e};}
