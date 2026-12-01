@@ -15,10 +15,10 @@ import {ReportDelivery} from '../src/control-plane/report-delivery.js';
 import {createControlPlane} from '../src/control-plane/server.js';
 import {pruneHistory} from '../src/shared/retention.js';
 
-async function fixture(t,projectId='one',profile='bot',environment='prd'){
+async function fixture(t,projectId='one',profile='bot',environment='prd',notes=['第一行\n"引号"','','重复金额']){
  const root=await mkdtemp(path.join(os.tmpdir(),'report-followup-'));t.after(()=>rm(root,{recursive:true,force:true}));
  const id='JOB-original',d=new ReportDatasets({maxRows:'all',directory:path.join(root,'exports',id),scope:'synthetic',originalQuestion:'全部对象金额'});
- const rows=[{id:'00001',amount:'9007199254740993.01',note:'第一行\n"引号"'},{id:'00002',amount:'0.10',note:''},{id:'00003',amount:'0.10',note:'重复金额'}];
+ const rows=[{id:'00001',amount:'9007199254740993.01',note:notes[0]},{id:'00002',amount:'0.10',note:notes[1]},{id:'00003',amount:'0.10',note:notes[2]}];
  const get=async name=>d.collect({sql:'SELECT '+name,params:[],columns:['id','amount','note'],numericColumns:['amount']},async()=>[rows]);
  const source=await get('detail'),reference=await get('independent');
  const draft=await d.compose({sources:[{name:'s1',datasetRef:source.datasetRef,keyColumn:'id'}],columns:[{label:'编号',value:{op:'key'}},{label:'金额',value:{op:'field',source:'s1',column:'amount'}},{label:'说明',value:{op:'field',source:'s1',column:'note'}}]});
@@ -105,6 +105,43 @@ test('modify actual delivered CSV, independently inspect every output cell, deli
  const next=(await deliveredReportInputs(JSON.parse(JSON.stringify(f.state)),f.actor,'one',f.root)).inputs;assert.equal(next.length,2);
  const second=await reviseReportFile(f.root,{...job,id:'JOB-second'},next.at(-1),{attachmentId:next.at(-1).id,requirement:'改标题',columns:[{from:'编号',label:'经销商编号'},{from:'原金额',label:'金额'}]});
  assert.equal((await inspectReport(f.root,{id:'JOB-second',reportFiles:[second.exportFile]},{fileId:second.exportFile.id})).calculationAudit.status,'passed');
+});
+
+test('verified CSV timestamp revision preserves all other values and replays from source',async t=>{
+ const time=['2026-11-30T16:01:02.999Z','','2024-02-29T00:05:06+01:00'];
+ const f=await fixture(t,'one','bot','prd',time);
+ const [attachment]=(await deliveredReportInputs(f.state,f.actor,'one',f.root)).inputs;
+ const job={...f.job,id:'JOB-timestamps',reportFiles:[],attachments:[attachment]};
+ const tools=await createEnvironmentTools({kind:'mysql',projectId:'one',tier:'prd',database:'synthetic'},
+  {mode:'investigate',tables:[],exportMaxRows:'all',maxRows:20,timeoutMs:1000},{},
+  {dataDir:f.root,exportDirectory:path.join(f.root,'exports',job.id),reportJob:job,
+   readTaskInput:async()=>readFile((await boundReportInput({read:async()=>f.state},job,attachment,f.root)).file),
+   connect:()=>{throw Error('no database query allowed');}});
+ t.after(()=>tools.close());
+ const format={kind:'datetime',timeZone:'Asia/Shanghai',pattern:'YYYY-MM-DD HH:mm:ss'};
+ const args={attachmentId:attachment.id,requirement:'把时间换成北京时间',
+  columns:[{from:'编号',label:'编号'},{from:'金额',label:'金额'},{from:'说明',label:'处理时间',format}]};
+ const result=await tools.run('revise_report_file',args);
+ assert.equal(result.revision.version,4);
+ const inspected=await inspectReport(f.root,{...job,reportFiles:[result.exportFile]},{fileId:result.exportFile.id,section:'rows'});
+ assert.deepEqual(inspected.items.map(x=>x.values),[
+  ['00001','9007199254740993.01','2026-12-01 00:01:02'],
+  ['00002','0.10',''],
+  ['00003','0.10','2024-02-29 07:05:06']
+ ]);
+ assert.deepEqual(reportCsv((await reportFile(f.root,f.job.id,f.item)).content).rows.map(row=>row[2]),time);
+});
+
+test('CSV timestamp formatting rejects ambiguous dates and supports explicit time-only and DST output',()=>{
+ const format={kind:'datetime',timeZone:'America/New_York',pattern:'HH:mm:ss'};
+ const run=(values,override={})=>projectReport({headers:['完成时间'],rows:values.map(value=>[value])},
+  {requirement:'只显示时分秒',columns:[{from:'完成时间',label:'完成时间',format:{...format,...override}}]});
+ assert.deepEqual(run(['2026-03-08T06:59:59Z','2026-03-08T07:00:00Z','']).rows,[['01:59:59'],['03:00:00'],['']]);
+ for(const value of ['2026-02-29T00:00:00Z','2026-11-30T00:00:00','2026-11-30T00:00:00-00:00','2026-11-30T24:00:00Z']){
+  assert.throws(()=>run([value]),/无效或时区不明确/);
+ }
+ assert.throws(()=>run(['2026-03-08T06:59:59+01:00'],{inputTimeZone:'UTC'}),/无效或时区不明确/);
+ assert.throws(()=>run([''],{timeZone:'Invalid/Zone'}),/目标时区无效/);
 });
 
 test('malformed/linked/missing files retain explicit failure; revisions cannot mutate amounts, change environment, use paths or forged references',async t=>{

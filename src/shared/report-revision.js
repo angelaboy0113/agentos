@@ -11,6 +11,29 @@ export function revisableReportFormat(item){
 }
 const plain=x=>x&&typeof x==='object'&&!Array.isArray(x);
 const keys=(x,allowed)=>plain(x)&&Object.keys(x).every(k=>allowed.includes(k));
+function csvTimestampFormatter(format){
+ if(!keys(format,['kind','inputTimeZone','timeZone','pattern'])||format.kind!=='datetime'||
+  format.inputTimeZone!==undefined&&format.inputTimeZone!=='UTC'||
+  typeof format.timeZone!=='string'||!format.timeZone||
+  !['YYYY-MM-DD HH:mm:ss','HH:mm:ss'].includes(format.pattern))fail('CSV时间格式须指定datetime、目标时区和支持的输出格式；原值须带明确时区偏移');
+ let formatter;
+ try{
+  formatter=new Intl.DateTimeFormat('en-GB',{timeZone:format.timeZone,calendar:'gregory',numberingSystem:'latn',
+   year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+ }catch{fail('CSV目标时区无效');}
+ return (value,column)=>{
+  if(value==='')return value;
+  const match=/^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d{1,9})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  const bad=()=>fail(`CSV「${column}」包含无效或时区不明确的时间戳`);
+  if(!match||match[0]!==value||match[1]==='0000'||match[7]==='-00:00'||
+   format.inputTimeZone==='UTC'&&!['Z','+00:00'].includes(match[7]))bad();
+  const day=match[1]+'-'+match[2]+'-'+match[3],civil=new Date(day+'T00:00:00Z'),instant=new Date(value);
+  if(!Number.isFinite(instant.getTime())||!Number.isFinite(civil.getTime())||civil.toISOString().slice(0,10)!==day)bad();
+  const parts=Object.fromEntries(formatter.formatToParts(instant).map(({type,value})=>[type,value]));
+  const time=`${parts.hour}:${parts.minute}:${parts.second}`;
+  return format.pattern==='HH:mm:ss'?time:`${parts.year.padStart(4,'0')}-${parts.month}-${parts.day} ${time}`;
+ };
+}
 // Strict RFC4180 cells, including embedded newlines, BOM, duplicates and empty strings.
 export function reportCsv(bytes){
  const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes).replace(/^\uFEFF/,''),rows=[];
@@ -38,7 +61,9 @@ export function projectReport(input,args,{typed=false}={}){
  if(args.annotations!==undefined&&(!Array.isArray(args.annotations)||args.annotations.some(a=>!keys(a,['label','constant']))))fail('annotations须为明确的备注列名/文字数组');
  const columns=Array.isArray(projected)?[...projected,...(args.annotations??[]).map(a=>({...a,kind:'annotation'}))]:projected;
  const annotation=c=>c?.kind==='annotation';
- if(!Array.isArray(columns)||!columns.length||columns.some(c=>!keys(c,['from','label','kind','constant'])||typeof c.label!=='string'||!c.label.trim()||/^[\s\uFEFF]*[=+@-]/.test(c.label)||(annotation(c)?c.from!==undefined||typeof c.constant!=='string'||!c.constant||/^[\s\uFEFF]*[=+@-]/.test(c.constant)||input.headers.includes(c.label)||!args.requirement.includes(c.label)||!args.requirement.includes(c.constant):c.kind!==undefined||c.constant!==undefined||!input.headers.includes(c.from)))||new Set(columns.map(c=>c.label)).size!==columns.length)fail('列须为原文件字段或用户明确给出的新文本备注；不覆盖原列、不执行公式，表头唯一');
+ if(!Array.isArray(columns)||!columns.length||columns.some(c=>!keys(c,['from','label','kind','constant','format'])||typeof c.label!=='string'||!c.label.trim()||/^[\s\uFEFF]*[=+@-]/.test(c.label)||(annotation(c)?c.format!==undefined||c.from!==undefined||typeof c.constant!=='string'||!c.constant||/^[\s\uFEFF]*[=+@-]/.test(c.constant)||input.headers.includes(c.label)||!args.requirement.includes(c.label)||!args.requirement.includes(c.constant):c.kind!==undefined||c.constant!==undefined||!input.headers.includes(c.from)))||new Set(columns.map(c=>c.label)).size!==columns.length)fail('列须为原文件字段或用户明确给出的新文本备注；不覆盖原列、不执行公式，表头唯一');
+ if(typed&&columns.some(c=>c.format!==undefined))fail('时间格式转换仅支持带偏移的CSV时间戳');
+ const formatters=columns.map(c=>c.format===undefined?null:csvTimestampFormatter(c.format));
  const filters=args.filters??[],order=args.orderBy??[];
  const scalar=value=>typeof value==='string'||typed&&(value===null||typeof value==='boolean'||Number.isFinite(value));
  if(!Array.isArray(filters)||filters.some(f=>!keys(f,['column','op','value'])||!input.headers.includes(f.column)||!['eq','ne'].includes(f.op)||!scalar(f.value)))fail('筛选只接受实际列与显式类型的eq/ne；CSV值必须是字符串');
@@ -47,7 +72,12 @@ export function projectReport(input,args,{typed=false}={}){
  if(typed&&order.some(o=>input.rows.some(row=>typeof row[index.get(o.column)]!=='string')))fail('工作簿排序仅支持文本列，不能猜测空值、数字或日期的排序规则');
  const selected=input.rows.filter(r=>filters.every(f=>f.op==='eq'?r[index.get(f.column)]===f.value:r[index.get(f.column)]!==f.value));
  selected.sort((a,b)=>{for(const o of order){const x=a[index.get(o.column)],y=b[index.get(o.column)];if(x!==y)return(x<y?-1:1)*(o.direction==='asc'?1:-1);}return 0;});
- return {headers:columns.map(c=>c.label),rows:selected.map(r=>columns.map(c=>c.kind==='annotation'?c.constant:r[index.get(c.from)])),recipe:{columns,filters,orderBy:order,requirement:args.requirement}};
+ const rows=selected.map(row=>columns.map((column,i)=>{
+  if(annotation(column))return column.constant;
+  const value=row[index.get(column.from)];
+  return formatters[i]?formatters[i](value,column.from):value;
+ }));
+ return {headers:columns.map(c=>c.label),rows,recipe:{columns,filters,orderBy:order,requirement:args.requirement}};
 }
 
 export async function reviseReportFile(dataDir,job,attachment,args){
@@ -75,11 +105,12 @@ export async function reviseReportFile(dataDir,job,attachment,args){
  if(input.rows.length!==s.report.rowCount)fail('原文件实际行数与登记不一致');
  const id='report-'+randomUUID(),filename=id+'.csv',bytes=encode(output.headers,output.rows);
  const originalReceipt=JSON.parse(await readFile(path.join(path.dirname(source.file),s.report.id+'.verification.json'),'utf8'));
+ const formatsTime=output.recipe.columns.some(c=>c.format!==undefined);
  const receipt={version:1,status:'verified',file:{id,sha256:hash(bytes)},coverage:{rowCount:output.rows.length},
-  columnRules:output.headers.map(label=>({label,definition:annotations.some(c=>c.label===label)?'用户明确指定的文本备注；不是新业务取数':'原文件单元格投影；没有新增计算',evidence:s.report.id})),
+  columnRules:output.recipe.columns.map(({label,kind,format})=>({label,definition:format?'原文件时间戳按指定时区及格式显示':kind==='annotation'?'用户明确指定的文本备注；不是新业务取数':'原文件单元格投影；没有新增计算',evidence:s.report.id})),
   readWindow:originalReceipt.readWindow??null,
-  revision:{version:annotations.length?3:1,sourceJobId:s.sourceJobId,sourceFile:s.report,recipe:output.recipe,originalRowCount:input.rows.length,
-   rule:'文件重排/筛选/选列，数值逐格来自原始已核验CSV；不证明最新业务数据或新的金额口径。'}};
+  revision:{version:formatsTime?4:annotations.length?3:1,sourceJobId:s.sourceJobId,sourceFile:s.report,recipe:output.recipe,originalRowCount:input.rows.length,
+   rule:formatsTime?'使用已核验CSV及固定时区配方逐格重放；指定时间列按配方显示，未指定的值保持原样。':'文件重排/筛选/选列，数值逐格来自原始已核验CSV；不证明最新业务数据或新的金额口径。'}};
  const receiptBytes=Buffer.from(JSON.stringify(receipt)),directory=path.join(dataDir,'exports',job.id);
  await mkdir(directory,{recursive:true});
  // The trusted task output boundary is checked by the shared file registrar before exposure.
@@ -96,8 +127,9 @@ export async function reviseReportFile(dataDir,job,attachment,args){
 
 export async function inspectRevision(dataDir,job,item,receipt,args,visited=new Set()){
  const r=receipt.revision,key=(item.sourceJobId??job.id)+':'+item.id;
- if(visited.has(key)||![1,2,3].includes(r?.version))fail('文件修订来源循环或版本无效');visited.add(key);
+ if(visited.has(key)||![1,2,3,4].includes(r?.version))fail('文件修订来源循环或版本无效');visited.add(key);
  if(r.version===1&&r.recipe?.columns?.some(c=>c.kind==='annotation'))fail('旧投影配方不能冒充新文本备注版本');
+ if(r.version<4&&r.version!==2&&r.recipe?.columns?.some(c=>c.format!==undefined))fail('旧投影配方不能冒充时间格式转换版本');
  const source=await reportFile(dataDir,r.sourceJobId,r.sourceFile),sourceReceipt=JSON.parse(await readFile(path.join(path.dirname(source.file),r.sourceFile.id+'.verification.json'),'utf8'));
  if(sourceReceipt.revision)await inspectRevision(dataDir,{id:r.sourceJobId},r.sourceFile,sourceReceipt,{section:'summary'},visited);
  else {const {inspectReport}=await import('./report-inspection.js');await inspectReport(dataDir,{id:r.sourceJobId,reportFiles:[{...r.sourceFile,sourceJobId:r.sourceJobId}]},{fileId:r.sourceFile.id});}
