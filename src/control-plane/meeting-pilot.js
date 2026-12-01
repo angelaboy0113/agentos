@@ -30,6 +30,8 @@ export async function loadMeetingPilot(config) {
   const origin = new URL(value.documentOrigin);
   if (!/^oc_[A-Za-z0-9]+$/.test(value.chatId ?? '')
     || (value.allSystemAssistants !== true && (!/^[\w-]+$/.test(value.profile ?? '') || !/^[\w-]+$/.test(value.projectId ?? '')))
+    || (value.screenshotProfiles !== undefined && (!Array.isArray(value.screenshotProfiles)
+      || value.screenshotProfiles.some(profile => !/^[\w-]+$/.test(profile))))
     || origin.origin !== value.documentOrigin
     || origin.protocol !== 'https:' || !/\.(?:feishu\.cn|larksuite\.com)$/.test(origin.hostname)) {
     throw Error('Invalid AgentOS meeting pilot settings');
@@ -45,7 +47,7 @@ export function meetingSettingsForAssistants(context, settings) {
     .flatMap(({profile}) => {
       const projectId = context.projects.chatProfileProjectMap?.[settings.chatId]?.[profile];
       return projectId ? [{chatId:settings.chatId, documentOrigin:settings.documentOrigin, profile, projectId,
-        attendeeDelivery:settings.attendeeDelivery}] : [];
+        attendeeDelivery:settings.attendeeDelivery, screenshotProfiles:settings.screenshotProfiles}] : [];
     });
 }
 
@@ -81,6 +83,43 @@ function timestamp(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 const localTime = ms => new Date(ms).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+const screenshotCommand = /^(?:把这页放进纪要|截图放进纪要)[。！!]?$/;
+const screenshotWindowMs = 30_000;
+
+export function meetingScreenshotRequests(item, page, now, assistantName = '') {
+  if (item.endedAt || item.phase !== 'recording') return [];
+  return page.events.flatMap(event => (event.payload?.chat_received_items ?? []).flatMap(chat => {
+    const at = timestamp(chat.send_time) ?? timestamp(event.event_time);
+    const sender = chat.operator?.open_id ?? chat.operator?.id;
+    let content = singleLine(chat.content);
+    if (assistantName && content.startsWith(assistantName)) {
+      content = content.slice(assistantName.length).replace(/^[，,：:\s]+/,'');
+    }
+    if (Number(chat.message_type) !== 1 || !screenshotCommand.test(content)
+      || !/^ou_[A-Za-z0-9]+$/.test(sender ?? '') || !at || at < item.joinedAt
+      || at > now || now-at > screenshotWindowMs) return [];
+    const id = hash(JSON.stringify([sender,at,chat.content])).slice(0,16);
+    return [{id,sender,at}];
+  }));
+}
+
+function topicScreenshots(session) {
+  const byTopic = new Map();
+  for (const image of Object.values(session.screenshots ?? {})) {
+    if (!image.sha256) continue;
+    const candidates = (session.summary.topics ?? []).flatMap((topic,index) => {
+      const times = topic.sentenceIds.map(id => session.sentences[id]?.start).filter(at => at >= 1e12);
+      return times.length ? [{index,distance:Math.min(...times.map(at => Math.abs(at-image.requestedAt)))}] : [];
+    }).sort((a,b) => a.distance-b.distance);
+    if (!candidates.length || candidates[0].distance > 60_000
+      || candidates[1]?.distance === candidates[0].distance) continue;
+    const index = candidates[0].index;
+    const figures = byTopic.get(index) ?? [];
+    figures.push({...image,caption:'会中截图｜'+localTime(image.capturedAt)});
+    byTopic.set(index,figures);
+  }
+  return byTopic;
+}
 
 export function extractTranscript(session, page, window, now) {
   const meeting = page?.meeting;
@@ -118,6 +157,7 @@ export function extractTranscript(session, page, window, now) {
 
 export function sectionsFor(session, preview = false) {
   const entries = session.summary;
+  const figures = preview ? new Map() : topicScreenshots(session);
   const sections = [{head:'材料来源与覆盖', lines:[preview
     ? '此文档仅包含发起人审阅后明确发布的需求口径，可作为 PRD 初稿继续使用。'
     : (session.coverageNote ?? '仅根据助手收到的飞书转写整理。入会前、转写未开启期间及共享屏幕内容可能缺失。')
@@ -131,7 +171,7 @@ export function sectionsFor(session, preview = false) {
       const clipped = Array.from(text);
       return '原话｜'+time+(speaker?'｜'+speaker:'')+'｜“'+clipped.slice(0,160).join('')+(clipped.length>160?'…':'')+'”';
     });
-    sections.push({head:'议题 '+(i+1)+'｜'+topic.title,lines:[
+    sections.push({head:'议题 '+(i+1)+'｜'+topic.title,figures:figures.get(i),lines:[
       '为什么要做｜'+(topic.background || '转写中没有明确说明。'),
       ...(topic.options.length ? topic.options.map((option,index) => '讨论方案 '+(index+1)+'｜'+option) : ['讨论方案｜转写中没有明确提到备选方案。']),
       '最终决定｜'+(topic.decision || '待确认。'),
@@ -391,7 +431,11 @@ export class MeetingPilot {
     const now = this.now();
     try {
       item.window ??= {start:Math.max(item.joinedAt-1000,(item.watermark ?? 0)-OVERLAP_MS),end:now,cursor:null,seenCursors:[]};
-      extractTranscript(item,await this.transport.events(item,item.window),item.window,now);
+      const page = await this.transport.events(item,item.window);
+      extractTranscript(item,page,item.window,now);
+      if (this.settings.screenshotProfiles?.includes(item.profile) && this.transport.screenshot) {
+        await this.captureScreenshots(item,meetingScreenshotRequests(item,page,this.now(),this.currentAgent()?.displayName));
+      }
       if (!item.window && !item.endedAt && now-(item.lastStatusCheck ?? item.joinedAt) >= 60_000) {
         item.lastStatusCheck = now;
         const status = await this.transport.details(item.meetingId).catch(() => null);
@@ -416,9 +460,43 @@ export class MeetingPilot {
     }
   }
 
+  async discardScreenshots(item) {
+    for (const id of Object.keys(item.screenshots ?? {})) {
+      if (/^[a-f0-9]{16}$/.test(id)) await rm(path.join(this.directory,item.id+'-'+id+'.jpg'),{force:true});
+    }
+    delete item.screenshots;
+  }
+
+  async captureScreenshots(item, requests) {
+    const pending = requests.filter(({id}) => !Object.hasOwn(item.screenshots ?? {},id));
+    if (!pending.length) return;
+    const details = await this.transport.details(item.meetingId).catch(() => null);
+    if (details?.id !== item.meetingId || details.status !== 2) return;
+    const internal = new Set((details.participants ?? []).filter(p => p.user_type === 1
+      && p.status === 2 && p.is_external === false).map(p => p.id));
+    item.screenshots ??= {};
+    for (const {id,sender,at} of pending) {
+      if (!internal.has(sender) || Object.hasOwn(item.screenshots,id)
+        || this.now()-at > screenshotWindowMs) continue;
+      const previous = Object.values(item.screenshots).at(-1);
+      if (previous && Math.abs(at-previous.requestedAt) <= 5_000) continue;
+      const record = item.screenshots[id] = {id,requestedAt:at};
+      try {
+        await this.save(item);
+        const sha256 = await this.transport.screenshot(item,id,this.directory);
+        if (!Object.values(item.screenshots).some(image => image.sha256 === sha256)) {
+          record.sha256 = sha256;
+          record.capturedAt = this.now();
+        } else await rm(path.join(this.directory,item.id+'-'+id+'.jpg'),{force:true});
+      } catch { record.unavailable = true; }
+      await this.save(item).catch(() => console.error('[meeting] screenshot checkpoint unavailable'));
+    }
+  }
+
   async summarize(item) {
     const ordered = Object.entries(item.sentences).sort(([,a],[,b]) => a.start-b.start);
     if (!ordered.length) {
+      await this.discardScreenshots(item);
       item.phase = 'stopped';
       item.noticePending = 'ended_without_transcript';
       return;
@@ -492,6 +570,7 @@ export class MeetingPilot {
     }
     // The reviewed outline is all that subsequent publication needs.
     item.summary = {shareableRequirements:shareable};
+    await this.discardScreenshots(item);
     delete item.extracts;
     delete item.sentences;
     item.phase = 'complete';

@@ -1,10 +1,19 @@
-import { writeFile, rm } from 'node:fs/promises';
+import { writeFile, rm, readFile, chmod } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { Document, Packer, Paragraph, HeadingLevel } from 'docx';
 import { runLarkCli } from './lark-cli.js';
 import { meetingMinutesLayout } from './meeting-minutes-layout.js';
 
 export const meetingError = code => Object.assign(new Error(code), { meetingCode: code });
 const normalized = text => String(text ?? '').replace(/\s+/g, '');
+const paragraph = block => block?.text?.elements?.map(e => e.text_run?.content ?? '').join('').trim();
+const validId = /^[a-zA-Z0-9_-]{6,150}$/;
+const digest = buffer => createHash('sha256').update(buffer).digest('hex');
+function screenshotFilename(session,id) {
+  if (!/^mtg-[a-f0-9]{16}$/.test(session.id) || !/^[a-f0-9]{16}$/.test(id)) throw meetingError('meeting_screenshot_unverified');
+  return session.id+'-'+id+'.jpg';
+}
 
 export function createMeetingTransport(context, settings, run = runLarkCli) {
   const profile = settings.profile;
@@ -45,6 +54,51 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
     return (await api('GET', '/open-apis/docx/v1/documents/'+token+'/raw_content'))?.content ?? '';
   }
 
+  async function children(token) {
+    const items = [],seen = new Set();
+    let cursor;
+    do {
+      const page = await api('GET','/open-apis/docx/v1/documents/'+token+'/blocks/'+token+'/children',
+        {page_size:100,...(cursor ? {page_token:cursor} : {})});
+      if (!Array.isArray(page?.items) || (page.has_more && (!page.page_token || seen.has(page.page_token)))) {
+        throw meetingError('meeting_figure_readback_failed');
+      }
+      items.push(...page.items);
+      cursor = page.has_more ? page.page_token : null;
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return items;
+  }
+
+  async function insertFigures(session,token,figures) {
+    const cwd = path.join(context.config.dataDir,'meeting-sessions');
+    const placed = [];
+    for (const figure of figures) {
+      const file = screenshotFilename(session,figure.id);
+      if (digest(await readFile(path.join(cwd,file))) !== figure.sha256) throw meetingError('meeting_screenshot_unverified');
+      const before = await children(token);
+      const anchors = before.filter(block => paragraph(block) === figure.caption);
+      if (anchors.length !== 1 || !validId.test(anchors[0].block_id)) throw meetingError('meeting_figure_anchor_failed');
+      const anchor = anchors[0].block_id;
+      await call(['docs','+media-insert','--doc',token,'--file',file,'--type','image'],{cwd});
+      const old = new Set(before.map(block => block.block_id));
+      const added = (await children(token)).filter(block => !old.has(block.block_id) && block.block_type === 27 && block.image?.token);
+      if (added.length !== 1 || !validId.test(added[0].block_id)) throw meetingError('meeting_figure_readback_failed');
+      await call(['docs','+update','--doc',token,'--command','block_move_after','--block-id',anchor,'--src-block-ids',added[0].block_id]);
+      placed.push({anchor,token:added[0].image.token,caption:figure.caption});
+    }
+    return placed;
+  }
+
+  async function verifyFigures(token,figures) {
+    const blocks = await children(token);
+    return figures.every(figure => {
+      const index = blocks.findIndex(block => block.block_id === figure.anchor);
+      return index >= 0 && paragraph(blocks[index]) === figure.caption
+        && blocks[index+1]?.block_type === 27 && blocks[index+1]?.image?.token === figure.token;
+    });
+  }
+
   return {
     async lookup(number, sender, now) {
       const end = Math.floor(now / 1000);
@@ -68,6 +122,22 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
       return meeting;
     },
     details,
+    async screenshot(session,id,directory) {
+      const filename = screenshotFilename(session,id), file = path.join(directory,filename);
+      try {
+        const result = await call(['vc','+meeting-screenshot','--meeting-id',session.meetingId,
+          '--output',filename],{cwd:directory,timeoutMs:15_000});
+        await chmod(file,0o600);
+        const bytes = await readFile(file);
+        const sha256 = digest(bytes);
+        if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.length !== result.data?.size_bytes
+          || sha256 !== result.data.sha256) throw meetingError('meeting_screenshot_unverified');
+        return sha256;
+      } catch (error) {
+        await rm(file,{force:true});
+        throw error;
+      }
+    },
     async join(session) {
       try {
         const response = await call(['vc', '+meeting-join', '--meeting-number', session.number]);
@@ -140,6 +210,7 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
       }
     },
     async document(session, title, sections, audience, state, save, {styled = false} = {}) {
+      const figures = styled ? sections.flatMap(section => section.figures ?? []) : [];
       const layout = styled ? meetingMinutesLayout(sections) : null;
       const lines = layout?.lines ?? sections.flatMap(section => [section.head, ...section.lines]);
       const xmlEscape = str => str.replace(/[<>&]/g, char => ({'<':'&lt;', '>':'&gt;', '&':'&amp;'})[char]);
@@ -161,11 +232,31 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
         const content = normalized(await readBody(token));
         return lines.every(line => content.includes(normalized(line)));
       };
+      if (!granted && figures.length && !state.figureDelivery) {
+        const overwrite = content => call(['docs','+update','--doc',token,'--command','overwrite',
+          '--doc-format','xml','--content','-'],{input:content,timeoutMs:90_000});
+        try {
+          await overwrite(meetingMinutesLayout(sections,{includeFigures:true}).body);
+          const placed = await insertFigures(session,token,figures);
+          if (!await verifyFigures(token,placed) || !await verified()) throw meetingError('meeting_figure_readback_failed');
+          state.figureDelivery = {status:'verified',placed};
+        } catch {
+          await overwrite(body);
+          if (!await verified() || (await children(token)).some(block => block.block_type === 27)) {
+            throw meetingError('meeting_figure_fallback_unverified');
+          }
+          state.figureDelivery = {status:'omitted'};
+        }
+        await save();
+      }
       if (!await verified()) {
-        if (granted) throw meetingError('shared_document_readback_changed');
+        if (granted || state.figureDelivery?.status === 'verified') throw meetingError('shared_document_readback_changed');
         await call(['docs', '+update', '--doc', token, '--command', 'overwrite', '--doc-format', 'xml', '--content', '-'],
           {input:body, timeoutMs:90_000});
         if (!await verified()) throw meetingError('document_content_unverified');
+      }
+      if (state.figureDelivery?.status === 'verified' && !await verifyFigures(token,state.figureDelivery.placed)) {
+        throw meetingError('meeting_figure_readback_failed');
       }
       if (!granted) {
         await drive('+member-add', token, ['--member-id', audience.id, '--member-type', audience.type,

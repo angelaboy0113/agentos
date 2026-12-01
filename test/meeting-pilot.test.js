@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, mkdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { MeetingPilot, meetingDistributionAudience, meetingSettingsForAssistants } from '../src/control-plane/meeting-pilot.js';
+import { MeetingPilot, meetingDistributionAudience, meetingSettingsForAssistants, sectionsFor } from '../src/control-plane/meeting-pilot.js';
 import { meetingMinutesLayout } from '../src/control-plane/meeting-minutes-layout.js';
 import { createMeetingTransport, meetingError } from '../src/control-plane/meeting-transport.js';
 import { handleLarkCliEvent } from '../src/control-plane/server.js';
@@ -102,6 +103,101 @@ test('all-assistant mode selects only assistants mapped and allowed in the meeti
   const routes = meetingSettingsForAssistants(context, {...settings,allSystemAssistants:true});
   assert.deepEqual(routes.map(({profile,projectId}) => [profile,projectId]), [['pilot','tpm'],['sales','shop']]);
   assert.deepEqual(meetingSettingsForAssistants(context,settings),[settings]);
+});
+
+test('explicit fresh internal meeting chat captures once across restarts and places it only in the matching private topic', async t => {
+  let calls = 0;
+  const at=baseTime+3000;
+  const chat = (text,senderId=sender,time=at,type=1) => ({message_type:type,content:text,send_time:String(time),operator:{id:senderId}});
+  const page = {meeting:inMeeting,events:[{payload:{chat_received_items:[
+    chat('等会儿我投屏'),chat('把这页放进纪要','ou_external'),chat('把这页放进纪要',sender,at,3),
+    chat('把这页放进纪要',sender,baseTime-1000),chat('把这页放进纪要'),
+  ]}}]};
+  const {pilot,make,clock}=await fixture(t,{
+    events:async()=>page,details:async()=>inMeeting,
+    screenshot:async()=>{calls++;return 'a'.repeat(64);},
+  });
+  pilot.settings={...settings,screenshotProfiles:['pilot']};
+  clock(at+2000);
+  const item={id:'mtg-0123456789abcdef',phase:'recording',profile:'pilot',chatId:'oc_pilot',
+    projectId:'tpm',meetingId,joinedAt:baseTime,sentences:{abc:{start:at,speaker:'甲',text:'按售达方判断分流'},
+      other:{start:at+70000,speaker:'乙',text:'另一个议题'}}};
+  await pilot.record(item);
+  assert.equal(calls,1);
+  const restored=make();
+  await restored.ready;
+  t.after(()=>restored.close());
+  restored.settings=pilot.settings;
+  const resumed=restored.sessions.get(item.id);
+  await restored.record(resumed);
+  assert.equal(calls,1);
+  resumed.summary={...empty(),topics:[{...output.topics[0],decisionSentenceIds:['abc']},
+    {...output.topics[0],title:'另一个议题',sentenceIds:['other'],decisionSentenceIds:['other']}]};
+  const sections=sectionsFor(resumed);
+  assert.equal(sections[1].figures.length,1);
+  assert.equal(sections[2].figures,undefined);
+  assert.ok(sectionsFor(resumed,true).every(section=>!section.figures));
+  const html=meetingMinutesLayout(sections,{includeFigures:true}).body;
+  assert.ok(html.indexOf('会中截图｜')>html.indexOf('按售达方判断分流',html.indexOf('分议题记录')));
+  assert.ok(html.indexOf('会中截图｜')<html.indexOf('另一个议题',html.indexOf('分议题记录')));
+});
+
+test('native meeting document verifies the inline image before sharing and rolls back to text if placement fails', async t => {
+  const {context}=await fixture(t,{});
+  const directory=path.join(context.config.dataDir,'meeting-sessions');
+  await mkdir(directory,{recursive:true});
+  const session={appId:agent.appId,id:'mtg-0123456789abcdef',meetingId};
+  const imageId='f'.repeat(16),filename=session.id+'-'+imageId+'.jpg';
+  const bytes=Buffer.from([0xff,0xd8,0xff,0xd9]),sha256=createHash('sha256').update(bytes).digest('hex');
+  const text=(id,content)=>({block_id:id,text:{elements:[{text_run:{content}}]}});
+  const caption='会中截图｜2026/12/1 16:05:00';
+  const figure={id:imageId,caption,sha256};
+  const sections=[{head:'议题 1｜订单分流',lines:['最终决定｜按售达方判断分流'],figures:[figure]}];
+  let blocks=[], xml='',members=[],failMove=false;
+  const transport=createMeetingTransport(context,settings,async (args,options)=>{
+    const [module,cmd,route]=args;
+    assert.equal(args[args.indexOf('--as')+1],'bot');
+    if(cmd==='+meeting-screenshot'){
+      assert.equal(options.cwd,directory);
+      await writeFile(path.join(directory,filename),bytes);
+      return {data:{size_bytes:bytes.length,sha256}};
+    }
+    if(cmd==='+permission-get-setting')return {data:{permission_public:{link_share_entity:'closed',external_access_entity:'closed'}}};
+    if(cmd==='+member-list')return {data:{items:members}};
+    if(cmd==='+member-add'){
+      assert.equal(blocks.some(b=>b.block_type===27),!failMove);
+      members=[{member_id:sender,member_type:'openid',perm:'view'}];
+      return {data:{}};
+    }
+    if(module==='api'&&cmd==='POST')return {data:{document:{document_id:'docToken'}}};
+    if(route.endsWith('/raw_content'))return {data:{content:xml.replace(/<[^>]+>/g,' ')}};
+    if(route.endsWith('/children'))return {data:{items:blocks}};
+    if(cmd==='+media-insert'){
+      assert.deepEqual(await readFile(path.join(options.cwd,filename)),bytes);
+      blocks.push({block_id:'imageBlock',block_type:27,image:{token:'imageToken'}});
+    }else if(args.includes('block_move_after')){
+      if(failMove)throw Error('platform move failed');
+      const image=blocks.pop();
+      blocks.splice(1,0,image);
+    }else if(args.includes('overwrite')){
+      xml=options.input;
+      blocks=xml.includes(caption)?[text('figureAnchor',caption),text('nextBlock','还待确认')]:[];
+    }else assert.fail('unexpected operation');
+    return {ok:true};
+  });
+  assert.equal(await transport.screenshot(session,imageId,directory),sha256);
+  assert.equal((await stat(path.join(directory,filename))).mode&0o777,0o600);
+  const audience={type:'openid',id:sender,perm:'view'};
+  const first={};
+  await transport.document(session,'纪要',sections,audience,first,async()=>{},{styled:true});
+  assert.equal(first.figureDelivery.status,'verified');
+  await transport.document(session,'纪要',sections,audience,first,async()=>{},{styled:true});
+  assert.equal(blocks.filter(b=>b.block_type===27).length,1);
+  members=[];failMove=true;
+  const fallback={};
+  await transport.document(session,'纪要',sections,audience,fallback,async()=>{},{styled:true});
+  assert.equal(fallback.figureDelivery.status,'omitted');
+  assert.ok(!xml.includes(caption));
 });
 
 test('a new member joins once, resumes recorded pages on restart and publishes only the reviewed requirements', async t => {

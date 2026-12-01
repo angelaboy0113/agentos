@@ -3,7 +3,7 @@ const label = (name, text) => '<p><b>'+escape(name)+'</b>　'+escape(text)+'</p>
 const list = rows => '<ul>'+rows.map(item => '<li>'+escape(item)+'</li>').join('')+'</ul>';
 const stripSourceTimes = line => line.replace(/（\d{4}\/\d{1,2}\/\d{1,2} \d{1,2}:\d{2}:\d{2}(?:、\d{4}\/\d{1,2}\/\d{1,2} \d{1,2}:\d{2}:\d{2})*）$/, '');
 
-export function meetingMinutesLayout(sections) {
+export function meetingMinutesLayout(sections,{includeFigures=false}={}) {
   const overview = sections.find(s => s.head === '材料来源与覆盖');
   const topics = sections.filter(s => s.head.startsWith('议题 '));
   const actions = (sections.find(s => s.head === '待办')?.lines ?? []).map(stripSourceTimes);
@@ -52,6 +52,7 @@ export function meetingMinutesLayout(sections) {
         const pending = value === '待确认。';
         body.push('<callout emoji="'+(pending?'🟡':'📌')+'" background-color="'+(pending?'light-yellow':'light-blue')+'">'+label(key,value)+'</callout>');
         evidence.push(value);
+        if (includeFigures) for (const figure of topic.figures ?? []) body.push('<p>'+escape(figure.caption)+'</p>');
       } else add(key,value);
     }
     if (quotes.length) appendix.push('<h2>'+escape(title)+'</h2>',...quotes);

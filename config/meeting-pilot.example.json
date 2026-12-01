@@ -2,6 +2,7 @@
   "enabled": false,
   "allSystemAssistants": true,
   "attendeeDelivery": true,
+  "screenshotProfiles": [],
   "chatId": "oc_YOUR_PRD_GROUP_ID",
   "documentOrigin": "https://your-tenant.feishu.cn"
 }
