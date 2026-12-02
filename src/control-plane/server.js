@@ -12,7 +12,7 @@ import {getHeapStatistics} from 'node:v8';
 import {stateView,questionStateView} from '../shared/state-view.js';
 import {ReceptionService} from './reception.js';
 import {loadReceptionPolicy,receptionSensitive} from '../shared/reception-policy.js';
-import {cloudSheetTarget,readCloudSheet,CloudSheetError,registerCloudSheetInput,registerCloudDocumentInput,restoreCloudSheetInput} from '../shared/feishu-cloud-sheet.js';
+import {cloudSheetTarget,readCloudSheet,CloudSheetError,registerCloudSheetInput,registerCloudDocumentInput,restoreCloudSheetInput,taskCloudSheet} from '../shared/feishu-cloud-sheet.js';
 import {LongInvestigationNotices} from './long-investigation-notices.js';
 import {SuccessStickers} from './success-stickers.js';
 import{assertTaskReadScope,loadIntegrationProjects,planTaskRead}from '../shared/integration-peers.js';
@@ -520,6 +520,32 @@ async function route(context) {
     return json(response,200,result);
   }
 
+  const taskSheetMatch=url.pathname.match(/^\/api\/v1\/jobs\/([^/]+)\/task-sheet$/);
+  if(request.method==='POST'&&taskSheetMatch){
+    requireBearer(request,config.runnerToken,'runner');
+    const body=await readJson(request),id=decodeURIComponent(taskSheetMatch[1]);
+    const original=await store.getJob(id);
+    const recheck=async()=>{
+      const current=await stateView(store,s=>{
+        const j=s.jobs.find(x=>x.id===id),q=s.questions?.[j?.questionId];
+        return j&&q&&!q.withdrawnAt&&!q.closedAt&&!q.archivedAt&&!q.prd
+          &&j.projectId===q.projectId&&j.originProfile===q.profile&&j.chatId===q.chatId?j:null;
+      });
+      if(!current||current.status!=='running'||current.taskIntent!=='analysis'||!current.continuousInvestigation
+        ||!current.lease?.id||current.lease.id!==body.leaseId||current.lease.runnerId!==body.runnerId
+        ||current.currentQuestion!==original?.currentQuestion||current.originalQuestion!==original?.originalQuestion
+        ||current.environmentAccess?.scopeHash!==original?.environmentAccess?.scopeHash
+        ||resolveProjectId(context.projects,current.chatId,current.originProfile)!==current.projectId
+        ||context.projects.retiredChatIds?.includes(current.chatId)){
+        throw new CloudSheetError('CLOUD_DOCUMENT_SCOPE','任务身份或授权已经变化，未继续读取原生表格。');
+      }
+    };
+    await recheck();
+    const project=context.projects.projects[original.projectId];
+    const tier=original.environmentAccess?.tier??(original.sourceEnvironment?sourceRuntimeTier(project,original.sourceEnvironment):'unclassified');
+    const result=await taskCloudSheet(context,original,body,recheck,tier);
+    return json(response,200,{result});
+  }
   const websiteMatch=url.pathname.match(/^\/api\/v1\/jobs\/([^/]+)\/website-tool$/);
   if(request.method==='POST'&&websiteMatch){
     requireBearer(request,config.runnerToken,'runner');const body=await readJson(request);const job=await store.getJob(decodeURIComponent(websiteMatch[1]));

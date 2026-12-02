@@ -9,6 +9,55 @@ export function cloudSheetTarget(value){
  try{const u=new URL(value);if(u.protocol!=='https:'||u.username||u.password||u.port||!/(?:^|\.)(?:feishu\.cn|larksuite\.com)$/.test(u.hostname))return null;
  const m=/^\/(wiki|sheets|docx)\/([A-Za-z0-9]+)\/?$/.exec(u.pathname);return m?{kind:m[1],token:m[2]}:null;}catch{return null;}
 }
+export function questionCloudSheets(job){
+ const links=new Map();
+ for(const match of String(job.currentQuestion??job.originalQuestion??'').matchAll(/https:\/\/[^\s<>"')\]，。；]+/g)){
+  const url=match[0],target=cloudSheetTarget(url);
+  if(target?.kind!=='sheets')continue;
+  const parsed=new URL(url),baseUrl=parsed.origin+'/sheets/'+target.token;
+  const selected=parsed.searchParams.get('sheet');
+  const sheetId=/^[A-Za-z0-9]+$/.test(selected??'')?selected:null;
+  const ref='sheet-'+createHash('sha256').update(JSON.stringify([baseUrl,sheetId])).digest('hex').slice(0,20);
+  if(!links.has(ref))links.set(ref,{ref,baseUrl,sheetId});
+ }
+ return [...links.values()];
+}
+
+export async function taskCloudSheet(context,job,input,recheck,tier){
+ const {ref,operation,args={}}=input??{};
+ const target=questionCloudSheets(job).find(s=>s.ref===ref);
+ if(!target||!['catalog','read'].includes(operation)||!args||typeof args!=='object'||Array.isArray(args)
+   ||operation==='catalog'&&Object.keys(args).length||operation==='read'&&target.sheetId&&args.sheetId!==target.sheetId)throw invalid();
+ const environment={kind:'website',projectId:job.projectId,baseUrl:target.baseUrl,tier};
+ const subject={...job,environmentAccess:job.environmentAccess
+  ? {...job.environmentAccess,websiteTarget:undefined} : undefined};
+ const options={authorizeDocument:recheck};
+ if(operation==='catalog'){
+  const data=await readCloudSheet(context.feishu,subject,environment,'connection',{},options);
+  const sheets=data.sheets.filter(s=>!s.hidden&&(!target.sheetId||s.sheetId===target.sheetId));
+  if(target.sheetId&&!sheets.length)throw invalid();
+  const headers=[];
+  // Capture only row one here. The model can select further bounded ranges
+  // without switching or reopening the independent database read grant.
+  for(const sheet of sheets){
+   if(!sheet.rowCount||!sheet.columnCount)continue;
+   const result=await readCloudSheet(context.feishu,subject,environment,'read_cloud_sheet',
+    {sheetId:sheet.sheetId,startRow:1,endRow:1,startColumn:1,endColumn:Math.min(sheet.columnCount,200)},options);
+   headers.push({sheetId:sheet.sheetId,range:result.range,values:result.values[0]??[],revision:result.revision,readAt:result.readAt,completeHeaderWidth:sheet.columnCount<=200});
+  }
+  await recheck();
+  return {ref,nativeDocument:true,sheets,headers};
+ }
+ if(!Number.isSafeInteger(args.endRow)||!Number.isSafeInteger(args.startRow)
+   ||!Number.isSafeInteger(args.endColumn)||!Number.isSafeInteger(args.startColumn)
+   ||(args.endRow-args.startRow+1)*(args.endColumn-args.startColumn+1)>10000)throw invalid();
+ const data=await readCloudSheet(context.feishu,subject,environment,'connection',{},options);
+ if(!data.sheets.some(s=>!s.hidden&&s.sheetId===args.sheetId))throw invalid();
+ const result=await readCloudSheet(context.feishu,subject,environment,'read_cloud_sheet',args,options);
+ await recheck();
+ const registered=await registerCloudSheetInput(context.store,context.config.dataDir,subject,environment,result);
+ return {ref,...registered,...(!registered.inputAttachment?{values:result.values}:{})};
+}
 export function cloudReadRoute(route){return route==='/open-apis/wiki/v2/spaces/get_node'||/^\/open-apis\/docx\/v1\/documents\/[A-Za-z0-9]+\/blocks$/.test(route)||/^\/open-apis\/sheets\/v3\/spreadsheets\/[A-Za-z0-9]+\/sheets\/query$/.test(route)||/^\/open-apis\/sheets\/v2\/spreadsheets\/[A-Za-z0-9]+\/values\/[A-Za-z0-9]+(?:!|%21)[A-Z]+[0-9]+%3A[A-Z]+[0-9]+$/i.test(route);}
 export class CloudSheetError extends Error{constructor(code,message){super(message);this.code=code;this.statusCode=400;}}
 const invalid=()=>new CloudSheetError('CLOUD_DOCUMENT_INPUT','使用当前文档元数据返回的sheetId和有效行列范围；此工具只读取本任务已批准的表格，不接受其他URL。');

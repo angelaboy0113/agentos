@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {cloudSheetTarget,cloudReadRoute,readCloudSheet,registerCloudDocumentInput,nativeInputDataset,registerCloudSheetInput}from'../src/shared/feishu-cloud-sheet.js';import{websiteTools}from'../src/runner/environment-job.js';import JSZip from'jszip';import{mkdtemp,readFile,rm,writeFile}from'node:fs/promises';import os from'node:os';import path from'node:path';import{createHash}from'node:crypto';import{createEnvironmentTools}from'../src/runner/environment-tools.js';import{ReportDatasets}from'../src/runner/report-datasets.js';import{inspectReport}from'../src/shared/report-inspection.js';import{LarkCliFeishuClient}from'../src/control-plane/lark-cli.js';
+import {cloudSheetTarget,cloudReadRoute,questionCloudSheets,taskCloudSheet,readCloudSheet,registerCloudDocumentInput,nativeInputDataset,registerCloudSheetInput}from'../src/shared/feishu-cloud-sheet.js';import{websiteTools}from'../src/runner/environment-job.js';import JSZip from'jszip';import{mkdtemp,readFile,rm,writeFile}from'node:fs/promises';import os from'node:os';import path from'node:path';import{createHash}from'node:crypto';import{createEnvironmentTools}from'../src/runner/environment-tools.js';import{ReportDatasets}from'../src/runner/report-datasets.js';import{inspectReport}from'../src/shared/report-inspection.js';import{LarkCliFeishuClient}from'../src/control-plane/lark-cli.js';
 import{analysisThreadId}from'../src/runner/codex-executor.js';
 const environment={kind:'website',projectId:'demo',baseUrl:'https://sample.feishu.cn/wiki/Node123'};
 const job={originProfile:'bot-a',projectId:'demo',environmentAccess:{websiteTarget:environment.baseUrl}};
@@ -52,4 +52,36 @@ test('unparsed or damaged files are durable inputs, not permission errors, compl
   assert.equal(saved.fileReceived,true);assert.equal(saved.complete,false);assert.deepEqual(await readFile(state.jobs[0].attachments[0].path),bytes);
   await assert.rejects(registerCloudDocumentInput(store,dir,{...running,lease:{id:'foreign'}},{tier:'prd'},result),/lease changed/);
  }
+});
+
+
+test('posted online-sheet links preserve the selected tab and exclude model-added or unrelated links',()=>{
+ const url='https://sample.feishu.cn/sheets/Sheet123';
+ const currentQuestion=`模板 [第一张](${url}?sheet=tab123&from=copy)，${url}?from=direct&sheet=tab123 ${url}?sheet=other https://sample.feishu.cn/wiki/Other`;
+ const links=questionCloudSheets({currentQuestion,instruction:'https://sample.feishu.cn/sheets/Injected'});
+ assert.deepEqual(links.map(({baseUrl,sheetId})=>[baseUrl,sheetId]),[[url,'tab123'],[url,'other']]);
+ assert.equal(new Set(links.map(link=>link.ref)).size,2);
+});
+
+test('native task sheet reads and registers real values without replacing the active business database grant',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'mixed-sheet-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const grant={environmentId:'business',tier:'prd',scopeHash:'business-grant'};
+ const running={...job,id:'mixed',status:'running',lease:{id:'lease'},attachments:[],environmentAccess:grant,currentQuestion:'https://sample.feishu.cn/sheets/Sheet123?sheet=tab123'};
+ const originals=[['端口','一级菜单'],['0001','费用']];
+ const calls=[];const state={jobs:[running]};const context={config:{dataDir:dir},store:{transact:async fn=>fn(state)},feishu:{cloudRequest:async(route,_args,opts)=>{
+  calls.push(route);assert.equal(opts.profile,'bot-a');assert.ok(route.includes('Sheet123'));
+  if(route.endsWith('/query'))return {sheets:[{...metadata.sheets[0],grid_properties:{row_count:2,column_count:2}},{...metadata.sheets[0],sheet_id:'hidden',hidden:true}]};
+  const range=decodeURIComponent(route.split('/').at(-1));return {revision:2,valueRange:{range,values:range.endsWith('B1')?originals.slice(0,1):originals}};
+ }}};
+ const {ref}=questionCloudSheets(running)[0];const recheck=async()=>assert.equal(running.environmentAccess,grant);
+ const cat=await taskCloudSheet(context,running,{ref,operation:'catalog'},recheck,'prd');
+ assert.deepEqual(cat.sheets.map(sheet=>sheet.sheetId),['tab123']);assert.deepEqual(cat.headers[0].values,originals[0]);
+ const args={sheetId:'tab123',startRow:1,endRow:2,startColumn:1,endColumn:2};
+ const before=calls.length;
+ for(const invalid of [{ref:'foreign',operation:'read',args},{ref,operation:'read',args:{...args,sheetId:'hidden'}},{ref,operation:'read',args:{...args,endRow:10001}}])await assert.rejects(taskCloudSheet(context,running,invalid,recheck,'prd'),e=>e.code==='CLOUD_DOCUMENT_INPUT');
+ assert.equal(calls.length,before);
+ const result=await taskCloudSheet(context,running,{ref,operation:'read',args},recheck,'prd');
+ assert.equal(result.inputAttachment.id,running.attachments[0].id);assert.equal(result.inputAttachment.source.tier,'prd');
+ assert.deepEqual(JSON.parse(await readFile(running.attachments[0].path)).data.valueRange.values,originals);
+ assert.equal(running.environmentAccess,grant);
 });
