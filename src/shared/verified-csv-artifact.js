@@ -11,15 +11,17 @@ const fields=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)
 const strings=values=>Array.isArray(values)&&values.length>0&&values.every(v=>typeof v==='string');
 const fail=message=>{throw Object.assign(new Error(message),{code:'DOCUMENT_INPUT'});};
 
-function boundSource(job,id){
+export function boundVerifiedCsvSource(job,id){
+ if(typeof id!=='string'||!id)fail('CSV来源必须使用当前任务的报表 ID 或已交付附件 ID');
  const current=job.reportFiles?.find(f=>f.id===id);
  if(current?.kind!=='document'&&current?.filename?.endsWith('.csv'))return {...current,sourceJobId:current.sourceJobId??job.id};
- const source=job.attachments?.map(a=>a.source).find(s=>s?.kind==='delivered-report'&&s.report?.id===id);
+ const attachment=job.attachments?.find(a=>a.source?.kind==='delivered-report'&&(a.id===id||a.source.report?.id===id));
+ const source=attachment?.source;
  if(source&&source.projectId===job.projectId&&source.chatId===job.chatId&&source.originProfile===(job.originProfile??job.agentProfile)
-  &&(!source.sourceEnvironment||source.sourceEnvironment===job.sourceEnvironment)&&source.sha256===source.report.sha256&&source.report.kind!=='document'&&source.report.filename.endsWith('.csv')){
+  &&(!source.sourceEnvironment||source.sourceEnvironment===job.sourceEnvironment)&&source.report?.id&&source.sha256===source.report.sha256&&source.report.kind!=='document'&&source.report.filename?.endsWith('.csv')){
   return {...source.report,sourceJobId:source.sourceJobId};
  }
- fail('CSV来源必须是本任务已登记或者同话题当前有权读取的已核验CSV');
+ fail('CSV来源必须是当前任务已登记或者同话题当前有权读取的已核验CSV');
 }
 
 async function rowsFromSource(dataDir,rule,source,headers){
@@ -80,7 +82,9 @@ export async function createVerifiedCsvArtifact(dataDir,directory,job,request){
  let spec;
  try{spec=JSON.parse(request.content);}catch{fail('业务CSV登记须提供可重放JSON来源配方，直接文本或工作区文件本身不能充当依据');}
  if(!fields(spec,['artifactFile','headers','sources','group'])||typeof spec.artifactFile!=='string'||!Array.isArray(spec.sources))fail('业务CSV配方需要 artifactFile、headers 与 sources');
- const {artifactFile,...recipe}=spec,sourceFiles=recipe.sources.map(rule=>boundSource(job,rule?.fileId));
+ const {artifactFile,...recipe}=spec;
+ const sourceFiles=recipe.sources.map(rule=>boundVerifiedCsvSource(job,rule?.fileId));
+ recipe.sources=recipe.sources.map((rule,index)=>({...rule,fileId:sourceFiles[index].id}));
  const result=await replay(dataDir,recipe,sourceFiles);
  const raw=await readArtifactFile(dataDir,job.id,artifactFile);
  const actual=reportCsv(raw.bytes);
@@ -125,7 +129,7 @@ export async function validateNewCsvArtifact(dataDir,job,item){
  const proof=saved.receipt.csvArtifact;
  if(!proof?.sourceFiles?.length)fail('源码阶段的新增CSV必须通过来源配方校验');
  for(const source of proof.sourceFiles){
-  const bound=boundSource(job,source.id);
+  const bound=boundVerifiedCsvSource(job,source.id);
   if(['sourceJobId','filename','sha256','verificationHash'].some(key=>bound[key]!==source[key]))fail('CSV来源文件已变化或超出原读取范围');
  }
  await inspectVerifiedCsvArtifact(dataDir,job,item,saved,{section:'summary'});

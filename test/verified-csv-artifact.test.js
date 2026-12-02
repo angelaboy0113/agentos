@@ -25,10 +25,10 @@ test('business CSV artifact replays matching rows from different bound sources a
  const dir=await mkdtemp(path.join(os.tmpdir(),'aos-artifact-csv-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const a=await source(dir,'parent',['ID','Value'],[['0001','A'],['0001','B'],['0002','X']]);
  const b=await source(dir,'target',['Code','Name'],[['0001','B'],['0003','C']]);
- const input={...job,reportFiles:[b],attachments:[{source:{kind:'delivered-report',sourceJobId:'parent',report:a,sha256:a.sha256,projectId:job.projectId,chatId:job.chatId,originProfile:job.originProfile,sourceEnvironment:job.sourceEnvironment}}]};
+ const input={...job,reportFiles:[b],attachments:[{id:'delivered-verified-parent',source:{kind:'delivered-report',sourceJobId:'parent',report:a,sha256:a.sha256,projectId:job.projectId,chatId:job.chatId,originProfile:job.originProfile,sourceEnvironment:job.sourceEnvironment}}]};
  const {directory}=await prepareArtifactWorkspace(dir,job.id);
  const spec={artifactFile:'grouped.csv',headers:['Identifier','Name'],sources:[
-  {fileId:a.id,filters:[{column:'Value',values:['A','B']}],columns:[{from:'ID'},{from:'Value'}]},
+  {fileId:'delivered-verified-parent',filters:[{column:'Value',values:['A','B']}],columns:[{from:'ID'},{from:'Value'}]},
   {fileId:b.id,filters:[{column:'Name',values:['B','C']}],columns:[{from:'Code'},{from:'Name'}]}
  ],group:{keys:['Identifier'],collect:'Name',label:'Values',separator:'；'}};
  const request={format:'csv',title:'Grouped data',purpose:'Filter approved sources',content:JSON.stringify(spec)};
@@ -39,6 +39,10 @@ test('business CSV artifact replays matching rows from different bound sources a
  await assert.rejects(createDocuments(dir,{...input,sourceEnvironment:'sit'},[request]),/CSV来源/);
  const [file]=await createDocuments(dir,input,[request]);
  await validateNewCsvArtifact(dir,input,file);
+ const duplicate={...spec,sources:[spec.sources[0],{...spec.sources[0],fileId:a.id}]};
+ await assert.rejects(createDocuments(dir,input,[{...request,content:JSON.stringify(duplicate)}]),/不重复/);
+ await assert.rejects(createDocuments(dir,{...input,chatId:'other'},[request]),/CSV来源/);
+
  await assert.rejects(validateNewCsvArtifact(dir,{...input,attachments:[]},file),/CSV来源/);
  const view={...job,reportFiles:[file]};
  assert.equal((await inspectReport(dir,view,{fileId:file.id})).calculationAudit.checkedRows,2);

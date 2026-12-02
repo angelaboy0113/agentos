@@ -65,14 +65,12 @@ async function resolveDocumentRequest(dataDir,job,request){
   const name=text(sheet.name);if(!name||name.length>31||/[\\/?:*\[\]]/.test(name)||names.has(name.toLocaleLowerCase()))fail('工作表名称无效或重复');names.add(name.toLocaleLowerCase());
   if(sheet.sourceReportId){
    let saved=cache.get(sheet.sourceReportId);
-   if(!saved){let source=job.reportFiles?.find(f=>f.id===sheet.sourceReportId&&f.filename.endsWith('.csv')&&f.kind!=='document');
-    if(!source){const input=job.attachments?.find(a=>a.source?.kind==='delivered-report'&&a.source.report?.id===sheet.sourceReportId),s=input?.source;
-     if(s&&s.projectId===job.projectId&&s.chatId===job.chatId&&s.originProfile===(job.originProfile??job.agentProfile)&&(!s.sourceEnvironment||s.sourceEnvironment===job.sourceEnvironment)&&s.sha256===s.report.sha256&&s.report.filename.endsWith('.csv')&&s.report.kind!=='document')source={...s.report,sourceJobId:s.sourceJobId};
-    }
-    if(!source)fail('工作表来源必须是当前任务已经登记或原话题可信附件中的核验CSV');
+   if(!saved){
+    const {boundVerifiedCsvSource}=await import('./verified-csv-artifact.js');
+    const source=boundVerifiedCsvSource(job,sheet.sourceReportId);
     const view=await inspectReport(dataDir,{...job,reportFiles:[...(job.reportFiles??[]),source]},{fileId:source.id});if(view.calculationAudit?.status!=='passed')fail('工作表来源未通过实际内容独立核验');
     const original=await reportFile(dataDir,source.sourceJobId??job.id,source),table=reportCsv(original.content);
-    saved={rows:[table.headers,...table.rows],populationAudit:view.populationAudit??null,proof:{id:source.id,sourceJobId:source.sourceJobId??job.id,sha256:source.sha256,verificationHash:source.verificationHash}};cache.set(source.id,saved);
+    saved={rows:[table.headers,...table.rows],populationAudit:view.populationAudit??null,proof:{id:source.id,sourceJobId:source.sourceJobId??job.id,sha256:source.sha256,verificationHash:source.verificationHash}};cache.set(sheet.sourceReportId,saved);
    }
    resolved.push({name,rows:saved.rows});bindings.push({name,role:'data',...saved.proof,rowCount:saved.rows.length-1,columnCount:saved.rows[0].length,populationAudit:saved.populationAudit?{selected:{datasetRef:saved.populationAudit.selected.datasetRef,keyColumn:saved.populationAudit.selected.keyColumn,rowCount:saved.populationAudit.selected.rowCount},comparisons:saved.populationAudit.comparisons.map(c=>({datasetRef:c.datasetRef,keyColumn:c.keyColumn,rowCount:c.rowCount,onlyReferenceCount:c.onlyReferenceCount,onlyFileCount:c.onlyFileCount}))}:null});
   }else{
