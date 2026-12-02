@@ -1,17 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { publishSequenceDocument, sequenceDocumentBody, sequenceDocumentRequested } from '../src/control-plane/sequence-document.js';
+import { diagramCardText, publishSequenceDocument, sequenceDocumentBody, sequenceDocumentRequested } from '../src/control-plane/sequence-document.js';
 
 const markdown = '# 开户\n\n\x60\x60\x60mermaid\nsequenceDiagram\n  actor A as 经办人\n  participant B as 服务\n  A->>B: 申请 & 回执\n\x60\x60\x60';
-test('only an explicit online sequence request selects the native board route', () => {
+test('diagram creation selects online delivery by default and respects explicit alternative formats', () => {
   assert(sequenceDocumentRequested('把开户时序图做成飞书在线文档给我'));
+  assert(sequenceDocumentRequested('在生产环境中，给我输出一份进销存管理的功能PC端和APP端的时序图'));
+  assert(sequenceDocumentRequested('把跨系统审批与回滚做成泳道图'));
+  assert(sequenceDocumentRequested('画一下采购审批的端到端流程'));
+  assert(sequenceDocumentRequested('订单退款状态图'));
   assert(!sequenceDocumentRequested('输出开户时序图，发 Markdown 文档给我'));
   assert(!sequenceDocumentRequested('给我时序图，不需要生成飞书文档'));
+  assert(!sequenceDocumentRequested('生成退款流程图，导出 PNG'));
+  assert(!sequenceDocumentRequested('给我解释一下这个泳道图'));
+  assert(!sequenceDocumentRequested('给我画一张生日海报'));
+  assert(!sequenceDocumentRequested('查下流程里的审批人'));
   const {body,sources}=sequenceDocumentBody(markdown);
   assert.equal(sources.length,1);
   assert.match(body,/<whiteboard type="mermaid">/);
   assert.match(body,/A-&gt;&gt;B: 申请 &amp; 回执/);
   assert.throws(()=>sequenceDocumentBody(markdown.replace('A->>B','click A\n  A->>B')),/SEQUENCE_DIAGRAM_CONTENT/);
+  const flow='### 跨系统审批\n\n\x60\x60\x60mermaid\nflowchart TD\n  subgraph 业务\n  A[发起审批] --> B{审核通过}\n  end\n  B --> C[更新状态]\n\x60\x60\x60';
+  assert.equal(sequenceDocumentBody([markdown,flow].join('\n\n')).sources.length,2);
+  assert.throws(()=>sequenceDocumentBody(flow.replace('B --> C','A --> C; click A "doSomething"; B --> C')),/SEQUENCE_DIAGRAM_CONTENT/);
+  assert.equal(diagramCardText([markdown,flow].join('\n\n')),'# 开户\n\n### 跨系统审批');
 });
 
 test('online delivery verifies closed access and exact diagram before granting the requester', async () => {

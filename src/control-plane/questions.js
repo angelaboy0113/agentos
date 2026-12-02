@@ -11,6 +11,8 @@ import { createId } from '../shared/protocol.js';
 import { conversationCard, jobCard, publicText,jobActionVersion } from './message-cards.js';
 import { conversationTerminalMention, jobTerminalMention, failureNotice, requesterMentionText } from './requester-mention.js';
 import { isAdministrator, isTaskCreator } from './authorization.js';
+import { diagramCardText } from './sequence-document.js';
+import { currentUserQuestion, diagramDocumentRequested } from '../shared/user-request-scope.js';
 export const questionTitle = text => publicText(text).replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\*\*|__|~~|`/g, '').replace(/\s+/g, ' ').trim().slice(0,60) || '附件问题';
 const pending = (turn) => ['queued', 'thinking', 'decided'].includes(turn.status);
 export const activeQuestionJob = (job) => ['queued', 'running', 'cancelling', 'awaiting_approval', 'awaiting_clarification', 'awaiting_environment_approval'].includes(job?.status);
@@ -86,10 +88,15 @@ export function questionView(state, questionId, projects = {}) {
   const outstanding = state.conversations.some((item) => item.questionId === q.id && pending(item));
   const missingSetup = Boolean(turn.setupPending && (turn.decision?.action==='request_environment_setup'||turn.decision?.environmentSetup) && !enrollment && !activeQuestionJob(job));
   const useJob = !missingSetup && job && (activeQuestionJob(job) || turn.outcome?.jobId || turn.outcome?.nextJobId || Date.parse(job.updatedAt)>=Date.parse(turn.createdAt));
+  const sequence = useJob && q.sequenceDocument?.jobId===job.id
+    && q.sequenceDocument.generation===q.generation ? q.sequenceDocument : null;
+  const diagramDisplay = useJob && !q.prd && job.taskIntent==='analysis'
+    && (sequence || diagramDocumentRequested(currentUserQuestion(job)));
   const notice=enrollmentNotice(enrollment);
   const displayTurn={...turn,setupStatus:enrollment?.status,setupLoginIssue:enrollment?.loginIssue,setupHasCredentials:Boolean(enrollment?.credentialReceivedAt),setupPending:Boolean(enrollment)||turn.setupPending,...(notice?{response:notice}: {})};
-  const shown = useJob ? job : displayTurn;
-  let card = useJob ? jobCard(job, Date.now(), { startAt: q.createdAt }) : conversationCard(displayTurn, Date.now(), { prd: !!q.prd });
+  const shown = useJob ? diagramDisplay && job.result
+    ? {...job,result:{...job.result,finalMessage:diagramCardText(job.result.finalMessage)}} : job : displayTurn;
+  let card = useJob ? jobCard(shown, Date.now(), { startAt: q.createdAt }) : conversationCard(displayTurn, Date.now(), { prd: !!q.prd });
   if (!useJob) card = addQuestionProgress(card, state, q, enrollment);
   const recovery=!q.prd&&Object.values(state.recoveryEvents??{}).filter(e=>e.questionId===q.id&&e.jobId===job?.id&&e.profile===q.profile&&e.projectId===q.projectId&&e.chatId===q.chatId&&['blocked','failed','awaiting_clarification'].includes(job?.status)&&e.failureAt===job.updatedAt&&['maintenance_required','delegated','diagnosing'].includes(e.status)).at(-1);
   if(recovery&&card.body?.elements)card.body.elements.push({tag:'markdown',content:'**接续核查**\n'+recovery.diagnosis.message+(recovery.status==='maintenance_required'?'\n已登记维护复核；尚未自动确认修复。':'')});
@@ -101,12 +108,14 @@ export function questionView(state, questionId, projects = {}) {
   const prdAnswerVersion = prdFormVersion(q, job);
   const prdClarification = Boolean(prdAnswerVersion && (q.prd.intake || needsPrdAnswer(job)));
   const prdDeliveryComplete = prdDelivered(q, job);
-  const sequence = useJob && q.sequenceDocument?.jobId===job.id
-    && q.sequenceDocument.generation===q.generation ? q.sequenceDocument : null;
-  if (sequence?.phase==='delivered') card.body.elements.push({tag:'markdown',content:`[打开飞书时序图（提问者可读）](${sequence.url})`});
+  if (sequence?.phase==='delivered') card.body.elements.unshift({tag:'markdown',content:`[打开飞书图解文档（提问者可读）](${sequence.url})`});
+  if (sequence?.phase==='pending') {
+    if(card.header.template==='green')card.header.template='blue';
+    card.body.elements.unshift({tag:'markdown',content:'正在生成飞书图解文档。'});
+  }
   if (sequence?.phase==='failed') {
     if(card.header.template==='green')card.header.template='orange';
-    card.body.elements.push({tag:'markdown',content:'飞书时序图尚未完成发布或权限核验，已保留分析结果。'});
+    card.body.elements.unshift({tag:'markdown',content:'飞书图解文档尚未完成发布或权限核验，已保留分析结果。'});
   }
   if (q.prd) {
     const d = q.prd.delivery;
@@ -171,6 +180,7 @@ export function questionView(state, questionId, projects = {}) {
     }
   }
   if (!q.prd) mention=failureNotice(mention,{card,terminal,profile:q.profile,chatType:root.chatType,visibility:q.visibility,occurredAt:useJob?job.updatedAt:turn.completedAt??turn.aiCompletedAt??turn.createdAt},projects);
+  if (sequence?.phase==='pending') mention=null;
   if (mention && q.replyInThread) mention.replyInThread = true;
   const currentResult=useJob ? shown.result?.finalMessage ?? '' : shown.response ?? '';
   const priorJobs=state.jobs.filter(j=>j.questionId===q.id && j.id!== (useJob?job.id:null) && j.result?.finalMessage);

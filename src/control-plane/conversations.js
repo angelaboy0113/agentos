@@ -4,6 +4,7 @@ import {requesterMentionText} from './requester-mention.js';
 import {publicStickerPolicy} from './success-stickers.js';
 import {bindReattachedReports,deliveredReportInputs,boundReportInput} from '../shared/report-followup.js';
 import {requestedDocumentFormats} from '../shared/document-artifacts.js';
+import {diagramDocumentRequested} from '../shared/user-request-scope.js';
 import {addressCard,addressText} from './reply-addressing.js';
 import {readBusinessDefinitions,recordBusinessDefinitions} from '../shared/business-definitions.js';
 import {sourceEnvironmentForTier,explicitSourceEnvironment,sourceEnvironmentConflict,confirmedSourceEnvironment} from '../shared/source-environments.js';
@@ -320,6 +321,10 @@ export class ConversationService {
             catch { decision.definitionSaveFailed=true;decision.reply+='\n本次口径尚未成功保存为共享版本，不能声称已记住；仍保留原问题继续处理。'; }
           }
           if (this.context.knowledge&&!decision.definitionUpdates?.length) decision = await this.context.knowledge.reuse(turn, input.project?.id, decision, input);
+          if (input.diagramDelivery && decision.action==='reply') {
+            decision={...decision,action:'create_task',intent:'analysis',jobId:'',reply:'',
+              knowledgeReceipt:null,instruction:turn.content};
+          }
           await this.update(turn.id, { status: 'decided', decision, timing: decision.timing ?? { aiMs: Date.now() - aiStarted },
             attachmentPool: input.attachments, aiCompletedAt: new Date().toISOString() });
         } catch (error) {
@@ -477,6 +482,8 @@ export class ConversationService {
       assistantFeatures: {successSticker:publicStickerPolicy(this.context.agents,turn.profile)},
       sourcePolicy: { version: 'folder-evidence-v1', checkedNow: false,
         rule: '聊天未检查当前磁盘。历史回答、清单、旧工作区结果不代表当前文件存在或缺失。用户要求查看当前文件或实现时 requiresSourceInspection=true，创建新的只读调查；不要让用户补齐旧工作区没有带入的源码。' },
+      ...(this.context.sequenceDocuments && projectId && diagramDocumentRequested(turn.content) && !state.questions?.[turn.questionId]?.prd
+        ? {diagramDelivery:'创建只读 analysis，任务内按证据制作图，最终由系统通过飞书画板文档交付。业务范围有实际缺口时走现有澄清流程，聊天回复不要贴图代码。'} : {}),
       project: projectId ? { id: projectId, name: projects.projects[projectId]?.displayName ?? projectId,
         sourceDirectory: projects.projects[projectId]?.repoPath ?? null,
         sourceEnvironments: sourceEnvironmentCatalog(projects.projects[projectId]),
@@ -597,7 +604,7 @@ export class ConversationService {
         const project = projects.projects[projectId];
         const selected = decision.sourceEnvironment || explicitSourceEnvironment(project, turn.content);
         documentOnly = decision.requiresSourceInspection === false && !environmentAccess && !selected
-          && requestedDocumentFormats(turn.content).length > 0;
+          && (requestedDocumentFormats(turn.content).length > 0 || Boolean(this.context.sequenceDocuments && diagramDocumentRequested(turn.content)));
         try {
           if (!documentOnly) sourceEnvironment = environmentAccess
             ? sourceEnvironmentForTier(project, environmentAccess.tier, decision.sourceEnvironment)

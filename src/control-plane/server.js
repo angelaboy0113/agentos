@@ -188,15 +188,20 @@ export async function createControlPlane(overrides = {}) {
 }
 
 export async function repairStaleTerminalQuestionCards(context) {
-  const entries=await stateView(context.store,s=>Object.entries(s.cardMessages??{}).map(([key,saved])=>({key,saved,status:s.questions?.[key.slice(9)]?.archivedAt?null:questionJob(s,key.replace(/^question:/,''))?.status}))), repairs = [];
+  const entries=await stateView(context.store,s=>Object.entries(s.cardMessages??{}).map(([key,saved])=>{
+    const q=s.questions?.[key.slice(9)],job=q&&!q.archivedAt?questionJob(s,q.id):null;
+    const document=q?.sequenceDocument;
+    const diagramUrl=document?.phase==='delivered'&&document.jobId===job?.id&&document.generation===q.generation?document.url:null;
+    return {key,saved,status:job?.status,diagramUrl};
+  })), repairs = [];
   const terminalLabels = { cancelled: '已取消', failed: '执行失败', blocked: '任务受阻', completed: '当前阶段已完成' };
-  for (const {key,saved,status} of entries) {
+  for (const {key,saved,status,diagramUrl} of entries) {
     if (!key.startsWith('question:') || !saved.messageId) continue;
     const questionId = key.slice('question:'.length);
     if (!['completed', 'blocked', 'failed', 'cancelled'].includes(status)) continue;
     const serialized = JSON.stringify(saved.card ?? {});
     const header = saved.card?.header?.subtitle?.content ?? saved.card?.header?.title?.content ?? '';
-    if (!/"action":"(?:cancel|refresh)"/.test(serialized) && header.includes(terminalLabels[status])) continue;
+    if ((!diagramUrl || serialized.includes(diagramUrl)) && !/"action":"(?:cancel|refresh)"/.test(serialized) && header.includes(terminalLabels[status])) continue;
     if (saved.terminalMention && !saved.terminalMention.kind) {
       const view = await stateView(context.store,s=>questionView(s, questionId, context.projects));
       repairs.push(context.cards.upsert(key, view.card, view.destination, { terminal: true, immediate: true,

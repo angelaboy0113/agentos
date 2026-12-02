@@ -1,7 +1,7 @@
 import { runLarkCli } from './lark-cli.js';
 import { createHash } from 'node:crypto';
 import { resolveProjectId } from '../shared/project-scope.js';
-import { currentUserQuestion } from '../shared/user-request-scope.js';
+import { currentUserQuestion, diagramDocumentRequested } from '../shared/user-request-scope.js';
 import { stateView } from '../shared/state-view.js';
 
 const tokenPattern = /^[A-Za-z0-9_-]{6,150}$/;
@@ -10,11 +10,10 @@ const escape = value => value.replace(/[&<>]/g, char => ({'&':'&amp;','<':'&lt;'
 const unescape = value => value.replace(/&(amp|lt|gt|quot|apos|#39);/g,
   (_, entity) => ({amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",'#39':"'" }[entity]));
 
-export function sequenceDocumentRequested(text = '') {
-  return /时序图|sequence diagram|sequenceDiagram/i.test(text)
-    && /(?:飞书(?:在线|云)?文档|在线飞书文档|(?:Feishu|Lark) (?:online )?(?:doc|document))/i.test(text)
-    && /输出|做成|生成|给我|制作|交付|写入|放进|create|export|deliver|send/i.test(text)
-    && !/(?:不要|无需|不用|别做|不需要)\s*(?:生成|创建|做成|发)?\s*飞书(?:在线|云)?文档/.test(text);
+export const sequenceDocumentRequested = diagramDocumentRequested;
+
+export function diagramCardText(markdown = '') {
+  return typeof markdown === 'string' ? markdown.replaceAll(fence,'').replace(/\n{3,}/g,'\n\n').trim() : '';
 }
 
 export function sequenceDocumentBody(markdown) {
@@ -27,10 +26,13 @@ export function sequenceDocumentBody(markdown) {
   let body = '', offset = 0;
   for (const block of markdown.matchAll(fence)) {
     const source = block[1].trim().replace(/\r\n/g,'\n');
-    if (!/^sequenceDiagram\s*\n/.test(source)
-      || !/^\s*(?:actor|participant)\s+\w+/m.test(source)
-      || !/^\s*\w+\s*(?:-+>?[>x)]|<<-+>>)/m.test(source)
-      || /^(?:\s*)(?:%%\{|link\b|links\b|click\b)/im.test(source)
+    const sequence = /^sequenceDiagram\s*\n/.test(source)
+      && /^\s*(?:actor|participant)\s+\w+/m.test(source)
+      && /^\s*\w+\s*(?:-+>?[>x)]|<<-+>>)/m.test(source);
+    const flowchart = /^(?:flowchart|graph)\s+(?:TB|TD|BT|RL|LR)[ \t]*\n/.test(source)
+      && /(?:-->|-.->|==>)/.test(source);
+    if (!(sequence || flowchart)
+      || /%%\{|(?:^|;)\s*(?:links?|click)\b/im.test(source)
       || /(?:https?:\/\/|javascript:|data:|file:)|<(?!br\s*\/?\s*>)/i.test(source)) {
       throw Error('SEQUENCE_DIAGRAM_CONTENT');
     }
@@ -107,7 +109,7 @@ export class SequenceDocumentDelivery {
     const q = state.questions?.[job?.questionId];
     if (!q || q.withdrawnAt || q.closedAt || q.archivedAt || q.prd || job.prd || job.status!=='completed'
       || job.taskIntent!=='analysis' || job.result?.outcome!=='ready' || !job.result.handoffGate?.passed
-      || !sequenceDocumentRequested(currentUserQuestion(job))
+      || !diagramDocumentRequested(currentUserQuestion(job))
       || state.jobs.findLast(item=>item.questionId===q.id)?.id!==jobId
       || q.profile!==job.originProfile || q.senderId!==job.senderId || q.chatId!==job.chatId
       || q.projectId!==job.projectId || resolveProjectId(this.context.projects,q.chatId,q.profile)!==q.projectId) return null;
@@ -148,6 +150,7 @@ export class SequenceDocumentDelivery {
     });
     try {
       await save('pending',checkpoint);
+      await this.publishQuestion(this.context,q.id).catch(()=>{});
       const result = await publishSequenceDocument({profile:q.profile,appId:app.appId,requester:q.senderId,
         title:String(q.title).replace(/[\r\n]/g,' ').slice(0,100),markdown,checkpoint,
         documentOrigin:this.documentOrigin,cliEntry:this.context.config.feishu.cliEntry,

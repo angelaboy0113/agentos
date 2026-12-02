@@ -1,6 +1,22 @@
 // Preserve history for reference resolution without turning every ancestor into
 // another acceptance target. A new question has its own root user message.
 export const currentUserQuestion=job=>job.currentQuestion??job.originalQuestion??job.instruction??'';
+
+export function diagramDocumentRequested(text = '') {
+  const diagram = /时序图|序列图|流程图|泳道图|状态图|状态机图|流程示意图|sequence\s*diagram|flow\s*chart|swimlane diagram|state diagram/i;
+  const drawProcess = /(?:画(?:一下|一张|一份)?|绘制)[^。！？；\n]{0,36}(?:流程|链路|交互)|(?:跨系统|多系统|复杂|端到端).{0,12}(?:交互|流程|链路).{0,12}(?:画图|画出来|配图|示意图|图解|图片)/i;
+  if (!diagram.test(text) && !drawProcess.test(text)) return false;
+  if (/(?:不要|无需|不用|别做|不需要)\s*(?:生成|创建|做成|发)?\s*飞书(?:在线|云)?文档|\b(?:no|without)\s+(?:feishu|lark)\s+(?:doc|document)/i.test(text)) return false;
+  if (/(?:飞书(?:在线|云)?文档|在线飞书文档|(?:Feishu|Lark)\s+(?:online\s+)?doc(?:ument)?)/i.test(text)
+    && /输出|做成|生成|给我|制作|交付|写入|放进|create|export|deliver|send/i.test(text)) return true;
+  if (/(?:发|给|输出|导出|保存为|做成)(?:我)?\s*(?:一[份张个]\s*)?(?:Markdown\s*(?:附件|文档|文件)|Word\s*(?:附件|文档|文件)|PDF\s*(?:附件|文档|文件)|PNG|JPE?G|SVG|代码块|Mermaid\s*(?:源码|代码|文件))|(?:只|仅)(?:要|需|发|给|输出)?\s*(?:一张图|代码|源码|Markdown|PNG|JPE?G|SVG)|\b(?:as|only)\s+(?:a\s+)?(?:png|jpeg|svg|pdf|markdown file)\b/i.test(text)) return false;
+  if (/(?:解释|解读|读懂|检查|审阅|核对).{0,28}(?:流程图|时序图|泳道图|状态图)|(?:流程图|时序图|泳道图|状态图).{0,12}(?:怎么看|怎么读|是什么意思)/.test(text)
+    && !/(?:画|绘制|生成|制作|重做|输出|补).{0,30}(?:流程图|时序图|泳道图|状态图)/.test(text)) return false;
+  if (drawProcess.test(text)) return true;
+  return /(?:画|绘制|做|出|制作|给|生成|输出|提供|补|整理|需要|要一[份张])[^。！？；\n]{0,85}(?:时序图|序列图|流程图|泳道图|状态图|状态机图|流程示意图|画图|画出来|配图|示意图|图解|图片)|\b(?:draw|create|generate|make|provide)\b[^.!?\n]{0,85}\b(?:sequence\s*diagram|flow\s*chart|swimlane diagram|state diagram)\b/i.test(text)
+    || (!/[问吗？?]|什么|怎么|如何|解释|审阅|检查|核对|校验|解读|看懂/.test(text)
+      && /(?:时序图|序列图|流程图|泳道图|状态图|状态机图|流程示意图|sequence\s*diagram|flow\s*chart|swimlane diagram|state diagram)[。！!\s]*$/i.test(text));
+}
 export function fieldMappingContract(job){
  const text=currentUserQuestion(job);
  if(!/字段(?:名|映射|对应)|(?:数据库|表).{0,12}字段|\b(?:field|column)\s+(?:names?|mapping)\b/i.test(text))return null;
