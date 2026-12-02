@@ -8,7 +8,7 @@ export function normalizePrdDraftLinks(text) {
   const canonical = String(text ?? '').replace(/https:\/\/[^\s<>"\]），。；！？、】]+/gi, match => {
     const candidate = match.replace(/[),.;!?]+$/, '');
     const target = cloudSheetTarget(candidate);
-    if (!target || target.kind === 'sheets') return match;
+    if (!target || !['wiki','docx'].includes(target.kind)) return match;
     const { origin, pathname } = new URL(candidate);
     const url = origin + pathname.replace(/\/$/, '');
     links.add(url);

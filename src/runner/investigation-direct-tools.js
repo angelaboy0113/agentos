@@ -15,7 +15,7 @@ import {createHash} from 'node:crypto';
 const objectSchema=properties=>({type:'object',additionalProperties:false,properties,required:Object.keys(properties)});
 const str={type:'string'};
 export const investigationDynamicTools=[
-  {type:'function',name:'agentos_task_sheet',description:'读取本题原话中的飞书电子表格。ref 用宿主提供的引用；operation 为 catalog 或 read；arguments 是 JSON 字符串。read 使用实际 sheetId 及明确的起止行列，允许在业务库仍开启时调用。模板表头优先复用宿主已读的真实单元格。',inputSchema:objectSchema({ref:str,operation:str,arguments:str})},
+  {type:'function',name:'agentos_task_sheet',description:'读取本题原话中的飞书电子表格或上传文件。ref 用宿主提供的引用；operation 为 catalog 或 read；arguments 是 JSON 字符串。read 使用实际 sheetId 及明确的起止行列，允许在业务库仍开启时调用。模板表头优先复用宿主已读的真实单元格。上传文件用 catalog 和空参数，原件可在任务目录读取。',inputSchema:objectSchema({ref:str,operation:str,arguments:str})},
   {type:'function',name:'agentos_source_history',description:'读取本题固定仓库的历史、提交或独立分支。query为原sourceHistoryQuery JSON；沿用固定SHA和范围核验，不结束调查。',inputSchema:objectSchema({query:str})},
   {type:'function',name:'agentos_environment_open',description:'申请本题已授权的数据库/网页/日志/平台只读工具。request为environmentQuery或websiteQuery的JSON；website标明网页申请。只创建工具执行器，不创建另一个模型。先结束当前环境，再打开另一来源。',inputSchema:objectSchema({request:str,website:{type:'boolean'}})},
   {type:'function',name:'agentos_environment_tool',description:'在当前环境直接调用返回目录中的一个工具。arguments为JSON对象字符串，summary是工具目的。留在当前来源时直接选schema、select等具体工具；continue_environment仅交接到明确选定的下一数据源。',inputSchema:objectSchema({tool:str,arguments:str,summary:str})},
@@ -37,7 +37,7 @@ export class InvestigationDirectTools {
     const sheetInputs=[];
     for(const {ref} of questionCloudSheets(this.job)){
       try{sheetInputs.push(await this.call('agentos_task_sheet',{ref,operation:'catalog',arguments:'{}'}));}
-      catch(error){sheetInputs.push({ref,error:'本题电子表格只读查询失败，已保留该来源缺口。可继续其他已授权证据，不得猜表头。',detail:String(error.message??'').slice(0,240)});}
+      catch(error){sheetInputs.push({ref,error:'本题飞书来源只读查询失败，已保留该来源缺口。可继续其他已授权证据，不得猜表头。',detail:String(error.message??'').slice(0,240)});}
     }
     return sheetInputs;
   }

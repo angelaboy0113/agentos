@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {cloudSheetTarget,cloudReadRoute,questionCloudSheets,taskCloudSheet,readCloudSheet,registerCloudDocumentInput,nativeInputDataset,registerCloudSheetInput}from'../src/shared/feishu-cloud-sheet.js';import{websiteTools}from'../src/runner/environment-job.js';import JSZip from'jszip';import{mkdtemp,readFile,rm,writeFile}from'node:fs/promises';import os from'node:os';import path from'node:path';import{createHash}from'node:crypto';import{createEnvironmentTools}from'../src/runner/environment-tools.js';import{ReportDatasets}from'../src/runner/report-datasets.js';import{inspectReport}from'../src/shared/report-inspection.js';import{LarkCliFeishuClient}from'../src/control-plane/lark-cli.js';
+import {cloudSheetTarget,cloudReadRoute,questionCloudSheets,taskCloudSheet,readCloudSheet,registerCloudDocumentInput,nativeInputDataset,registerCloudSheetInput}from'../src/shared/feishu-cloud-sheet.js';import{websiteTools}from'../src/runner/environment-job.js';import JSZip from'jszip';import ExcelJS from'exceljs';import{mkdtemp,readFile,rm,writeFile}from'node:fs/promises';import os from'node:os';import path from'node:path';import{createHash}from'node:crypto';import{createEnvironmentTools}from'../src/runner/environment-tools.js';import{ReportDatasets}from'../src/runner/report-datasets.js';import{inspectReport}from'../src/shared/report-inspection.js';import{LarkCliFeishuClient}from'../src/control-plane/lark-cli.js';
 import{analysisThreadId}from'../src/runner/codex-executor.js';
 const environment={kind:'website',projectId:'demo',baseUrl:'https://sample.feishu.cn/wiki/Node123'};
 const job={originProfile:'bot-a',projectId:'demo',environmentAccess:{websiteTarget:environment.baseUrl}};
@@ -84,4 +84,31 @@ test('native task sheet reads and registers real values without replacing the ac
  assert.equal(result.inputAttachment.id,running.attachments[0].id);assert.equal(result.inputAttachment.source.tier,'prd');
  assert.deepEqual(JSON.parse(await readFile(running.attachments[0].path)).data.valueRange.values,originals);
  assert.equal(running.environmentAccess,grant);
+});
+
+test('direct Drive uploads use the original bot, register the real workbook, and leave the database grant open',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'mixed-drive-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const book=new ExcelJS.Workbook();book.addWorksheet('Targets').addRows([['Code','October'],['0001',12.5]]);
+ const bytes=Buffer.from(await book.xlsx.writeBuffer());
+ const grant={environmentId:'business',tier:'prd',scopeHash:'db-grant'};
+ const url='https://sample.feishu.cn/file/File123';
+ const running={...job,id:'file-mixed',status:'running',lease:{id:'lease'},attachments:[],environmentAccess:grant,currentQuestion:`模板 [工作簿](${url}?from=copy) ${url}`};
+ const sources=questionCloudSheets(running);
+ assert.equal(sources.length,1);assert.equal(sources[0].kind,'file');
+ const {ref}=sources[0], calls=[];
+ const state={jobs:[running]},context={config:{dataDir:dir},store:{transact:async fn=>fn(state)},feishu:{
+  cloudFileTitle:async(token,opts)=>{assert.equal(token,'File123');assert.equal(opts.profile,'bot-a');calls.push('metadata');return 'Targets.xlsx';},
+  cloudDownload:async(token,opts)=>{assert.equal(token,'File123');assert.equal(opts.profile,'bot-a');calls.push('download');return bytes;},
+ }};
+ const recheck=async()=>assert.equal(running.environmentAccess,grant);
+ for(const input of [{ref:'foreign',operation:'catalog'},{ref,operation:'catalog',args:{url:'https://sample.feishu.cn/file/Foreign'}}])await assert.rejects(taskCloudSheet(context,running,input,recheck,'prd'),e=>e.code==='CLOUD_DOCUMENT_INPUT');
+ assert.deepEqual(calls,[]);
+ const result=await taskCloudSheet(context,running,{ref,operation:'catalog'},recheck,'prd');
+ assert.deepEqual(calls,['metadata','download']);
+ assert.equal(result.parseStatus,'parsed');assert.equal(result.structure.sheets[0].title,'Targets');assert.equal(result.structure.values,undefined);
+ assert.equal(result.inputAttachment.source.extension,'xlsx');
+ assert.deepEqual(await readFile(running.attachments[0].path),bytes);
+ assert.equal(running.environmentAccess,grant);
+ await assert.rejects(taskCloudSheet({...context,feishu:{...context.feishu,cloudFileTitle:async()=>{throw Error('99991672');}}},running,{ref,operation:'catalog'},recheck,'prd'),e=>e.code==='CLOUD_DOCUMENT_SCOPE');
+ assert.deepEqual(calls,['metadata','download']);
 });

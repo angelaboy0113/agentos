@@ -135,6 +135,14 @@ export class LarkCliFeishuClient {
       return await readFile(path.join(dir,images[0]));
     }finally{await rm(dir,{recursive:true,force:true});}
   }
+  async cloudFileTitle(token,{profile}={}){
+    if(!/^[A-Za-z0-9]+$/.test(token??'')||!profile)throw Error('Invalid cloud file metadata scope');
+    await mkdir(this.cwd,{recursive:true,mode:0o700});
+    const result=await runLarkCli(['drive','metas','batch_query','--as','bot','--data',
+      JSON.stringify({request_docs:[{doc_token:token,doc_type:'file'}]}),'--json'],
+      {cwd:this.cwd,cliEntry:this.cliEntry,profile});
+    return result.data?.metas?.find(item=>item.doc_token===token&&item.doc_type==='file')?.title;
+  }
   async cloudDownload(fileToken,options={}){
     if(!/^[A-Za-z0-9]+$/.test(fileToken??'')||!options.profile)throw new Error('Invalid cloud file scope');
     await mkdir(this.cwd,{recursive:true,mode:0o700});

@@ -7,18 +7,18 @@ import JSZip from 'jszip';
 // Platform adapter: explicit task document only, GET-only, originating bot identity.
 export function cloudSheetTarget(value){
  try{const u=new URL(value);if(u.protocol!=='https:'||u.username||u.password||u.port||!/(?:^|\.)(?:feishu\.cn|larksuite\.com)$/.test(u.hostname))return null;
- const m=/^\/(wiki|sheets|docx)\/([A-Za-z0-9]+)\/?$/.exec(u.pathname);return m?{kind:m[1],token:m[2]}:null;}catch{return null;}
+ const m=/^\/(wiki|sheets|docx|file)\/([A-Za-z0-9]+)\/?$/.exec(u.pathname);return m?{kind:m[1],token:m[2]}:null;}catch{return null;}
 }
 export function questionCloudSheets(job){
  const links=new Map();
  for(const match of String(job.currentQuestion??job.originalQuestion??'').matchAll(/https:\/\/[^\s<>"')\]，。；]+/g)){
   const url=match[0],target=cloudSheetTarget(url);
-  if(target?.kind!=='sheets')continue;
-  const parsed=new URL(url),baseUrl=parsed.origin+'/sheets/'+target.token;
-  const selected=parsed.searchParams.get('sheet');
+  if(!['sheets','file'].includes(target?.kind))continue;
+  const parsed=new URL(url),baseUrl=parsed.origin+'/'+target.kind+'/'+target.token;
+  const selected=target.kind==='sheets'?parsed.searchParams.get('sheet'):null;
   const sheetId=/^[A-Za-z0-9]+$/.test(selected??'')?selected:null;
   const ref='sheet-'+createHash('sha256').update(JSON.stringify([baseUrl,sheetId])).digest('hex').slice(0,20);
-  if(!links.has(ref))links.set(ref,{ref,baseUrl,sheetId});
+  if(!links.has(ref))links.set(ref,{ref,baseUrl,sheetId,kind:target.kind});
  }
  return [...links.values()];
 }
@@ -32,6 +32,15 @@ export async function taskCloudSheet(context,job,input,recheck,tier){
  const subject={...job,environmentAccess:job.environmentAccess
   ? {...job.environmentAccess,websiteTarget:undefined} : undefined};
  const options={authorizeDocument:recheck};
+ if(target.kind==='file'){
+  if(Object.keys(args).length)throw invalid();
+  const result=await readCloudSheet(context.feishu,subject,environment,'read_cloud_document',{},options);
+  await recheck();
+  const registered=await registerCloudDocumentInput(context.store,context.config.dataDir,subject,environment,result);
+  const {content,structure,...file}=registered;
+  const {values,...details}=structure??{};
+  return {ref,...file,structure:details};
+ }
  if(operation==='catalog'){
   const data=await readCloudSheet(context.feishu,subject,environment,'connection',{},options);
   const sheets=data.sheets.filter(s=>!s.hidden&&(!target.sheetId||s.sheetId===target.sheetId));
@@ -103,13 +112,19 @@ export async function readCloudSheet(client,job,environment,tool,args={},options
  if(!target||environment.kind!=='website'||environment.projectId!==job.projectId||!job.originProfile)throw invalid();
  if(!['connection','read_cloud_sheet','read_cloud_document'].includes(tool)||!args||Array.isArray(args)||typeof args!=='object')throw invalid();
  const request=async(route,params={})=>{if(!cloudReadRoute(route))throw invalid();try{return await client.cloudRequest(route,params,{profile:job.originProfile});}catch(error){if(error instanceof CloudSheetError)throw error;const message=String(error.message??'');const scope=/app_scope_not_applied|99991672|99991679/i.test(message);throw new CloudSheetError(scope?'CLOUD_DOCUMENT_SCOPE':'CLOUD_DOCUMENT_ACCESS',scope?'机器人应用缺少当前节点所需的知识库、电子表格或在线文档只读权限；请维护者核对应用权限。不是个人会话问题。':'机器人未能读取该文档；请核对文档是否对当前机器人开放、应用权限和平台网络。不需要在群里发送个人账号密码。');}};
- let token=target.token,title=null,documentType=target.kind==='docx'?'docx':'sheet';
+ let token=target.token,title=null,documentType=target.kind==='sheets'||target.kind==='wiki'?'sheet':target.kind;
  if(target.kind==='wiki'){
   const node=(await request('/open-apis/wiki/v2/spaces/get_node',{token})).node;
   if(!['sheet','file','docx'].includes(node?.obj_type)||!/^[A-Za-z0-9]+$/.test(node.obj_token??''))throw new CloudSheetError('CLOUD_DOCUMENT_TYPE','此知识库节点不是当前支持的在线表格、在线文档或上传文件；没有降级为个人网页会话。');
   token=node.obj_token;title=node.title;documentType=node.obj_type;
  }
  if(options.authorizeDocument)await options.authorizeDocument({token,documentType});
+ if(target.kind==='file'&&tool==='read_cloud_document'){
+  try{title=await client.cloudFileTitle(token,{profile:job.originProfile});}
+  catch(error){const scope=/app_scope_not_applied|99991672|99991679|missing.scope/i.test(String(error.message??''));throw new CloudSheetError(scope?'CLOUD_DOCUMENT_SCOPE':'CLOUD_DOCUMENT_ACCESS',scope?'当前机器人应用缺少云空间文件元数据只读权限。':'当前机器人无法取得这份上传文件的元数据，请核对文件共享权限或是否已删除。');}
+  if(typeof title!=='string'||!title.trim())throw new CloudSheetError('CLOUD_DOCUMENT_RESPONSE','上传文件缺少可信文件名，无法识别附件格式。');
+  if(options.authorizeDocument)await options.authorizeDocument({token,documentType});
+ }
  if(documentType!=='sheet'){
   if(tool==='connection'){
    if(Object.keys(args).length)throw invalid();
