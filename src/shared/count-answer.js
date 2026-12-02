@@ -9,7 +9,7 @@ export function countAnswerOnly(job){
 // An explicit file request still requires the user's requested format.
 function conditionalRecordLookup(text){
  return !/(?:导出|下载|附件|文件|报表|表格|Excel|CSV|XLSX|export|download|file)/i.test(text)
-  && /\b(?:[A-Z]{1,6}[-_]?)?\d{5,}(?:[-_]\d+)*\b/i.test(text)
+  && /(?:单据|订单|工单|运单|发票|记录编号|单号)(?:编号|号)?[：:\s“「"]*(?:[A-Z]{1,6}[-_]?)?\d{5,}(?:[-_]\d+)*\b|\b(?:[A-Z]{1,6}[-_]?)?\d{5,}(?:[-_]\d+)*\b[”」"\s]*(?:这个|这张|这笔|这条|号)?(?:单据|订单|工单|运单|发票|记录)/i.test(text)
   && /(?:是否(?:能|可以)?(?:找到|查到|存在)|有(?:没有|无)|能否(?:找到|查到))/.test(text)
   && /(?:如果有|如有|若有|有的话|如果查到|如查到)[^。！？]{0,30}(?:列出|展示|给出|告诉|提供)/.test(text);
 }

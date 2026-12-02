@@ -13,5 +13,5 @@ test('conditional single-record lookup can answer in the card without an implici
   assert.equal(inquiryExecutionContract(job).fileRequired,false);
   assert.equal(assessReportDelivery(job,{outcome:'ready'}).outcome,'ready');
  }
- for(const currentQuestion of ['有没有单据SO-420198，若有请展示并导出CSV','是否找到本月单据，如果有请列出明细'])assert.equal(requiresTabularFile({...flags,currentQuestion}),true);
+ for(const currentQuestion of ['有没有单据SO-420198，若有请展示并导出CSV','是否找到本月单据，如果有请列出明细','20261202当天有没有单据，若有请展示全部明细'])assert.equal(requiresTabularFile({...flags,currentQuestion}),true);
 });
