@@ -1,7 +1,7 @@
 // Use fixed DOM landmarks. Inputs are visible text and a scope hint, never selectors.
 export function prdCaptureTarget(element, scope) {
   const dialog = '[role="dialog"],[role="alertdialog"],dialog[open],.ant-modal-content,.ant-modal,.el-dialog,.ant-drawer-content,.el-drawer';
-  const feedback = '[role="alert"],[role="status"],[role="tooltip"],.ant-message-notice-content,.ant-notification-notice,.el-message,.el-notification';
+  const feedback = '[role="alert"],[role="status"],[role="tooltip"],.ant-message-notice-content,.ant-notification-notice,.el-message,.el-notification,.ivu-message-notice,.ivu-notice';
   const box = element.getBoundingClientRect();
   if (!box.width || !box.height || box.right <= 0 || box.bottom <= 0
     || box.left >= innerWidth || box.top >= innerHeight || getComputedStyle(element).visibility !== 'visible') return null;
@@ -28,6 +28,20 @@ export function prdCaptureTarget(element, scope) {
     right:Math.min(right,Math.ceil(r.right)), bottom:Math.min(bottom,Math.ceil(r.bottom)),
   } : null;
   return {kind,rect,clipped,...(frame ? {frame}: {})};
+}
+
+// Error toasts can outlive a failed request after the page has stopped loading.
+export function hasBlockingPrdFeedback(capture) {
+  if(capture.kind==='feedback')return false;
+  const errors='.el-message--error,.el-notification.error,.ant-message-error,.ant-notification-notice-error,.ivu-message-error,.ivu-notice-error';
+  const region=capture.rect??{x:0,y:0,width:innerWidth,height:innerHeight};
+  return [...document.querySelectorAll(errors+',[role="alert"],[role="status"]')].some(element=>{
+    const style=getComputedStyle(element),box=element.getBoundingClientRect();
+    if(style.visibility!=='visible'||style.display==='none'||Number(style.opacity)===0||!box.width||!box.height||
+      box.right<=region.x||box.left>=region.x+region.width||box.bottom<=region.y||box.top>=region.y+region.height)return false;
+    return element.matches(errors)||
+      /请求(?:超时|失败)|加载(?:超时|失败)|网络(?:异常|错误)|服务(?:暂时不可用|异常)|(?:gateway|request) timeout|failed to load|network error/i.test(element.innerText??'');
+  });
 }
 
 export function localizePrdLayout(layout, capture) {

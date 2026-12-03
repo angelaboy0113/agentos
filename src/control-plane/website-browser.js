@@ -1,5 +1,5 @@
 import {readWebsitePdfPreview} from './website-pdf-preview.js';
-import {describePrdCapture,localizePrdLayout,prdCaptureTarget} from './prd-capture.js';
+import {describePrdCapture,hasBlockingPrdFeedback,localizePrdLayout,prdCaptureTarget} from './prd-capture.js';
 import { passivePublicImage, fetchPassivePublicImage } from './public-website-image.js';
 import {loginPageAllowed} from '../shared/website-sso.js';
 import {websiteFrames,websiteDOM,assertWebsiteFrame} from './website-frames.js';
@@ -608,6 +608,9 @@ export class WebsiteBrowser {
    const capture=await describeTarget();
    if(!capture)throw new BrowserInputError('BROWSER_CONTENT_CHANGED','未在当前视口看到目标标题，请打开目标详情、弹窗或模块后重新截图。');
    if(capture.clipped)throw new BrowserInputError('BROWSER_CONTENT_CHANGED','目标区域未完整显示，请调整只读视图后重新截图。');
+   const blockedCapture=()=>({partial:true,pageStatus:'business_error_overlay',diagnostic:websiteDiagnostics(s),rows:[],
+    stage:'目标画面叠有加载或请求错误提示，未保存原型底图。请核对诊断，按原只读入口重试，确认实际业务内容渲染后再截。'});
+   if(await dom.evaluate(hasBlockingPrdFeedback,capture))return blockedCapture();
    const style = '*, *::before, *::after {color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;caret-color:transparent!important;background-image:none!important;list-style-image:none!important} img, svg, canvas, video, object, embed {visibility:hidden!important}';
    const options={path:file,type:'png',timeout:10000,style,animations:'disabled',
     mask:[dom.locator(screenshotSecretSelector),dom.locator('iframe,frame')],maskColor:'#6b7280'};
@@ -665,6 +668,7 @@ export class WebsiteBrowser {
    }
    await chmod(file,0o600);
    if(JSON.stringify(await describeTarget().catch(()=>null))!==JSON.stringify(capture)){await rm(file,{force:true});throw new BrowserInputError('BROWSER_CONTENT_CHANGED','截图期间目标已变化，请重新打开目标界面。');}
+   if(await dom.evaluate(hasBlockingPrdFeedback,capture)){await rm(file,{force:true});return blockedCapture();}
    return {designReference:{name,sha256:createHash('sha256').update(pixels).digest('hex'),bytes:pixels.length,
     capturedAt:new Date().toISOString(),pageUrl:args.url,visualPolicy:'brand-layout-v7',captureScope:capture.kind,brandRegions:layout.brandRegions,actionRegions:layout.actionRegions,tableRows:layout.tableRows,tableBodies:layout.tableBodies,sectionEdges:layout.sectionEdges,frameRegions:layout.frameRegions,tableCapture:layout.tableCapture},designLayout:{...layout,captureScope:capture.kind},rows:[],stage:'已截取真实目标页面脱敏截图，designLayout 提供实际视口及结构坐标'};
   }

@@ -47,6 +47,15 @@ test('PRD captures a real browser PNG only for the confirmed visible target',asy
  assert.equal(captured.designReference.pageUrl,baseUrl);
  assert.ok(captured.designReference.bytes>100);
  assert.equal(captured.screenshot,undefined);
+  const page=browser.pages.get(job.id).page;
+  await page.locator('main').evaluate(main=>main.insertAdjacentHTML('beforeend',
+    '<div class="el-message el-message--error" role="alert" style="position:fixed;top:20px;left:100px">请求超时</div>'));
+  const blocked=await browser.run(job,environment,'browser_screenshot',{url:baseUrl,targetText:'订单详情',scope:'page'});
+  assert.equal(blocked.pageStatus,'business_error_overlay');
+  assert.equal(blocked.designReference,undefined);
+  const feedback=await browser.run(job,environment,'browser_screenshot',{url:baseUrl,targetText:'请求超时'});
+  assert.equal(feedback.designReference.captureScope,'feedback');
+  await page.locator('.el-message--error').evaluate(element=>element.remove());
  const frames=await browser.run(job,environment,'browser_frames');
  const pane=frames.frames.find(frame=>frame.url===baseUrl+'/pane');
  await browser.run(job,environment,'browser_frame',{ref:pane.ref});
