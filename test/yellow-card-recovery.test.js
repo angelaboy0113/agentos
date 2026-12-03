@@ -23,3 +23,23 @@ test('semantic span controls and reviewed span navigation survive duplicate-labe
  }finally{await browser.close();}
 });
 test('remote Mongo topology always selects primary and never accepts model read preference overrides',()=>{assert.deepEqual(mongoPolicy.topologyOptions({}),{directConnection:true,readPreference:'primary'});assert.deepEqual(mongoPolicy.topologyOptions({replicaSet:'replica-0',readPreference:'secondary'}),{directConnection:false,replicaSet:'replica-0',readPreference:'primary'});assert.throws(()=>mongoPolicy.topologyOptions({replicaSet:'mongodb://foreign'}),x=>x.code==='MONGO_CONNECTION_CONFIG');});
+
+test('step buttons are exposed only in a named view dialog without a write action', async () => {
+ const browser=await chromium.launch({headless:true});
+ try {
+  const page=await browser.newPage();
+  await page.setContent(`<div class="el-dialog"><div class="el-dialog__header"><span class="el-dialog__title">查看任务</span></div><button>下一步</button><button>上一步</button><button>取消</button></div>
+    <div role="dialog" aria-label="Edit task"><button>Next step</button><button>Save</button></div>
+    <div role="dialog" aria-label="View task"><button>Next step</button><button>提交</button></div>
+    <div role="dialog" aria-label="View order"><form><button>Next step</button></form></div>
+    <button>下一步</button>`);
+  const steps=await page.getByRole('button',{name:/^(?:下一步|上一步|Next step)$/}).elementHandles();
+  const rows=await page.evaluate(controlMetadataBatch,{elements:steps});
+  assert.deepEqual(rows.map(row=>row.type),['read-action','read-action',null,null,null,null]);
+  assert.equal(rows[0].kind,'navigation');
+  const first=page.locator('.el-dialog');
+  await first.locator('.el-dialog__title').evaluate(title=>{title.innerText='新增任务';});
+  const changed=await page.evaluate(controlMetadataBatch,{elements:[steps[0]]});
+  assert.equal(changed[0].type,null);
+ } finally { await browser.close(); }
+});

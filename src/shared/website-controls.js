@@ -79,9 +79,21 @@ export function controlMetadataBatch({elements,options,limit=Infinity}={elements
  if(!label)return {visible:true,label,type:null};
  const mutation=/立即执行|执行一次|单次执行|立即运行|运行一次|重放|重发|重新发送|试运行|测试接口|接口测试|新增|创建|保存|修改|编辑|删除|启动|停止|触发|重跑|终止|发布|启用|禁用|提交|支付|注销|退出|作废|驳回|撤回|取消订单|关闭订单|确认收货|\b(add|create|save|update|edit|delete|remove|start|stop|trigger|execute|run|restart|reset|kill|publish|enable|disable|submit|approve|pay|logout|cancel|resend|replay)\b/i;
  const querySubmit=/^(?:(?:开始|执行)?(?:查询|搜索|检索)(?:\s*[\/／]\s*分析)?|(?:run|start|execute) (?:query|search))$/i.test(label);
+ const stepButton=el.matches('button,[role="button"]')&&!(el.form&&el.type==='submit')&&/^(?:下一步|上一步|next step|previous step)$/i.test(label);
+ const stepDialog=stepButton?el.closest('dialog,[role="dialog"],.el-dialog,.el-drawer,.ant-modal,.ant-drawer'):null;
+ const titleId=stepDialog?.getAttribute('aria-labelledby');
+ const labelledTitle=titleId&&document.getElementById(titleId);
+ const stepTitle=stepDialog&&(stepDialog.getAttribute('aria-label')||
+  (labelledTitle&&stepDialog.contains(labelledTitle)?labelledTitle.innerText:'')||
+  stepDialog.querySelector(':scope > .el-dialog__header .el-dialog__title,:scope > .el-drawer__header > span,:scope > .ant-modal-content .ant-modal-title,:scope > .ant-drawer-header .ant-drawer-title,:scope > header > :is(h1,h2,h3)')?.innerText||'');
+ const readStep=stepDialog&&/^(?:查看|浏览|预览|详情|view\b|preview\b|details\b)/i.test(stepTitle.trim())
+  && ![...stepDialog.querySelectorAll('button,[role="button"]')].some(button=>
+   button.getClientRects().length&&getComputedStyle(button).visibility==='visible'&&
+   mutation.test((button.innerText||button.getAttribute('aria-label')||'').trim())&&
+   !/^(?:取消|cancel)$/i.test((button.innerText||button.getAttribute('aria-label')||'').trim()));
  const dialogOpener=el.matches('button,[role="button"]')&&!el.closest('dialog,[role="dialog"],.el-dialog,.ant-modal')
   &&dialogOpeners.some(rule=>label===rule.label&&el.matches(rule.selector));
- const navigation=reviewedNavigation||el.matches('.ant-card-hoverable,[role="link"],[role="menuitem"],[role="treeitem"],[role="tab"],.el-submenu__title,.ant-menu-submenu-title');
+ const navigation=readStep||reviewedNavigation||el.matches('.ant-card-hoverable,[role="link"],[role="menuitem"],[role="treeitem"],[role="tab"],.el-submenu__title,.ant-menu-submenu-title');
  let type=null,kind=row?'row':'action';
  if(['input','textarea'].includes(tag)){
   const identity=[label,el.name,el.id,el.placeholder,el.getAttribute('aria-label')].join(' ');
