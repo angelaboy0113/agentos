@@ -59,6 +59,7 @@ export function routePrdWebsiteBrowser(shared, isolated) {
  const browser=(job,e)=>job.prd?.auto||e?.loginNavigation?.remoteQr===true?isolated:shared;
  return {
   run:(job,e,...args)=>browser(job,e).run(job,e,...args),
+  transientReadFailures:(job)=>isolated.transientReadFailures(job),
   loginReady:(job,e,...args)=>browser(job,e).loginReady(job,e,...args),
   loginStatusFor:(job,e,...args)=>browser(job,e).loginStatusFor(job,e,...args),
   submitCredentials:(job,e,...args)=>browser(job,e).submitCredentials(job,e,...args),
@@ -77,6 +78,11 @@ function privateEntryPolicy(environment){
 // One private profile per project/environment/origin. Pages and refs remain per question/job.
 export class WebsiteBrowser {
  constructor(dataDir, driver=chromium, authorize=async()=>true,{publicFetch=fetch,passiveImageFetch=fetchPassivePublicImage}={}){this.dataDir=dataDir;this.authorize=authorize;this.publicFetch=publicFetch;this.passiveImageFetch=passiveImageFetch;this.evidenceRoot=path.join(dataDir,'website-evidence');this.root=path.join(dataDir,'website-sessions');this.driver=driver;this.contexts=new Map();this.pages=new Map();this.opening=new Map();}
+ transientReadFailures(job) {
+  const state=this.pages.get(job.id);
+  if(!state||state.job?.lease?.id!==job.lease?.id||state.job?.environmentAccess?.scopeHash!==job.environmentAccess?.scopeHash)return [];
+  return [...(state.readTimeouts?.values()??[])];
+ }
  async session(e) {
   const key=websiteSessionKey(e.projectId,e.tier,e.baseUrl);
   if(this.contexts.has(key))return this.contexts.get(key);
@@ -176,6 +182,15 @@ export class WebsiteBrowser {
     if(!s.authHandled.has(req))await this.acceptAuthentication(s,response);return;
    }
    const reviewed=s.environment.queries?.[s.job?.environmentAccess?.queryId]?.readEndpoints??[];
+   if(!s.waiting&&['xhr','fetch','document'].includes(req.resourceType())&&
+      (req.method()==='GET'||req.method()==='POST'&&reviewed.some(rule=>rule.reviewed===true&&rule.method==='POST'&&reviewedPathMatches(rule.path,url.pathname)))) {
+    const key=req.method()+' '+url.pathname;
+    if([502,503,504,522,524].includes(response.status())){
+     s.readTimeouts??=new Map();
+     s.readTimeouts.set(key,{method:req.method(),path:url.pathname,status:response.status()});
+     if(s.readTimeouts.size>8)s.readTimeouts.delete(s.readTimeouts.keys().next().value);
+    }else if(response.ok())s.readTimeouts?.delete(key);
+   }
    if(['xhr','fetch','document','script','stylesheet'].includes(req.resourceType()))pageDiagnostic(s,{kind:'response',source:response.url(),method:req.method(),status:response.status()});
    if(s.waiting&&response.status()>=400&&['xhr','fetch'].includes(req.resourceType())&&reviewed.some(x=>x.method===req.method()&&reviewedPathMatches(x.path,url.pathname)))s.bootstrapFailure={method:req.method(),path:url.pathname,status:response.status()};
   });

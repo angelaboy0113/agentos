@@ -351,7 +351,7 @@ export class JsonStore {
     });
   }
 
-  async completeContinuousEnvironment(id, identity, result) {
+  async completeContinuousEnvironment(id, identity, result, websiteFailures = []) {
     const config = await loadEnvironments();
     return this.transact((state) => {
       const job = requireJob(state, id);
@@ -363,6 +363,11 @@ export class JsonStore {
         || evidence.scopeHash !== plan.scopeHash || !Number.isFinite(Date.parse(evidence.readAt))
         || Date.parse(evidence.readAt) < Date.parse(plan.startedAt) || !Number.isInteger(evidence.rowCount) || evidence.rowCount < 0
         || !/^[a-f0-9]{64}$/.test(evidence.resultHash ?? '') || !result.finalMessage) throw new Error('Invalid continuous environment evidence');
+      if(plan.kind==='website'){
+        if(websiteFailures.length)job.websiteTransientRead={plan:structuredClone(plan),failures:structuredClone(websiteFailures),
+          sourceEnvironment:job.sourceEnvironment,revision:job.prd?.revision};
+        else if(job.websiteTransientRead?.plan.environmentId===plan.environmentId)delete job.websiteTransientRead;
+      }
       job.context = compactContext([...job.context, { stage: 'developer', kind: 'environment_result', result: structuredClone(result) }]);
       // Retain every unread handoff for the final source review, even if the
       // ordinary recent-context window compacts early database steps away.
@@ -532,7 +537,7 @@ export class JsonStore {
     this.runnerHeartbeats.set(runner.runnerId,{signature,at:Date.now()});return result;
   }
 
-  async leaseWork(capabilities=[]){const snapshot=await this.snapshot(),now=Date.now();return snapshot.jobs.some(j=>j.status==='queued'&&(capabilities.length===0||capabilities.includes(j.stage)))||snapshot.jobs.some(j=>j.status==='running'&&j.lease&&Date.parse(j.lease.expiresAt)<=now);}
+  async leaseWork(capabilities=[]){const snapshot=await this.snapshot(),now=Date.now();return snapshot.jobs.some(j=>j.status==='queued'&&!(j.websiteRetry?.notBefore>now)&&(capabilities.length===0||capabilities.includes(j.stage)))||snapshot.jobs.some(j=>j.status==='running'&&j.lease&&Date.parse(j.lease.expiresAt)<=now);}
   async leaseNext(runnerId, capabilities = [], leaseSeconds = 120, {maxRunning} = {}) {
     if(maxRunning!==undefined&&(!Number.isInteger(maxRunning)||maxRunning<1||maxRunning>8))throw Error("Invalid global Runner concurrency");
     if(!await this.leaseWork(capabilities))return null;
@@ -547,10 +552,11 @@ export class JsonStore {
         }
       }
       if(maxRunning!==undefined&&state.jobs.filter(j=>['running','cancelling'].includes(j.status)).length>=maxRunning)return null;
-      const job = state.jobs.find((candidate) => candidate.status === 'queued' && !state.questions?.[candidate.questionId]?.withdrawnAt &&
+      const job = state.jobs.find((candidate) => candidate.status === 'queued' && !(candidate.websiteRetry?.notBefore>now) && !state.questions?.[candidate.questionId]?.withdrawnAt &&
         !state.jobs.some((other) => other.status === 'cancelling' && other.projectId === candidate.projectId) &&
         (capabilities.length === 0 || capabilities.includes(candidate.stage)));
       if (!job) return null;
+      if(job.websiteRetry)delete job.websiteRetry.notBefore;
       job.status = 'running';
       job.lease = {
         id: createId('LEASE'),
@@ -618,6 +624,34 @@ export class JsonStore {
         if(event.result?.exportFiles?.length)recordReportFiles(job,event.result.exportFiles,state.questions?.[job.questionId]?.generation);
         if(!job.environmentAccess&&job.unseenVisualInputIds?.length){job.consumedVisualInputs??=[];job.consumedVisualInputs.push({at:new Date().toISOString(),ids:[...job.unseenVisualInputIds],threadId:event.result?.threadId??null});delete job.unseenVisualInputIds;}
         recordReportReview(job,event.result);
+        const retry=completionRouting.websiteTimeoutRetry;
+        const question=state.questions?.[job.questionId];
+        const sameReadScope=retry&&(retry.active?job.environmentAccess?.scopeHash===retry.scopeHash:
+          !job.environmentAccess&&job.websiteTransientRead?.plan.scopeHash===retry.scopeHash&&
+          job.websiteTransientRead.revision===job.prd?.revision&&job.websiteTransientRead.sourceEnvironment===job.sourceEnvironment);
+        if(sameReadScope&&question&&!question.withdrawnAt&&!question.archivedAt&&!question.closedAt&&!question.prd?.closed){
+          const key=retry.plan.environmentId+' '+retry.failure.method+' '+retry.failure.path;
+          const same=job.websiteRetry?.key===key&&job.websiteRetry?.revision===job.prd?.revision;
+          const attempt=(same?job.websiteRetry.attempt:0)+1;
+          const notBefore=Date.now()+Math.min(300_000,30_000*2**Math.min(attempt-1,4));
+          const note=`已保存当前结果。原只读请求返回 HTTP ${retry.failure.status}，到达重试时间后接续同一任务和网页范围。无需补充已确认的业务口径。`;
+          job.context=compactContext([...job.context,{stage:job.stage,kind:'website_timeout_checkpoint',
+            result:{...structuredClone(event.result),nextEnvironmentQuery:null}}]);
+          job.environmentAccess=structuredClone(retry.plan);
+          job.websiteRetry={key,attempt,notBefore,revision:job.prd?.revision};
+          delete job.websiteTransientRead;
+          delete job.browserCheckpoint;
+          delete job.browserResumeClaim;
+          delete job.modelCheckpoint;
+          delete job.modelRecovery;
+          job.status='queued';job.lease=null;job.updatedAt=entry.at;
+          job.result={outcome:'partial',summary:note,finalMessage:note,websiteTimeoutWaiting:true};
+          job.events.push({id:createId('EVT'),type:'website_timeout_retry_queued',at:entry.at,
+            environmentId:retry.plan.environmentId,status:retry.failure.status,notBefore:new Date(notBefore).toISOString()});
+          return {job:structuredClone(job),event:{...entry,type:'queued'},nextJob:null};
+        }
+        delete job.websiteTransientRead;
+        delete job.websiteRetry;
         if(!event.result?.modelCapacityWaiting){delete job.modelCheckpoint;delete job.modelRecovery;}
         job.result = event.result ?? null;
         job.status = event.result?.outcome === 'blocked' ? 'blocked' : needsClarification(job, event.result)

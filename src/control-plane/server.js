@@ -19,6 +19,7 @@ import{assertTaskReadScope,loadIntegrationProjects,planTaskRead}from '../shared/
 import {pollModelCapacity}from './model-capacity-recovery.js';
 import {requestedSourceEnvironments} from '../shared/source-comparison.js';
 import {authorizeWebsiteRequest} from './website-authorization.js';
+import {websiteTimeoutRecoveryPlan} from '../shared/website-timeout-recovery.js';
 import {assertSourceRuntimeTier,sourceEnvironmentForTier,sourceRuntimeTier} from '../shared/source-environments.js';
 import {HistoryRetention} from './retention.js';
 import {BackupMaintenance} from './maintenance-backups.js';
@@ -503,8 +504,9 @@ async function route(context) {
     const body = await readJson(request);
     const before = await store.getJob(id);
     if(body.result&&body.result.exportFiles!==undefined)body.result.exportFiles=await validateReportFiles(config.dataDir,id,body.result.exportFiles);
+    const failures=before?.environmentAccess?.kind==='website'?context.websiteBrowser.transientReadFailures?.(before)??[]:[];
     const result=await commitControl(context,async()=>({ok:true,job:await store.completeContinuousEnvironment(id,
-      { leaseId: body.leaseId, runnerId: body.runnerId }, body.result)}));
+      { leaseId: body.leaseId, runnerId: body.runnerId }, body.result,failures)}));
     if (before?.environmentAccess?.kind === 'website') await context.websiteBrowser.release(id);
     return json(response,200,result);
   }
@@ -652,6 +654,12 @@ async function route(context) {
       if(job.environmentAccess)verifyCompletedPlan(await loadEnvironments(),job.environmentAccess,body.result.environmentEvidence);
       else if(body.result.exportFiles.some(f=>f.kind!=='document')||body.result.handoffGate?.passed!==true||job.taskIntent!=='analysis')throw new Error('源码文档缺少真实任务交接核验');
       body.result.exportFiles=await validateReportFiles(config.dataDir,job.id,body.result.exportFiles);
+    }
+    if(body.type==='completed'&&(job.websiteTransientRead||job.environmentAccess?.kind==='website')&&['blocked','partial'].includes(body.result?.outcome)){
+      const environments=await loadEnvironments().catch(()=>null);
+      const failures=context.websiteBrowser.transientReadFailures?.(job)??[];
+      const retry=environments&&websiteTimeoutRecoveryPlan(environments,job,body.result,Date.now(),failures);
+      if(retry)routing={...routing,websiteTimeoutRetry:retry};
     }
     let committedEvent;
     const result=await commitControl(context,async()=>{committedEvent=await store.appendEvent(job.id,body,routing);return {ok:true,job:committedEvent.job};});

@@ -53,3 +53,26 @@ test('daily Chrome fixed navigation and route metadata execute in a real browser
  await assert.rejects(b.run({...j,originProfile:'other'},e,'browser_snapshot'),/入口已变化/);
  await page.goto('https://foreign.test/');await assert.rejects(b.run(j,e,'browser_navigate',{url:e.baseUrl+'report'}),/离开授权应用/);assert.equal(new URL(page.url()).origin,'https://foreign.test');
 });
+
+test('records an observed 524 only for the current lease and clears the recovered read',async t=>{
+ const base='https://business.test/app/';
+ const directory=await mkdtemp(path.join(os.tmpdir(),'website-read-gateway-'));
+ let status=524;
+ const browser=new WebsiteBrowser(directory,{async launchPersistentContext(p,options){
+   const context=await chromium.launchPersistentContext(p,{...options,headless:true});
+   const route=context.route.bind(context);
+   context.route=async(pattern,handler)=>{await route(pattern,handler);await route(base+'list',request=>request.fulfill({
+     status,contentType:'text/html; charset=utf-8',body:'<h1>正式业务列表</h1><button>查看详情</button>'}));};
+   return context;
+ }});
+ t.after(async()=>{await browser.close();await rm(directory,{recursive:true,force:true});});
+ const e={projectId:'business',tier:'prd',baseUrl:base};
+ const j={id:'job',lease:{id:'lease'},environmentAccess:{scopeHash:'scope',websiteTarget:base+'list'}};
+ await browser.run(j,e,'connection');
+ assert.deepEqual(browser.transientReadFailures(j),[{method:'GET',path:'/app/list',status:524}]);
+ assert.deepEqual(browser.transientReadFailures({...j,lease:{id:'other'}}),[]);
+ assert.deepEqual(browser.transientReadFailures({...j,environmentAccess:{scopeHash:'other'}}),[]);
+ status=200;
+ await browser.run(j,e,'browser_navigate',{url:base+'list'});
+ assert.deepEqual(browser.transientReadFailures(j),[]);
+});
