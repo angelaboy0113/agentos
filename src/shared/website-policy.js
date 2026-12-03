@@ -48,6 +48,13 @@ function reviewedQueryObjectPath(pathname,method){
  const words=tail.replace(/([a-z])([A-Z])/g,'$1 $2').replace(/[._-]/g,' '),booleanStatus=method==='GET'&&/^(?:is|has|can)[A-Z]/.test(tail)&&!writeAction.test(words.replace(/\b(?:enable|disable)\b/gi,''));
  return (reads.test(tail)&&!writeAction.test(words)||booleanStatus)&&segments.slice(0,-1).every(s=>!writeAction.test(s));
 }
+// Some applications reuse an edit-named page for viewing details. A reviewed
+// document route only authorizes navigation. API requests keep their own rules.
+function reviewedViewDocumentPath(pathname) {
+ const segments=decodeURIComponent(pathname).split('/').filter(Boolean);
+ return segments.at(-1)==='edit' &&
+  segments.slice(0,-1).every(segment=>!writeAction.test(segment.replace(/([a-z])([A-Z])/g,'$1 $2')));
+}
 export function websiteRequestAllowed(base, request, manualLogin=false, readEndpoints=[]) {
  let u; try {u=new URL(request.url);}catch{return false;}
  if(u.origin!==new URL(base).origin || !['GET','HEAD','POST','OPTIONS'].includes(request.method))return false;
@@ -59,22 +66,25 @@ export function websiteRequestAllowed(base, request, manualLogin=false, readEndp
   const m=/^\/_next\/data\/[A-Za-z0-9_-]+\/([a-z]{2}(?:-[A-Za-z]{2})?)\/(.+)\.json$/.exec(u.pathname);
   if(m&&!/[\\%]/.test(m[2])&&!m[2].split('/').some(p=>p==='..'||p==='.'||!p)){
    const route=new URL(u);route.pathname='/'+m[2];
-   if(readEndpoints.some(e=>e.reviewed===true&&e.method==='GET'&&reviewedPathMatches(e.path,route.pathname)))return websiteRequestAllowed(base,{...request,url:route.href},manualLogin,readEndpoints);
+   if(readEndpoints.some(e=>e.reviewed===true&&e.method==='GET'&&!e.documentOnly&&reviewedPathMatches(e.path,route.pathname)))return websiteRequestAllowed(base,{...request,url:route.href},manualLogin,readEndpoints);
   }
  }
  // Static GET dependencies are not business mutation routes (e.g. reset.css).
  // Keep origin/method/type checks: a POST or XHR named delete.css is not exempt.
  if(request.method==='GET'&&(['stylesheet','script','font','image'].includes(request.resourceType)||['xhr','fetch'].includes(request.resourceType)&&/\.(?:css|less)$/i.test(u.pathname))&&/\.(?:css|less|js|mjs|png|jpe?g|gif|webp|svg|ico|woff2?|ttf)$/i.test(u.pathname)&&![...u.searchParams].some(([k,v])=>writeAction.test(k)||/^(action|operation|command|cmd|method)$/i.test(k)&&writeAction.test(v)))return true;
- const reviewedEndpoint=readEndpoints.find(e=>e.reviewed===true&&e.method===request.method&&reviewedPathMatches(e.path,u.pathname));
+ const reviewedEndpoint=readEndpoints.find(e=>e.reviewed===true&&e.method===request.method&&
+  (!e.documentOnly||request.resourceType==='document')&&reviewedPathMatches(e.path,u.pathname));
  // Explicit reviewed method bindings take precedence over generic read-shaped fallbacks.
  if(!reviewedEndpoint&&!['HEAD','OPTIONS'].includes(request.method)&&readEndpoints.some(e=>e.reviewed===true&&reviewedPathMatches(e.path,u.pathname)))return false;
  const parts=decodeURIComponent(u.pathname).replace(/([a-z])([A-Z])/g,'$1 $2').split(/[\/._\s-]/).filter(Boolean);
- if(parts.some(x=>writeAction.test(x))&&!(reviewedEndpoint&&reviewedQueryObjectPath(u.pathname,request.method)))return false;
+ if(parts.some(x=>writeAction.test(x))&&!(reviewedEndpoint&&(reviewedEndpoint.documentOnly?
+  reviewedViewDocumentPath(u.pathname):reviewedQueryObjectPath(u.pathname,request.method))))return false;
  for(const [key,value] of u.searchParams){
    const values=reviewedEndpoint?.queryParameters?.[key];
    const typed=reviewedEndpoint?.queryParameterTypes?.[key];if(typed&&!typedReadParameter(typed,value))return false;
    const fixedFilter=typedReadParameter(typed,value)||Object.hasOwn(reviewedEndpoint?.queryParameters??{},key)&&Array.isArray(values)&&values.includes(value);
-   if(writeAction.test(key)&&!fixedFilter||/^(action|operation|command|cmd|method)$/i.test(key)&&writeAction.test(value))return false;
+   if(writeAction.test(key)&&!fixedFilter||/^(action|operation|command|cmd|method)$/i.test(key)&&
+    (reviewedEndpoint?.documentOnly||writeAction.test(value)))return false;
  }
  const tail=u.pathname.split('/').filter(Boolean).at(-1)??'index';
  if(manualLogin && /^(login|signin|sign-in|authenticate|auth|captcha|verify)(?:\.[a-z]+)?$/i.test(tail))return true;
@@ -128,7 +138,8 @@ export function cleanWebsiteText(value,limit=10000) {
 export function validateWebsiteReadEndpoints(value){
  if(!Array.isArray(value)||value.length>512)throw new Error('网站只读接口配置必须为最多512项');
  for(const e of value){
-  if(!e||Object.keys(e).some(k=>!['method','path','reviewed','queryParameters','queryParameterTypes','bodyParameters'].includes(k))||!['GET','POST'].includes(e.method)||e.reviewed!==true||typeof e.path!=='string'||!/^\/[A-Za-z0-9_./{}-]+$/.test(e.path)||e.path.includes('..')||e.path.includes('//'))throw new Error('网站只读接口必须为审核后的固定路径和GET/POST方法');
+  if(!e||Object.keys(e).some(k=>!['method','path','reviewed','queryParameters','queryParameterTypes','bodyParameters','documentOnly'].includes(k))||!['GET','POST'].includes(e.method)||e.reviewed!==true||typeof e.path!=='string'||!/^\/[A-Za-z0-9_./{}-]+$/.test(e.path)||e.path.includes('..')||e.path.includes('//'))throw new Error('网站只读接口必须为审核后的固定路径和GET/POST方法');
+  if(e.documentOnly!==undefined&&(e.documentOnly!==true||e.method!=='GET'||/[{}]/.test(e.path)||!reviewedViewDocumentPath(e.path)))throw Error('只读查看页面必须绑定审核过的精确GET页面路径');
   const segments=e.path.split('/');if(segments.some(s=>/[{}]/.test(s)&&!Object.hasOwn(readPathIds,/^\{([A-Za-z]+)\}$/.exec(s)?.[1]??''))||e.method!=='GET'&&/[{}]/.test(e.path))throw new Error('动态只读路径仅允许GET和完整的objectId/uuid/integerId占位段');
   if(e.queryParameters!==undefined){
    const filters=e.queryParameters;
@@ -142,7 +153,7 @@ export function validateWebsiteReadEndpoints(value){
    validateWebsiteReadEndpoints([{method:'POST',path:e.path,reviewed:true,queryParameters:e.bodyParameters}]);
   }
   const parts=e.path.replace(/([a-z])([A-Z])/g,'$1 $2').split(/[\/._\s-]/).filter(Boolean);
-  if(parts.some(p=>writeAction.test(p))&&!reviewedQueryObjectPath(e.path,e.method))throw new Error('网站只读接口不能包含修改操作');
+  if(parts.some(p=>writeAction.test(p))&&!e.documentOnly&&!reviewedQueryObjectPath(e.path,e.method))throw new Error('网站只读接口不能包含修改操作');
  }
  return value;
 }
