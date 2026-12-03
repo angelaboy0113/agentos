@@ -567,7 +567,12 @@ export class ConversationService {
         const setup=decision.environmentSetup,u=new URL(setup.url),config=await loadEnvironments();
         const known=Object.entries(config.environments).find(([,e])=>e.projectId===projectId&&e.tier===setup.tier&&e.kind===setup.kind
           &&e.queries?.investigate?.mode==='investigate'&&(e.kind==='mysql'?e.host===u.hostname&&e.port===Number(u.port||3306)&&e.database===u.pathname.slice(1):e.baseUrl.replace(/\/$/,'')===setup.url.replace(/\/$/,'')));
-        if(known){decision.action='create_task';decision.intent='analysis';decision.environmentQuery={environmentId:known[0],queryId:'investigate',parameters:[decision.instruction.slice(0,200)]};decision.environmentSetup=null;}
+        if(known){
+          const purpose=decision.instruction.replace(/[\s\x00-\x1f\x7f]+/g,' ').trim().slice(0,200);
+          decision.action='create_task';decision.intent='analysis';
+          decision.environmentQuery={environmentId:known[0],queryId:'investigate',parameters:[purpose]};
+          decision.environmentSetup=null;
+        }
       }
       if (decision.action === 'request_environment_setup') return requestEnrollment(this.context, turn);
     }

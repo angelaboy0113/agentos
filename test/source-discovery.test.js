@@ -38,9 +38,13 @@ test('missing configuration source schedules scoped source discovery before aski
  assert.equal((await store.read()).jobs.length,1);
  const registered={...structuredClone(turn),id:'registered'};
  registered.decision.environmentSetup.url='mysql://known.test:3306/sales';
+ registered.decision.instruction='导出销售明细\n\n后续补充：生产环境';
  await store.transact(state=>state.conversations.push(structuredClone(registered)));
  assert.ok((await ConversationService.prototype.apply.call(service,registered)).jobId);
- assert.equal((await store.read()).jobs.at(-1).environmentAccess.environmentId,'known');
+ const resumed=(await store.read()).jobs.at(-1);
+ assert.equal(resumed.environmentAccess.environmentId,'known');
+ assert.deepEqual(resumed.environmentAccess.parameters,['导出销售明细 后续补充：生产环境']);
+ assert.ok(resumed.instruction.includes(registered.decision.instruction));
  await store.transact(state=>{state.jobs.at(-1).status='completed';});
  // A different environment is a different scope, not evidence that it was already inspected.
  const other={...structuredClone(turn),id:'other',setupSourceJobId:j.id,decision:{...turn.decision,sourceEnvironment:'sit',environmentSetup:{kind:'mysql',tier:'uat',url:''}}};context.projects.projects.p.analysisEnvironments.sit={};
