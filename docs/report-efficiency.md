@@ -17,7 +17,7 @@ SQL与Mongo调查共用以下工具；示例参数见config/capabilities.example
 ## 已存数据的定位与查看
 
 1. 接续先`list_datasets {kind:"report_draft"}`定位草稿，也可按`columns:[...]`筛选后分页。默认草稿优先，其后按createdAt排序；createdAt为工件生成时间，readAt仍是原始取数时间。旧工件没有createdAt时不伪造，按readAt回退，仍可按类型和列查找。
-2. `inspect_dataset {datasetRef,offset:0,limit:20,columns:[...]}`一次预览多行多列，按nextOffset翻页，避免逐单元格模型往返。单次最多100行、预览8KB只是展示分页，不限制完整数据计算。previewBlocked时缩小列或用read_dataset继续读取长字段；预览不能充当完整范围。
+2. `inspect_dataset {datasetRef,offset:0,limit:20,columns:[...]}`一次预览多行多列，按nextOffset翻页，避免逐单元格模型往返。单次最多100行、预览8KB只是展示分页，不限制完整数据计算。previewBlocked时缩小列或用read_dataset继续读取长字段；预览不能充当完整范围。 已保存的不完整样本用 `list_datasets {kind:"sample"}` 查找，也可用原引用直接预览。结果保留 `complete:false`，仅用于核对字段和结构。默认目录和完整报表核验仍要求完整来源。
 3. inspect同时提供直接依赖、草稿所需checks和`populationPlans`。后者只是已有期间配方对应的`sources=[]`覆盖模板，执行前仍核实对象原始来源和业务范围；它不代取数、不替模型证明范围、不替代独立数值基准。较大的检查内容在omittedSections明确标记，使用sections指定preview/queryDefinition/derivation/dependencies/reportDraft分段读取，不把未展示解释成空内容。
 4. 规划器每轮保留草稿引用、近期数据引用及尚未修正的参数错误摘要，避免最近若干条检查挤掉原核验缺口。该摘要不携带业务行，不新增执行轮次、调用次数或总耗时截止。
 

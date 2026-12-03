@@ -85,3 +85,25 @@ test('persisted datasets reject tampering and renewed grants still recheck permi
  const next=new ReportDatasets({maxRows:100,directory:root,scope:'scope'});assert.equal((await next.list()).datasets.length,0);await assert.rejects(next.compose(compose(a.datasetRef)),/摘要/);
  const revoked=new ReportDatasets({maxRows:100,directory:root,scope:'scope',authorize:async()=>{throw new Error('revoked');}});await assert.rejects(revoked.list(),/revoked/);await assert.rejects(revoked.compose(compose(a.datasetRef)),/revoked/);
 });
+
+test('persisted partial evidence is discoverable and previewable after reconnect without qualifying as a report source',async t=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'agentos-saved-sample-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const options={maxRows:100,directory:root,scope:'authorized-source'};
+ const first=new ReportDatasets(options);
+ const saved=await first.captureRows([{dealer:'example',AREA:'test region'}],['dealer','AREA'],{
+   complete:false,queryDefinition:{sql:'SELECT dealer, AREA FROM example LIMIT 1',params:[]}
+ });
+ const reopened=new ReportDatasets(options);
+ assert.deepEqual((await reopened.list()).datasets,[]);
+ const catalog=(await reopened.list({kind:'sample'})).datasets;
+ assert.deepEqual(catalog.map(x=>[x.datasetRef,x.complete]),[[saved.datasetRef,false]]);
+ const inspection=await reopened.inspect({datasetRef:saved.datasetRef});
+ assert.equal(inspection.complete,false);
+ assert.deepEqual(inspection.preview,[{dealer:'example',AREA:'test region'}]);
+ assert.equal((await reopened.readDataset({datasetRef:saved.datasetRef,column:'AREA'})).value,'test region');
+ await assert.rejects(reopened.compose(compose(saved.datasetRef)),{code:'REPORT_INPUT'});
+ const denied=new ReportDatasets({...options,scope:'other-environment'});
+ assert.deepEqual((await denied.list({kind:'sample'})).datasets,[]);
+ await assert.rejects(denied.inspect({datasetRef:saved.datasetRef}),{code:'REPORT_INPUT'});
+});

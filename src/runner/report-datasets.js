@@ -87,14 +87,14 @@ export class ReportDatasets {
  }
  async list({offset=0,limit=20,kind,columns=[]}={}){
   await this.check();
-  if(!Number.isInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>20||kind!==undefined&&!['query','input','derived','report_draft'].includes(kind)||!Array.isArray(columns)||columns.some(c=>typeof c!=='string'))throw new ReportInputError('Invalid dataset catalog offset/limit/kind/columns');
-  const all=(this.storage?await this.storage.list():[]).filter(d=>(kind===undefined||d.kind===kind)&&columns.every(c=>d.columns.includes(c)));
+  if(!Number.isInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>20||kind!==undefined&&!['query','input','derived','report_draft','sample'].includes(kind)||!Array.isArray(columns)||columns.some(c=>typeof c!=='string'))throw new ReportInputError('Invalid dataset catalog offset/limit/kind/columns');
+  const all=(this.storage?await this.storage.list({includePartial:kind==='sample'}):[]).filter(d=>(kind===undefined||d.kind===kind)&&columns.every(c=>d.columns.includes(c)));
   await this.check();
   all.sort((a,b)=>Number(b.kind==='report_draft')-Number(a.kind==='report_draft')||(b.createdAt??b.readAt).localeCompare(a.createdAt??a.readAt)||a.datasetRef.localeCompare(b.datasetRef));
   this.catalogHints=all;
   const datasets=[];let bytes=0;
   for(const item of all.slice(offset,offset+limit)){const size=Buffer.byteLength(JSON.stringify(item));if(datasets.length&&bytes+size>16000)break;datasets.push(item);bytes+=size;}
-  return {datasets,totalCount:all.length,nextOffset:offset+datasets.length<all.length?offset+datasets.length:null,note:'Task-scoped authorized complete datasets; drafts first, then creation time. createdAt is artifact creation, readAt is source acquisition, never a new live read. Filter kind/columns to locate saved evidence.'};
+  return {datasets,totalCount:all.length,nextOffset:offset+datasets.length<all.length?offset+datasets.length:null,note:kind==='sample'?'Saved partial evidence only. Inspect sample rows and columns for structure; never use samples as full report populations.':'Task-scoped authorized complete datasets. Use kind=sample to locate saved partial evidence. createdAt is artifact creation; readAt is source acquisition.'};
  }
  async finalizationHints(data){
   const required=requiredChecks(data),validation={},keys=new Set(data.reportDraft.keys),sourceKeys=new Set(data.reportDraft.sources.map(s=>s.keyColumn)),populations=[],checks=[];
@@ -112,7 +112,7 @@ export class ReportDatasets {
  async inspect({datasetRef,offset=0,limit=20,columns,sections}={}){
   await this.check();
   if(!Number.isSafeInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>100)throw new ReportInputError('Inspect needs nonnegative offset and limit 1..100');
-  const data=await this.readDatasetRange(datasetRef,offset,limit);
+  const data=await this.readDatasetRange(datasetRef,offset,limit,true);
   if(!data)throw new ReportInputError('Invalid dataset reference');
   columns??=data.columns;
   const allowedSections=['preview','queryDefinition','derivation','dependencies','reportDraft'];
@@ -126,7 +126,7 @@ export class ReportDatasets {
   for(const source of data.reportDraft?.sources??[]){const d=await this.readDatasetRange(source.datasetRef,0,0);if(d?.derivation?.kind==='period_grid'){const a=d.derivation.args;populationPlans.push({tool:'period_dataset',arguments:{populationRef:a.populationRef,keyColumns:a.keyColumns,period:a.period,rowKey:a.rowKey??'period_key',sources:[]},keyColumn:a.rowKey??'period_key'});}}
   const q=data.queryDefinition;
   await this.check();
-  const result={datasetRef,inputEvidence:data.inputEvidence??null,columns:data.columns,rowCount:data.rowCount,historical:Date.now()-Date.parse(data.readAt)>86400000,preview:rows,previewOffset:offset,nextOffset:offset+rows.length<data.rowCount?offset+rows.length:null,previewBlocked:rows.length===0&&offset<data.rowCount,previewNote:'Saved evidence only, no database read; old readAt is historical, not current. If previewBlocked, select fewer columns or use read_dataset for a long cell. Preview is not a complete population.',readAt:data.readAt,snapshotId:data.snapshotId,queryHash:data.queryHash,sourceRead:data.sourceRead,queryDefinition:q?{sql:q.sql.slice(0,6000),params:q.params.slice(0,50),limited:q.sql.length>6000||q.params.length>50}:null,derivation:data.derivation,dependencies,reportDraft:data.reportDraft?{sources:data.reportDraft.sources,columns:data.reportDraft.columns,finalization:{...await this.finalizationHints(data),populationPlans,snapshotWindowMs:this.snapshotWindowMs,note:'Each numeric check requires a different raw query. A period coverage population is a separate period_dataset with sources=[], not a metric grid. populationPlans only describe existing population/range; verify business scope and raw provenance before use.'}}:undefined};
+  const result={datasetRef,inputEvidence:data.inputEvidence??null,columns:data.columns,rowCount:data.rowCount,complete:data.complete,historical:Date.now()-Date.parse(data.readAt)>86400000,preview:rows,previewOffset:offset,nextOffset:offset+rows.length<data.rowCount?offset+rows.length:null,previewBlocked:rows.length===0&&offset<data.rowCount,previewNote:'Saved evidence only, no database read; old readAt is historical, not current. If previewBlocked, select fewer columns or use read_dataset for a long cell. Preview is not a complete population.',readAt:data.readAt,snapshotId:data.snapshotId,queryHash:data.queryHash,sourceRead:data.sourceRead,queryDefinition:q?{sql:q.sql.slice(0,6000),params:q.params.slice(0,50),limited:q.sql.length>6000||q.params.length>50}:null,derivation:data.derivation,dependencies,reportDraft:data.reportDraft?{sources:data.reportDraft.sources,columns:data.reportDraft.columns,finalization:{...await this.finalizationHints(data),populationPlans,snapshotWindowMs:this.snapshotWindowMs,note:'Each numeric check requires a different raw query. A period coverage population is a separate period_dataset with sources=[], not a metric grid. populationPlans only describe existing population/range; verify business scope and raw provenance before use.'}}:undefined};
   if(sections)for(const section of allowedSections)if(!sections.includes(section))delete result[section];
   result.omittedSections=[];
   for(const section of ['preview','dependencies','derivation','queryDefinition','reportDraft']){
@@ -185,7 +185,8 @@ export class ReportDatasets {
  async readDataset({datasetRef,offset=0,column,textOffset=0,limit=1024}){
   await this.check();if(!Number.isInteger(offset)||offset<0||!Number.isInteger(textOffset)||textOffset<0||!Number.isInteger(limit)||limit<1||limit>4000)throw new ReportInputError('证据分页位置须为非负整数，limit为1至4000字符；按nextTextOffset续读');
   const data=await this.readDatasetRange(datasetRef,offset,1,true);
-  if(!data||!data.columns.includes(column)||offset>=data.rowCount)throw new ReportInputError('证据引用、行号或列名无效；只能读取本任务实际保存字段');
+  if(!data||offset>=data.rowCount)throw new ReportInputError('证据引用或行号无效；请用 inspect_dataset 核对已保存行数');
+  if(!data.columns.includes(column))throw new ReportInputError('列名与已保存字段不符；请用 inspect_dataset 核对实际列名和大小写');
   const value=data.rows[0][column],text=value===null?null:String(value);if(textOffset>(text?.length??0))throw new ReportInputError('字段分页位置超出实际长度');
   const part=text===null?null:text.slice(textOffset,textOffset+limit),nextTextOffset=text!==null&&textOffset+limit<text.length?textOffset+limit:null;
   await this.check();return {datasetRef,offset,column,value:part,totalCharacters:text?.length??0,nextTextOffset,nextRowOffset:nextTextOffset===null&&offset+1<data.rowCount?offset+1:null,rowCount:data.rowCount,complete:data.complete,readAt:data.readAt,snapshotId:data.snapshotId,note:'仅分段显示；null仍为null，完整性沿用原查询，未取新数据。'};
