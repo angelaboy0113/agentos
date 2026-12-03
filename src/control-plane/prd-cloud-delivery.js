@@ -311,8 +311,11 @@ export class PrdCloudDelivery {
         const provenance = artifact?.receipt.request?.imageGeneration;
         const reference = await readPrdDesignReference(dir, job, provenance?.referenceId);
         const imageEdit = provenance?.proposedImage;
+        const legacySameRevision = job.questionGeneration === undefined && reference?.revision === revision
+          && Number.isSafeInteger(file?.questionGeneration) && file.questionGeneration > revision && file.questionGeneration < q.generation;
         const matchesPrototype = (binding, legacyNull = false) => reused
-          ? binding?.generation === file.questionGeneration && /^[a-f0-9]{64}$/.test(binding.questionHash ?? '')
+          ? (binding?.generation === file.questionGeneration && /^[a-f0-9]{64}$/.test(binding.questionHash ?? ''))
+            || (legacySameRevision && binding?.generation === revision && binding.questionHash === requestHash)
           : matchesGeneration(binding, legacyNull);
         const referenceOnly = inline && provenance?.provider==='prd-live-screenshot' && provenance.mode==='reference-only'
           && provenance.sha256===reference?.sha256;

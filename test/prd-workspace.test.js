@@ -861,7 +861,7 @@ test('website design references are hash-bound to the real page capture, job, en
   const job={id:'JOB-design',questionId:'QST-design',projectId:'ltx',originProfile:profile,sourceEnvironment:'sit',prd:{auto:true,revision:2}};
   const dir=path.join(dataDir,'website-evidence',job.id);
   const item=await saveScreenshot(dataDir,job);
-  assert.deepEqual(await nativeImageReferences(dataDir,job),[{path:path.join(dir,item.name),sha256:item.sha256,kind:'website-design-reference'}]);
+  assert.deepEqual(await nativeImageReferences(dataDir,job),[{path:path.join(dir,item.name),sha256:item.sha256,kind:'website-design-reference',revision:2}]);
   assert.deepEqual(await nativeImageReferences(dataDir,{...job,prd:{...job.prd,revision:3}}),[]);
   await assert.rejects(nativeImageReferences(dataDir,{...job,sourceEnvironment:'prd'}),{code:'IMAGE_INPUT'});
   await assert.rejects(nativeImageReferences(dataDir,{...job,projectId:'tpm'}),{code:'IMAGE_INPUT'});
@@ -1230,6 +1230,25 @@ test('PRD text revision can rebind a failed pre-creation record to a reviewed un
   await store.transact(s => { s.jobs[0].result.reportInspections = result.reportInspections; });
   await workspace.publisher.deliver(questionId);
   assert.equal(checkedPublisher,1);
+  assert.equal((await store.read()).questions[questionId].prd.delivery.phase,'authorization_required');
+
+  // A maintenance resume can advance the card generation without revising
+  // the requirements. Older jobs recorded their PRD revision in image receipts.
+  assert.equal(await savePrdDesignReference(dataDir,next,item),referenceId);
+  receipt.request.imageGeneration.binding.generation=2;
+  const legacyReceipt=JSON.stringify(receipt);
+  await fs.writeFile(receiptPath,legacyReceipt);
+  const legacyImage={...image,questionGeneration:3,verificationHash:hash(legacyReceipt)};
+  await store.transact(s=>{
+    const q=s.questions[questionId], j=s.jobs[0];
+    q.generation=4;
+    q.prd.delivery={revision:2,phase:'artifacts_missing',digest:prdIntentDigest([questionId,chat,2,4,markdown.sha256])};
+    delete j.questionGeneration;
+    j.reportFiles=[legacyImage,{...markdown,questionGeneration:4}];
+    j.result.reportInspections[0].binding.verificationHash=legacyImage.verificationHash;
+  });
+  await workspace.publisher.deliver(questionId);
+  assert.equal(checkedPublisher,2);
   assert.equal((await store.read()).questions[questionId].prd.delivery.phase,'authorization_required');
 });
 
