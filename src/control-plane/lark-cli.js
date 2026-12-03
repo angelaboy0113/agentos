@@ -5,6 +5,7 @@ import { mkdir, copyFile, readFile, readdir, mkdtemp, rm } from 'node:fs/promise
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import {stat} from 'node:fs/promises';
+import { verifyPublicPrdDraft } from './prd-public-draft.js';
 
 export function resolveLarkCliEntry(explicit = '', executable = process.execPath) {
   if (explicit) return path.resolve(explicit);
@@ -122,6 +123,9 @@ export class LarkCliFeishuClient {
     const result=await runLarkCli(['drive','+member-list','--as','bot','--type','docx','--token',token,'--json'],
       {cwd:this.cwd,cliEntry:this.cliEntry,profile});
     return result.data;
+  }
+  verifyPublicPrdDraft(url, doc) {
+    return verifyPublicPrdDraft(url, doc);
   }
   async cloudDocumentImage(token,{profile}={}){
     if(!/^[A-Za-z0-9]+$/.test(token??'')||!profile)throw Error('Invalid cloud image scope');

@@ -232,6 +232,33 @@ test('PRD can verify a shared draft through the bound publisher when the bot can
   }
 });
 
+test('a public wiki or docx draft can continue without listing collaborators', async t => {
+  for (const [kind, publicRead] of [['wiki', true], ['docx', true], ['wiki', false]]) {
+    const calls = [];
+    const client = draftFeishu(calls, { shared: false });
+    client.cloudDocumentMembers = async () => { throw Error('{"code":1063004}'); };
+    client.verifyPublicPrdDraft = async (url, doc) => {
+      assert.equal(url, 'https://unit.feishu.cn/' + kind + '/DraftToken');
+      assert.match(doc.content, /LTX订单显示TPM补贴状态/);
+      return publicRead ? { imageTokens: new Set() } : null;
+    };
+    const { store, send } = await fixture(t, async () => { throw Error('No user authorization'); }, {
+      analysisSourceMode: 'isolated', analysisEnvironments: { sit: {}, prd: {} },
+    }, client);
+    const { questionId } = await send('om_public_draft', '我要做一个PRD https://unit.feishu.cn/' + kind + '/DraftToken');
+    const state = await store.read();
+    assert.equal(state.jobs.length, publicRead ? 1 : 0);
+    assert.equal(calls.some(([operation]) => operation === 'image'), false);
+    if (publicRead) {
+      assert.match(state.jobs[0].originalQuestion, /TPM \| 状态来源/);
+      assert.match(state.jobs[0].originalQuestion, /预览不可用/);
+    } else {
+      assert.deepEqual(state.questions[questionId].prd.messages[0].drafts, []);
+      assert.match(state.questions[questionId].prd.intake.prompt, /无法确认本群可阅/);
+    }
+  }
+});
+
 test('an outside-group draft never reads the body and can be replaced with text in the same PRD card', async t => {
   const calls = [];
   const { store, send } = await fixture(t, undefined, {}, draftFeishu(calls, { shared: false }));

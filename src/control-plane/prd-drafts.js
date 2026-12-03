@@ -19,6 +19,7 @@ export function normalizePrdDraftLinks(text) {
 }
 
 export async function readPrdDraft(client, { url, profile, projectId, chatId, questionId, dataDir, readOwnerMembers }) {
+  let publicReadRequired = false;
   const doc = await readCloudSheet(client, { projectId, originProfile: profile },
     { kind: 'website', projectId, baseUrl: url }, 'read_cloud_document', {}, {
       authorizeDocument: async ({ token, documentType }) => {
@@ -27,15 +28,18 @@ export async function readPrdDraft(client, { url, profile, projectId, chatId, qu
           .catch(error => {
             if (readOwnerMembers && /"code"\s*:\s*1063004\b/.test(error.message)) return readOwnerMembers(token);
             throw error;
-          }).catch(() => {
-            throw new CloudSheetError('PRD_DRAFT_PERMISSIONS', '助手暂时无法核验文档的共享权限。可以在卡片重新提交链接或贴需求初稿。');
-          });
-        if (!members.items?.some(({ member_type, member_id, perm }) =>
-          member_type === 'openchat' && member_id === chatId && ['view', 'edit', 'full_access'].includes(perm))) {
-          throw new CloudSheetError('PRD_DRAFT_SHARE', '请把初稿共享给本群并保留助手的阅读权限，再在卡片中提交链接。也可以直接贴初稿。');
+          }).catch(() => null);
+        if (members?.items?.some(({ member_type, member_id, perm }) =>
+          member_type === 'openchat' && member_id === chatId && ['view', 'edit', 'full_access'].includes(perm))) return;
+        if (!client.verifyPublicPrdDraft) {
+          if (members) throw draftShareError();
+          throw new CloudSheetError('PRD_DRAFT_PERMISSIONS', '助手暂时无法核验文档的共享范围，请由维护者核对权限。');
         }
+        publicReadRequired = true;
       },
     });
+  const publicRead = publicReadRequired && await client.verifyPublicPrdDraft(url, doc).catch(() => null);
+  if (publicReadRequired && !publicRead) throw draftShareError();
   const title = doc.title || doc.blocks.find(block => block.block_type === 1)?.page?.elements
     ?.map(element => element.text_run?.content ?? '').join('') || '飞书需求初稿';
   const images = doc.blocks.filter(block => block.block_type === 27);
@@ -43,6 +47,7 @@ export async function readPrdDraft(client, { url, profile, projectId, chatId, qu
   const previews = new Map();
   for (const { image } of images) {
     const token = image?.token;
+    if (publicReadRequired && !publicRead.imageTokens.has(token)) continue;
     if (!/^[A-Za-z0-9]+$/.test(token ?? '') || previews.has(token) || !client.cloudDocumentImage) continue;
     try {
       const bytes = await client.cloudDocumentImage(token, { profile });
@@ -58,6 +63,11 @@ export async function readPrdDraft(client, { url, profile, projectId, chatId, qu
   }));
   if (!doc.content?.trim() && !attachments.length) throw new CloudSheetError('PRD_DRAFT_EMPTY', '这份文档没有读到正文或可用图片。请在卡片补充初稿。');
   return { url, title, text: documentTextWithTables(doc), imageCount: images.length, imageReferences, attachments };
+}
+
+function draftShareError() {
+  return new CloudSheetError('PRD_DRAFT_SHARE',
+    '助手能读到文档，但还无法确认本群可阅。请把初稿共享给本群，或直接把可分享的需求内容贴到原卡。');
 }
 
 async function saveImage(bytes, { questionId, dataDir, profile, projectId, documentToken, token }) {
