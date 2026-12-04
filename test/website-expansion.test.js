@@ -117,3 +117,51 @@ test('visible floating assistant dismissal works without exposing ordinary close
  assert.match(after.pageText,/列表/);
  assert(!after.controls.some(control=>control.kind==='dismiss'));
 });
+
+test('reviewed readonly historical filters expose only local date controls and submit the selected read', async t => {
+ const dir=await mkdtemp(path.join(await realpath(os.tmpdir()),'history-filter-'));
+ let lastQuery, writes=0;
+ const markup=`<h1>Historical execution</h1>
+ <input id="historyRange" readonly onclick="document.querySelector('.daterangepicker').hidden=false">
+ <input id="unreviewed" readonly>
+ <div class="daterangepicker" hidden>
+   <ul><li data-range-key="Custom Range" onclick="document.querySelector('#dateFields').hidden=false">自定义</li></ul>
+   <div id="dateFields" hidden>
+      <input type="text" name="daterangepicker_start"><input type="text" name="daterangepicker_end">
+   </div>
+   <button class="applyBtn" onclick="document.querySelector('#historyRange').value=[...document.querySelectorAll('#dateFields input')].map(i=>i.value).join(' - ');this.parentElement.hidden=true">确定</button>
+   <button class="applyBtn" onclick="fetch('/execute',{method:'POST'})">执行任务</button>
+ </div>
+ <button onclick="fetch('/pageList',{method:'POST',body:document.querySelector('#historyRange').value}).then(()=>{document.querySelector('#receipt').textContent='Historical query returned'})">搜索</button>
+ <p id="receipt"></p>`;
+ const server=http.createServer((req,res)=>{
+  if(req.url==='/pageList'){let body='';req.on('data',part=>body+=part);req.on('end',()=>{lastQuery=body;res.end('{}');});return;}
+  if(req.url==='/execute'){writes++;res.end('unexpected');return;}
+  res.setHeader('content-type','text/html;charset=utf-8');res.end(markup);
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const driver={launchPersistentContext:(d,o)=>chromium.launchPersistentContext(d,{...o,headless:true,args:[...o.args,'--no-proxy-server','--host-resolver-rules=MAP historical.test 127.0.0.1']})};
+ const browser=new WebsiteBrowser(dir,driver);
+ t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});});
+ const environment={projectId:'example',tier:'uat',baseUrl:`http://historical.test:${server.address().port}/`,queries:{investigate:{readNavigationSelectors:['#historyRange']}}};
+ const job={id:'date-range',environmentAccess:{queryId:'investigate'}};
+ let snapshot=await browser.run(job,environment,'connection');
+ async function use(tool,label,args={}) {
+  const control=snapshot.controls.find(item=>item.label===label);
+  assert.ok(control,JSON.stringify({label,status:snapshot.pageStatus,controls:snapshot.controls.map(c=>c.label)}));
+  snapshot=await browser.run(job,environment,tool,{ref:control.ref,...args});
+ }
+ assert.equal(snapshot.controls.some(c=>c.label==='unreviewed'),false);
+ await use('browser_click','historyRange');
+ assert.equal(snapshot.controls.some(c=>c.label==='执行任务'),false);
+ await use('browser_click','自定义');
+ await use('browser_search','开始时间',{text:'2026-10-01 00:00:00'});
+ await use('browser_search','结束时间',{text:'2026-10-31 18:00:00'});
+ await use('browser_click','确定');
+ const range='2026-10-01 00:00:00 - 2026-10-31 18:00:00';
+ assert.equal(snapshot.fields.find(f=>f.label==='historyRange').value,range);
+ assert.equal(lastQuery,undefined);
+ await use('browser_click','搜索');
+ assert.equal(lastQuery,range);
+ assert.equal(writes,0);
+});

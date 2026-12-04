@@ -1,5 +1,5 @@
 // Fixed DOM adapter shared by all applications; no model-supplied selectors or scripts.
-export const websiteControls='label:has(input[type="radio"]),.el-collapse-item__header,.ant-collapse-header,div[aria-expanded],i[aria-expanded],div,span,i,.ant-card-hoverable,.ant-table-row-expand-icon,.el-table__expand-icon,a,[role="link"],button,textarea,select,[role="button"],input:not([type="password"]):not([type="hidden"]),[role="menuitem"],[role="treeitem"],[role="tab"],[role="option"],[role="gridcell"],[role="combobox"],[role="checkbox"],[role="radio"],[aria-haspopup],.el-date-editor,.ant-picker,.ant-calendar-picker,.ant-calendar-date,.ant-calendar-prev-month-btn,.ant-calendar-next-month-btn,.ant-calendar-prev-year-btn,.ant-calendar-next-year-btn,.ant-calendar-ok-btn,.el-submenu__title,.ant-menu-submenu-title,.el-select-dropdown__item,.ant-select-item-option,.el-date-picker td.available,.el-date-range-picker td.available,.el-month-table td,.el-year-table td,.ant-picker-cell-in-view:not(.ant-picker-cell-disabled),.el-pagination li,.ant-pagination-item,span,tr[data-row-key],[role="row"][data-row-key]';
+export const websiteControls='label:has(input[type="radio"]),.el-collapse-item__header,.ant-collapse-header,div[aria-expanded],i[aria-expanded],div,span,i,.ant-card-hoverable,.ant-table-row-expand-icon,.el-table__expand-icon,a,[role="link"],button,textarea,select,[role="button"],input:not([type="password"]):not([type="hidden"]),[role="menuitem"],[role="treeitem"],[role="tab"],[role="option"],[role="gridcell"],[role="combobox"],[role="checkbox"],[role="radio"],[aria-haspopup],.el-date-editor,.ant-picker,.ant-calendar-picker,.daterangepicker li[data-range-key],.ant-calendar-date,.ant-calendar-prev-month-btn,.ant-calendar-next-month-btn,.ant-calendar-prev-year-btn,.ant-calendar-next-year-btn,.ant-calendar-ok-btn,.el-submenu__title,.ant-menu-submenu-title,.el-select-dropdown__item,.ant-select-item-option,.el-date-picker td.available,.el-date-range-picker td.available,.el-month-table td,.el-year-table td,.ant-picker-cell-in-view:not(.ant-picker-cell-disabled),.el-pagination li,.ant-pagination-item,span,tr[data-row-key],[role="row"][data-row-key]';
 export function controlMetadataBatch({elements,options,limit=Infinity}={elements:null}){
  function metadata(el,{readNavigationSelectors=[],dialogOpeners=[],dialogPreview=false,hoverTooltip=null,bindLink=false}={}){
  const visible=el.isConnected&&!!el.getClientRects().length&&getComputedStyle(el).visibility!=='hidden'&&getComputedStyle(el).display!=='none';
@@ -64,7 +64,16 @@ export function controlMetadataBatch({elements,options,limit=Infinity}={elements
   && /^(?:关闭\s*(?:后台\s*)?(?:AI\s*)?助手(?:悬浮入口|悬浮窗|浮层)|close (?:the )?floating (?:AI )?assistant)$/i.test(el.getAttribute('aria-label')?.trim()??'')
   && [el.parentElement,el.parentElement?.parentElement].some(parent=>parent&&getComputedStyle(parent).position==='fixed');
  const localRangeApply=el.matches('button,[role="button"]')&&/^(?:应用(?:日期|时间)范围|apply (?:date|time) range)$/i.test(label)&&!!el.closest('[role="dialog"],dialog,.el-dialog,.ant-modal')?.querySelector('input[type="date"],input[type="datetime-local"],input[aria-label*="时间"],input[aria-label*="日期"],input[aria-label*="date" i],input[aria-label*="time" i]');
- const picker=el.matches('.el-date-editor,.ant-picker,.ant-calendar-picker')||el.matches('input[readonly]')&&!!el.closest('.el-date-editor,.ant-picker,.ant-calendar-picker,.el-select,[role="combobox"]');
+ const dateRange=el.closest('.daterangepicker');
+ const rangeField=dateRange&&tag==='input'&&el.type==='text'&&!el.readOnly&&
+  (el.name==='daterangepicker_start'?'开始时间':el.name==='daterangepicker_end'?'结束时间':null);
+ const rangeCustom=dateRange&&el.matches('li[data-range-key]')&&/^(?:自定义(?:范围)?|custom range)$/i.test(label);
+ const rangeApply=dateRange&&el.matches('button.applyBtn')&&!el.form&&
+  /^(?:确定|应用|apply|ok)$/i.test(label)&&!!dateRange.querySelector('input[name="daterangepicker_start"]')&&
+  !!dateRange.querySelector('input[name="daterangepicker_end"]');
+ if(rangeField)label=rangeField;
+ const picker=el.matches('.el-date-editor,.ant-picker,.ant-calendar-picker')||el.matches('input[readonly]')&&
+  (!!el.closest('.el-date-editor,.ant-picker,.ant-calendar-picker,.el-select,[role="combobox"]')||reviewedNavigation&&el.type==='text');
  if(el.matches('.el-date-editor,.ant-picker,.ant-calendar-picker')&&el.querySelector('input:not([disabled])'))return {visible:true,label,type:null};
  if(el.matches('.el-date-editor,.ant-picker,.ant-calendar-picker'))label=fieldLabel||el.getAttribute('aria-label')||'日期范围选择';
  if(dismiss)label='关闭当前弹窗';
@@ -104,9 +113,10 @@ export function controlMetadataBatch({elements,options,limit=Infinity}={elements
   const queryTextArea=tag==='textarea'&&!el.readOnly&&/搜索条件|查询条件|过滤条件|筛选条件|search|query|filter/i.test(label)&&queryScope&&[...queryScope.querySelectorAll('button,[role=button]')].some(b=>b.getClientRects().length&&/^(?:(?:开始|执行)?(?:查询|搜索|检索)(?:\s*[\/／]\s*分析)?|(?:run|start|execute) (?:query|search))$/i.test(b.innerText.trim()));
   if(queryTextArea){type='search';kind='field';}
   else if(picker||localRangeApply){type='read-action';kind='picker';}
+  else if(rangeField){type='search';kind='field';}
   else if(tag==='input'&&!el.readOnly&&/^(text|search|date|datetime-local|number|month|week|time|tel)$/.test(el.type)){type='search';kind='field';}
  }else if(tag==='select'){type='select';kind='field';}
- else if(picker||localRangeApply){type='read-action';kind='picker';}
+ else if(picker||localRangeApply||rangeCustom||rangeApply){type='read-action';kind='picker';}
  else if(expansion){type='read-action';kind='expansion';}
  else if(panel){type='read-action';kind='panel';}
  else if(dismiss||floatingDismiss){type='read-action';kind='dismiss';}
