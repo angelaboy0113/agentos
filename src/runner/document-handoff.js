@@ -54,7 +54,7 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
   &&result.investigation?.status==='continue'&&!result.investigation.blocker
   &&result.investigation.goals?.some(goal=>goal.id==='original-question'&&goal.required===true&&goal.status==='open')
   &&requests.some(request=>request.format==='png')&&requests.every(request=>['md','png'].includes(request.format))
-  &&gate.issues.includes(incompleteQuestion)&&gate.issues.every(issue=>[incompleteQuestion,incompleteAnalysis].includes(issue));
+  &&gate.issues.length>0&&gate.issues.every(issue=>[incompleteQuestion,incompleteAnalysis].includes(issue));
  const materializable=candidate||draftWithOpenPrototypes||gate.issues.every(issue=>issue===incompleteAnalysis);
  const markdown=requests.find(request=>request.format==='md');
  const visualIssue=result.handoff?.checks?.find(check=>check.id==='prd-prototype-pending'

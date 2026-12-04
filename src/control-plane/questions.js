@@ -109,7 +109,9 @@ export function questionView(state, questionId, projects = {}) {
   const prdClarification = Boolean(prdAnswerVersion && (q.prd.intake || needsPrdAnswer(job)));
   const prdDeliveryComplete = prdDelivered(q, job);
   const preview = q.prd?.previewDelivery;
-  const previewLink = preview?.revision === job?.prd?.revision && prdDeliveryLink(preview);
+  const previewLink = preview && preview.revision <= job?.prd?.revision && prdDeliveryLink(preview);
+  const currentVisualIssue = job?.result?.handoff?.checks?.some(c=>c.id==='prd-prototype-pending'&&c.status==='failed')
+    || job?.result?.documentFailure?.code?.startsWith('IMAGE_');
   if (sequence?.phase==='delivered') card.body.elements.unshift({tag:'markdown',content:`[打开飞书图解文档（提问者可读）](${sequence.url})`});
   if (sequence?.phase==='pending') {
     if(card.header.template==='green')card.header.template='blue';
@@ -129,8 +131,9 @@ export function questionView(state, questionId, projects = {}) {
     const currentLink = prdDeliveryComplete && prdDeliveryLink(d);
     const previous = previousPrdDelivery(q, job?.prd?.revision ?? 0);
     if (elements && previewLink && !currentLink) {
-      elements.unshift({tag:'markdown',content:`[打开飞书 PRD · V1 正文评审稿](${previewLink})\n原型仍在核验，完成后会在本卡补交。`});
-      if (card.header.template==='red') card.header.template='orange';
+      const label = preview.revision === job.prd.revision ? 'V1 正文评审稿' : '上一轮 V1 正文评审稿';
+      elements.unshift({tag:'markdown',content:`[打开飞书 PRD · ${label}](${previewLink})\n原型仍在核验，完成后会在本卡补交。`});
+      if (card.header.template==='red' && (currentVisualIssue || preview.revision===job.prd.revision)) card.header.template='orange';
     }
     if (elements && currentLink) elements.push({tag:'markdown',content:`[打开飞书 PRD 评审稿 · v0.${d.revision}](${currentLink})`});
     if (elements && previous) elements.push({tag:'markdown',content:`[对照上一版 · v0.${previous.revision}](${prdDeliveryLink(previous)})`});
@@ -183,7 +186,7 @@ export function questionView(state, questionId, projects = {}) {
       const text = requesterMentionText(q.senderId, '飞书 PRD 评审稿已就绪，本群成员可编辑。'
         + (url ? '\n' + url : '请在需求卡片查看。'));
       mention = text ? {kind:'prd_delivery',profile:q.profile,replyTo:q.messageId,text} : null;
-    } else if (previewLink && adminIds.length) {
+    } else if (previewLink && preview.revision===job?.prd?.revision && adminIds.length) {
       mention = {kind:'prd_preview',profile:q.profile,replyTo:q.messageId,requestKey:'preview:'+preview.revision,
         text:adminIds.map(id=>`<at user_id="${id}"></at>`).join(' ')+' 原型待补，已在本卡交付 V1 正文评审稿。'};
 
