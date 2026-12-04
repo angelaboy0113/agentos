@@ -13,8 +13,12 @@ export function prdCaptureTarget(element, scope) {
     );
     if (hit?.closest(dialog+','+feedback)) return null;
   }
+  const structuralRegion = 'form,fieldset,[role="group"],.ant-form-item,.el-form-item,[data-prd-section],section,li,[role="menuitem"],button,[role="button"]';
+  const parent = element.parentElement;
+  const adjacentForm = parent && [...parent.children].some(child=>child!==element &&
+    child.matches('form,table,[role="grid"],.el-form,.ant-form,.el-table,.ant-table'));
   const region = scope === 'page' ? null : overlay ??
-    (scope === 'region' ? element.closest('form,fieldset,[role="group"],.ant-form-item,.el-form-item,[data-prd-section],section,li,[role="menuitem"],button,[role="button"]') ?? element : null);
+    (scope === 'region' ? element.closest(structuralRegion) ?? (adjacentForm ? parent : element) : null);
   if (!region) return {kind:'page'};
   const r = region.getBoundingClientRect();
   const kind = region.matches(dialog)?'dialog':region.matches(feedback)?'feedback':'region';

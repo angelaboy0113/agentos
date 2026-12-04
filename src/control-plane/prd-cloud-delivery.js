@@ -115,7 +115,7 @@ function documentIdentity(result) {
   return { token, url: url.href };
 }
 
-export function prdMarkdown(body, { prototypeHash, referenceHashes = [], tableRequired = true } = {}) {
+export function prdMarkdown(body, { prototypeHash, referenceHashes = [], tableRequired = true, emphasisRequired = true } = {}) {
   const references = new Set(referenceHashes);
   const text = body.replace(/!\[[^\]\r\n]*\]\(data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})\)/gi,
     (markup, base64) => {
@@ -126,7 +126,7 @@ export function prdMarkdown(body, { prototypeHash, referenceHashes = [], tableRe
       if (references.has(hash)) return '（初稿图片作为设计参考）';
       return markup;
     }).trim();
-  if (!/^#{1,3}\s+\S/m.test(text) || (tableRequired && !hasMarkdownTable(text)) || !/\*\*[^*]+\*\*/.test(text)
+  if (!/^#{1,3}\s+\S/m.test(text) || (tableRequired && !hasMarkdownTable(text)) || (emphasisRequired && !/\*\*[^*]+\*\*/.test(text))
     || /<\/?[A-Za-z][^>]*>|!\[[^\]]*\]\(|(?:data|javascript):/i.test(text)) throw Error('PRD_NATIVE_BLOCK_CONTENT');
   return text;
 }
@@ -165,7 +165,7 @@ export class PrdCloudDelivery {
 
   wake(questionId) {
     if (this.workers.has(questionId) || this.closed) return;
-    const task = this.deliver(questionId, true).then(() => this.deliver(questionId)).catch(() => console.error('[prd-doc] delivery deferred'));
+    const task = this.deliver(questionId).then(() => this.deliver(questionId, true)).catch(() => console.error('[prd-doc] delivery deferred'));
     this.workers.set(questionId, task);
     task.finally(() => this.workers.delete(questionId)).catch(() => {});
   }
@@ -185,7 +185,8 @@ export class PrdCloudDelivery {
         if (job?.prdBodyCheckpoint && job.prdBodyCheckpoint.generation === q.generation && job.prdBodyCheckpoint.revision === job.prd?.revision
           && !(q.prd.delivery?.revision === job.prd.revision && q.prd.delivery.sentAt)
           && (q.prd.previewDelivery?.revision !== job.prd.revision
-            || ['pending','created','body_verified','image_verified','shared','authorization_required'].includes(q.prd.previewDelivery.phase))) ready.push(q.id);
+            || ['pending','created','body_verified','image_verified','shared','authorization_required'].includes(q.prd.previewDelivery.phase)
+            || recheckArtifacts && q.prd.previewDelivery.phase === 'artifacts_missing')) ready.push(q.id);
         const phase = q.prd.delivery?.revision === job?.prd?.revision ? q.prd.delivery?.phase : undefined;
         if (job?.status !== 'completed' || job.result?.outcome !== 'ready' || job.prd?.exportRevision !== job.prd?.revision) continue;
         if (phase === 'authorization_required' && job.prd.auto) {
@@ -221,7 +222,7 @@ export class PrdCloudDelivery {
       const q = state.questions[id], job = questionJob(state, id);
       if (!q?.prd || q.withdrawnAt || q.archivedAt || !job?.prd || job.prd.exportRevision !== job.prd.revision) return null;
       const finalReady = job.status === 'completed' && job.result?.outcome === 'ready';
-      if (preview ? finalReady || q.prd.delivery?.revision === job.prd.revision && q.prd.delivery.sentAt
+      if (preview ? q.prd.delivery?.revision === job.prd.revision && q.prd.delivery.sentAt
         || job.prdBodyCheckpoint?.generation !== q.generation || job.prdBodyCheckpoint?.revision !== job.prd.revision
         : !finalReady) return null;
       return { q, job };
@@ -291,8 +292,9 @@ export class PrdCloudDelivery {
       const [{ content }, ...images] = await Promise.all(files.map((f, i) =>
         reportFile(dir, job.id, f, { includeContent: i === 0, includeReceipt: i > 0 })));
       const raw = content.toString('utf8');
+      const flowchartIssue = prdFlowchartIssue(job, raw);
       const issue = (job.prd.businessFinal && prdFinalContentIssue(raw, job.prd.fixedFinalSections))
-        || prdFlowchartIssue(job, raw);
+        || !preview && flowchartIssue;
       if (issue) {
         await save('artifacts_missing', { notice: issue });
         return;
@@ -352,13 +354,17 @@ export class PrdCloudDelivery {
         && a.source.questionId === id && a.source.originProfile === q.profile && a.source.projectId === q.projectId)
         .map(a => a.source.sha256);
       const baseline = previous ? await readPrdRevisionBaseline(dir, job, previous).catch(() => null) : null;
-      const reviewedBody = prdMarkdown(raw, { prototypeHash: files[1]?.sha256, referenceHashes, tableRequired: !job.prd.fixedFinalSections });
+      const reviewedBody = prdMarkdown(raw, { prototypeHash: files[1]?.sha256, referenceHashes, tableRequired: !job.prd.fixedFinalSections, emphasisRequired: !preview });
       const title = prdDocumentTitle(q, revision, job.prd.businessFinal, reviewedBody)+(preview?' · V1 正文评审稿':'');
       const body = job.prd.businessFinal ? reviewedBody.replace(/^#[ \t]+[^\r\n]+/, () => '# ' + title) : reviewedBody;
       let highlighted = prdHighlightChanges(baseline, body);
-      if (preview) highlighted = highlighted.replace(/^# .+$/m, '$&\n\n> V1 正文评审稿。原型仍在核验，完成后会在原卡补交。')
+      if (preview) highlighted = highlighted.replace(/^# .+$/m, '$&\n\n> **V1 正文评审稿**。原型仍在核验，完成后会在原卡补交。')
         .replace(/^\[\[PROTOTYPE:[a-z][a-z0-9-]{0,63}\]\][ \t]*$/gm, '（本处原型待补，当前请先评审正文。）');
-      const flowcharts = job.prd.decisionReview ? prdFlowchartBlocks(highlighted) : [];
+      if (preview && flowchartIssue) {
+        highlighted = highlighted.replace(/^`{3}mermaid[ \t]*\r?\n[\s\S]*?(?:^`{3}[ \t]*(?=\r?$)|(?=^## )|(?![\s\S]))/gm,
+          '（流程图正在核对，请先评审本节的文字步骤。）');
+      }
+      const flowcharts = job.prd.decisionReview && !(preview && flowchartIssue) ? prdFlowchartBlocks(highlighted) : [];
       for (const [index, block] of flowcharts.entries()) {
         highlighted = highlighted.replace(block[0], () => flowchartMarker(index));
       }

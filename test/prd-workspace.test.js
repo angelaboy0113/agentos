@@ -97,15 +97,16 @@ async function fixture(t, cli, ltx = {}, feishu) {
 
 test('ordinary requirement language starts a PRD card while lookup and negated requests do not', async t => {
   const { store, send } = await fixture(t);
-  for (const [i, text] of ['我想要做一个prd', '我想要做一个需求', '我需要写一份需求文档', '帮我起草个PRD'].entries()) {
+  for (const [i, text] of ['我想要做一个prd', '我想要做一个需求', '我需要写一份需求文档', '帮我起草个PRD', '【维护自测】请出 LTX《经销商授权行增加客户经理》PRD。'].entries()) {
     assert.ok((await send('om_natural'+i, text)).questionId, text);
   }
-  for (const [i, text] of ['我想查一个需求', '我不想做一个需求', '我想做一个需求查询', '解释一下 PRD'].entries()) {
+  for (const [i, text] of ['我想查一个需求', '我不想做一个需求', '我想做一个需求查询', '解释一下 PRD', '请查看 LTX《经销商授权行增加客户经理》PRD'].entries()) {
     assert.equal(await send('om_regular'+i, text), null, text);
   }
   const state = await store.read();
-  assert.equal(state.jobs.length, 0);
-  assert.equal(Object.values(state.questions).length, 4);
+  assert.equal(state.jobs.length, 1);
+  assert.equal(state.jobs[0].prd.auto, true);
+  assert.equal(Object.values(state.questions).length, 5);
 });
 
 test('group members can request a PRD after describing the business and keep an existing root on recovery', async t => {
@@ -695,7 +696,8 @@ test('a visual checkpoint delivers one V1 to the same group while the PRD stays 
       created++;
       assert.match(options.input,/V1 正文评审稿/);
       assert.match(options.input,/本处原型待补/);
-      assert.doesNotMatch(options.input,/AGENTOSPRDFIGURE|PROTOTYPE/);
+      assert.doesNotMatch(options.input,/AGENTOSPRDFIGURE|PROTOTYPE|```mermaid/);
+      assert.match(options.input,/流程图正在核对/);
       return {data:{document_id:doc,url:'https://unit.feishu.cn/docx/'+doc}};
     }
     if (args[1] === '+fetch') return '<h1>V1 正文评审稿</h1><table></table>';
@@ -708,7 +710,8 @@ test('a visual checkpoint delivers one V1 to the same group while the PRD stays 
   cards.upsert = async (...args) => { updates.push(args); };
   const {questionId} = await send('om_preview','我要做一个PRD：在订单详情新增状态');
   const [job] = (await store.read()).jobs;
-  const body = md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n[[PROTOTYPE:detail]]');
+  const body = md.replaceAll('**','').replace('进入订单页查看状态。','进入订单页查看状态。\n\n```mermaid\nflowchart LR\nA[无引号] --> B[状态]\n```')
+    .replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n[[PROTOTYPE:detail]]');
   const file = await saveArtifact(dataDir,job,'report-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbc','md',Buffer.from(body));
   await store.transact(s => {
     const q = s.questions[questionId];

@@ -64,6 +64,31 @@ test('PRD captures a real browser PNG only for the confirmed visible target',asy
  assert.ok(framed.designReference.bytes>100);
 });
 
+test('PRD capture scrolls an exact visible section into an inner container without navigating', async t => {
+ const driver=await chromium.launch({headless:true});
+ t.after(()=>driver.close());
+ const dir=await mkdtemp(path.join(await realpath(os.tmpdir()),'prd-nested-scroll-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const page=await driver.newPage({viewport:{width:720,height:440}});
+ const browser=new WebsiteBrowser(dir);
+ browser.loginStatus=async()=>({loginRequired:false});
+ const job={id:'prd-nested-scroll',prd:{auto:true,inlinePrototypes:true}};
+ const url='https://example.test/detail?customerId=3';
+ await page.route(url,route=>route.fulfill({contentType:'text/html;charset=utf-8',body:`
+   <div id="pane" style="height:350px;overflow:auto;border:1px solid">
+     <div style="height:900px">业务信息</div>
+     <div style="padding:8px"><h2>授权信息</h2><form><input readonly value="有效记录"><button type="button">查看</button></form></div>
+   </div>`}));
+ await page.goto(url);
+ const actual=await browser.screenshot({page,job},{url:'https://example.test/detail',targetText:'授权信息',scope:'region'});
+ assert.equal(actual.designReference.captureScope,'region');
+ assert.equal(actual.designReference.pageUrl,'https://example.test/detail');
+ assert.equal(page.url(),url);
+ assert.equal(await page.evaluate(()=>scrollY),0);
+ assert(await page.locator('#pane').evaluate(el=>el.scrollTop>0));
+ assert(actual.designLayout.actionRegions.length>0);
+});
+
 test('PRD list captures require actual rows and preserve visible cells and controls', async t => {
  const driver=await chromium.launch({headless:true});
  t.after(()=>driver.close());

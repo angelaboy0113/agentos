@@ -605,7 +605,19 @@ export class WebsiteBrowser {
     if(captures.length>1)throw new BrowserInputError('BROWSER_CONTENT_CHANGED','目标文字位于多个可见区域，请提供更具体的弹窗标题或提示。');
     return captures[0]??null;
    };
-   const capture=await describeTarget();
+   let capture=await describeTarget();
+   if(!capture){
+    const matches=[];
+    for(const target of await dom.getByText(args.targetText,{exact:true}).all()){
+     if(await target.isVisible())matches.push(target);
+    }
+    if(matches.length===1){
+     await matches[0].scrollIntoViewIfNeeded({timeout:3000}).catch(()=>{});
+     if((await waitForCaptureReady(s)).status!=='ready')
+      return {partial:true,stage:'目标区域滚动后尚未稳定，未保存视觉基线',rows:[]};
+     capture=await describeTarget();
+    }
+   }
    if(!capture)throw new BrowserInputError('BROWSER_CONTENT_CHANGED','未在当前视口看到目标标题，请打开目标详情、弹窗或模块后重新截图。');
    if(capture.clipped)throw new BrowserInputError('BROWSER_CONTENT_CHANGED','目标区域未完整显示，请调整只读视图后重新截图。');
    const blockedCapture=()=>({partial:true,pageStatus:'business_error_overlay',diagnostic:websiteDiagnostics(s),rows:[],

@@ -52,7 +52,11 @@ const prdDeliverable = /^(?:我\s*(?:想要|想|要|需要)\s*)?(?:(?:请|麻烦
 
 export function requestsPrd(content) {
   if (prdStart.test(content)) return true;
-  return String(content).split(/[，,。！？!?；;\n]+/).some(clause => prdDeliverable.test(clause.trim()));
+  const namedPrd = /^(?:请|麻烦)\s*(?:帮我\s*)?(?:出|写|做|起草|编写|输出|生成)\s*(?:一份\s*)?(?:[\p{Script=Han}A-Za-z0-9 _-]{1,24}\s*)?《[^》\r\n]{1,80}》\s*(?:的\s*)?PRD(?:$|[\s：:（(【\[])/iu;
+  return String(content).split(/[，,。！？!?；;\n]+/).some(clause => {
+    const request = clause.trim().replace(/^【[^】\r\n]{1,80}】\s*/, '');
+    return prdDeliverable.test(request) || namedPrd.test(request);
+  });
 }
 export const prdExport = /^(?:(?:请|帮我|请帮我)\s*)?(?:导出|生成|发布)(?:这版|当前版|一份)?\s*(?:PRD\s*)?飞书文档[。！!]?$/i;
 
