@@ -24,6 +24,28 @@ test('a busy display receiver retains only the newest activity without blocking 
   assert.equal(publisher.pending, null); assert.equal(publisher.timer, null);
 });
 
+test('a stalled card progress update cannot delay the runner heartbeat', async () => {
+  let releaseDisplay;
+  const stalledDisplay = new Promise(resolve => { releaseDisplay = resolve; });
+  const events = [];
+  const publisher = new ProgressPublisher(async event => {
+    events.push(event.type);
+    if (event.type === 'progress') await stalledDisplay;
+    return {ack: event.type};
+  });
+  await publisher.emit({type: 'progress', phase: 'tool_activity'});
+  await turn();
+  try {
+    const heartbeat = publisher.emit({type: 'heartbeat'});
+    await turn();
+    assert.deepEqual(events, ['progress', 'heartbeat']);
+    assert.deepEqual(await heartbeat, {ack: 'heartbeat'});
+  } finally {
+    releaseDisplay();
+    await publisher.close();
+  }
+});
+
 test('source evidence, grants, failures and heartbeats are never display-coalesced', async () => {
   const calls = [], publisher = new ProgressPublisher(async event => { calls.push(event); return {ack: event.type}; });
   const events = [

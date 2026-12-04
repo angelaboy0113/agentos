@@ -32,6 +32,8 @@ export class ProgressPublisher {
       return {bufferedDisplay: true};
     }
     if (this.closed) throw new Error('Progress publisher is closed');
+    // Lease renewal must not wait for a delayed card update.
+    if (event.type === 'heartbeat') return this.send(event);
     await this.flush();
     return this.send(event); // Preserve acknowledgement and errors for every durable event.
   }
