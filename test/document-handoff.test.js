@@ -14,3 +14,37 @@ test('an explicitly reviewed existing report survives omitted artifact entry; in
  const invalid={...r,handoff:{...r.handoff,checks:[{id:'actual-failed',required:true,status:'failed',evidence:'Business mismatch'}]}};assert.equal((await prepareDocumentHandoff(j,invalid,workspace,{dataDir:dir})).result.outcome,'blocked');
  await writeFile(path.join(dir,'exports',job.id,file.filename),'corrupt');assert.equal((await prepareDocumentHandoff(j,r,workspace,{dataDir:dir})).result.handoffGate.passed,false);
 });
+
+test('incomplete PRD constructs draft screenshots and keeps the original goal open for review',async t=>{
+ const {createHash}=await import('node:crypto');
+ const {savePrdDesignReference}=await import('../src/control-plane/website-evidence.js');
+ const {realpath}=await import('node:fs/promises');
+ const {dir,workspace}=await fixture(t);
+ const dataDir=await realpath(dir);
+ const prdJob={...job,prd:{auto:true,revision:1,inlinePrototypes:true}};
+ const referenceId='a124ffed-9ee0-4b5e-a76b-46abde7123b0';
+ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=','base64');
+ const evidenceDir=path.join(dataDir,'website-evidence',job.id);
+ await mkdir(evidenceDir,{recursive:true});
+ const name=referenceId+'.png';
+ await writeFile(path.join(evidenceDir,name),png);
+ await savePrdDesignReference(dataDir,prdJob,{name,bytes:png.length,sha256:createHash('sha256').update(png).digest('hex'),pageUrl:'https://test.example/detail'});
+ const draft=result();
+ draft.handoff.checks=[{id:'original-question',required:true,status:'failed',evidence:'Remaining prototype is still open'}];
+ draft.documentRequests=[
+  {format:'md',title:'Draft',purpose:'Working copy',content:'# Draft\n\nPrototype review pending.'},
+  {format:'png',title:'Detail screen',purpose:'Prototype review',content:JSON.stringify({mode:'reference-only',prototypeKey:'detail',referenceId})},
+ ];
+ const {result:prepared}=await prepareDocumentHandoff(prdJob,draft,workspace,{dataDir});
+ assert.equal(prepared.outcome,'partial');
+ assert.equal(prepared.handoffGate.passed,true);
+ assert.equal(prepared.reportReviewRequired,true);
+ assert.deepEqual(prepared.exportFiles.map(file=>file.format),['md','png']);
+ assert.equal(prepared.investigation.goals[0].status,'open');
+ assert.equal(prepared.handoff.checks[0].status,'not_run');
+ assert.equal(prepared.handoff.checks[1].status,'passed');
+ const withOtherFailure={...draft,handoff:{...draft.handoff,checks:[...draft.handoff.checks,{id:'business-rule',required:true,status:'failed',evidence:'Financial rule mismatch'}]}};
+ const invalid=await prepareDocumentHandoff(prdJob,withOtherFailure,workspace,{dataDir});
+ assert.equal(invalid.result.outcome,'blocked');
+ assert.equal(invalid.result.exportFiles,undefined);
+});

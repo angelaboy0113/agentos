@@ -3,6 +3,9 @@ import {createDocuments,documentFailureResult} from '../shared/document-artifact
 import {validateHandoff,enforceHandoff} from './harness.js';
 import {reportFile} from '../shared/report-files.js';
 
+const incompleteAnalysis = '部分分析必须有可核验工件、已通过的检查及明确证据缺口';
+const incompleteQuestion = '必需验收项失败：original-question';
+
 // A model may explicitly accept an independently inspected report but omit its
 // artifact list entry. Bind only that declared, hash-matched report; never infer
 // passed checks, remove risks, waive business goals or claim delivery.
@@ -46,7 +49,13 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
  result=await bindReviewedReportArtifacts(job,prdBusinessWait(job,result),dataDir);
  let current=job,gate=await validateHandoff(current,result,workspace,{dataDir});
  const candidate=prdPrototypeRevision(job,result,gate);
- const materializable=candidate||gate.issues.every(issue=>issue==='部分分析必须有可核验工件、已通过的检查及明确证据缺口');
+ const requests=result.documentRequests??[];
+ const draftWithOpenPrototypes=job.prd?.auto&&job.prd.inlinePrototypes&&result.outcome==='partial'
+  &&result.investigation?.status==='continue'&&!result.investigation.blocker
+  &&result.investigation.goals?.some(goal=>goal.id==='original-question'&&goal.required===true&&goal.status==='open')
+  &&requests.some(request=>request.format==='png')&&requests.every(request=>['md','png'].includes(request.format))
+  &&gate.issues.includes(incompleteQuestion)&&gate.issues.every(issue=>[incompleteQuestion,incompleteAnalysis].includes(issue));
+ const materializable=candidate||draftWithOpenPrototypes||gate.issues.every(issue=>issue===incompleteAnalysis);
  if(candidate)await emit({type:'progress',phase:'prd_prototype_revision'});
  if(job.taskIntent==='analysis'&&result.documentRequests?.length&&materializable){
   try{
@@ -58,6 +67,12 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
    if(candidate&&files.some(f=>f.sha256===candidate.sha256))throw Object.assign(Error('修订原型与待修订文件一致'),{code:'PRD_IMAGE_UNCHANGED'});
    current={...job,reportFiles:[...(job.reportFiles??[]),...files]};
    result={...result,exportFiles:[...(result.exportFiles??[]),...files],handoff:{...result.handoff,artifacts:[...(result.handoff?.artifacts??[]),...files.map(f=>({kind:'report',path:f.id}))]}};
+   if(draftWithOpenPrototypes&&!candidate&&files.some(file=>file.format==='png')) {
+    result={...result,reportReviewRequired:true,handoff:{...result.handoff,
+     checks:[...result.handoff.checks.filter(check=>check.id!=='prd-prototype-file').map(check=>
+      check.id==='original-question'&&check.status==='failed'?{...check,status:'not_run'}:check),
+     {id:'prd-prototype-file',required:false,status:'passed',evidence:'已生成并核验原型文件 '+files.filter(file=>file.format==='png').map(file=>file.id).join('、')}]}};
+   }
    gate=await validateHandoff(current,result,workspace,{dataDir});
   }catch(error){
    result=documentFailureResult(result,error);
