@@ -266,7 +266,13 @@ function applyPending(state, q, project) {
   const pending = q.prd.messages.filter(m => !m.applied && (m.text || m.attachments.length));
   if (!pending.length || pending.some(m => m.draftLinks)) return false;
   let job = questionJob(state, q.id);
-  if (job?.environmentAccess || job?.result?.browserLoginRequired || job?.result?.modelCapacityWaiting || job?.result?.environmentConflict) return false;
+  const readPlan = job?.environmentAccess;
+  const unclaimedRead = readPlan?.scopeHash && ['blocked', 'failed'].includes(job.status)
+    && job.taskIntent === 'analysis' && !job.lease && !readPlan.startedAt
+    && !job.browserResumeClaim && !job.browserCheckpoint
+    && !job.events.some(event => ['environment_query_started', 'environment_query_resumed'].includes(event.type)
+      && event.scopeHash === readPlan.scopeHash);
+  if ((readPlan && !unclaimedRead) || job?.result?.browserLoginRequired || job?.result?.modelCapacityWaiting || job?.result?.environmentConflict) return false;
   const requesterText = pending.map(m => m.text).join('\n');
   const drafts = pending.flatMap(m => m.drafts ?? []);
   const text = [requesterText, ...drafts.map(d => [
@@ -339,6 +345,10 @@ function applyPending(state, q, project) {
     job.currentQuestion = manualExport ? '按已确认需求完成本版评审稿。' : text;
     job.instruction = `需求初始描述：${job.originalQuestion}\n本轮补充：${text}`;
     job.attachments = [...new Map([...job.attachments, ...attachments].map(a => [a.id, a])).values()];
+    if (unclaimedRead) {
+      job.events.push({ id: createId('EVT'), type: 'prd_unclaimed_read_cleared', at: new Date().toISOString(), scopeHash: readPlan.scopeHash });
+      delete job.environmentAccess;
+    }
     job.status = 'queued';
     job.result = null;
     job.lease = null;

@@ -344,6 +344,29 @@ test('PRD ignores unaddressed comments and preserves one question, job and nativ
   assert.equal(await send('om_another', '另一条普通消息', 'om_unrelated'), null);
 });
 
+test('a PRD reply can replan an unclaimed terminal read and preserves any started read', async t => {
+  const {store, send, workspace} = await fixture(t);
+  const {questionId} = await send('om_unclaimed', '我要做一个PRD：订单详情新增状态');
+  const scopeHash = 'a'.repeat(64);
+  await store.transact(state => {
+    const job = state.jobs[0];
+    Object.assign(job, {status: 'blocked', lease: null, environmentAccess: {scopeHash, startedAt: '2026-01-01T00:00:00.000Z'}});
+  });
+  await send('om_unclaimed_followup', '沿用口径，补齐详情图', 'om_unclaimed');
+  const held = (await store.read()).jobs[0];
+  assert.equal(held.status, 'blocked');
+  assert.equal(held.prd.revision, 1);
+  await store.transact(state => { delete state.jobs[0].environmentAccess.startedAt; });
+  assert.equal(await workspace.resumePending(questionId), true);
+  const retried = (await store.read()).jobs[0];
+  assert.equal(retried.id, held.id);
+  assert.equal(retried.status, 'queued');
+  assert.equal(retried.prd.revision, 2);
+  assert.equal(retried.currentQuestion, '沿用口径，补齐详情图');
+  assert.equal(retried.environmentAccess, undefined);
+  assert.ok(retried.events.some(event => event.type === 'prd_unclaimed_read_cleared' && event.scopeHash === scopeHash));
+});
+
 test('production is the PRD default and explicit SIT still takes priority', async t => {
   const { store, send } = await fixture(t, undefined, { analysisSourceMode: 'isolated',
     analysisEnvironments: { sit: {}, prd: {} } });
