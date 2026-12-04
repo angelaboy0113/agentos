@@ -582,6 +582,11 @@ async function route(context) {
     if (!job?.lease?.id || body.leaseId !== job.lease.id || body.runnerId !== job.lease.runnerId) {
       return json(response, 409, { ok: false, error: 'Stale or foreign Runner lease' });
     }
+    if(body.type==='progress'&&body.phase==='prd_body_checkpoint'){
+      if(!job.prd?.auto||!job.prd.businessFinal||job.prd.exportRevision!==job.prd.revision||body.prdBody?.format!=='md')
+        throw Error('Invalid PRD body checkpoint');
+      [body.prdBody]=await validateReportFiles(config.dataDir,job.id,[body.prdBody]);
+    }else if(body.prdBody)throw Error('Unexpected PRD body checkpoint');
     let routing = agentRouting(context, nextStage(job.workflow, job.stage), job.originProfile ?? job.agentProfile);
     if(body.type==='completed'&&body.result?.environmentSetup){
       if(job.taskIntent!=='analysis'||!job.questionId||job.environmentAccess||!['developer','owner_report'].includes(job.stage)
@@ -886,6 +891,10 @@ async function createJobFromMessage(context, input) {
 export async function notifyJobEvent(context, { job, event }) {
   if(['completed','failed','cancelled'].includes(event.type))void context.retention?.collectSnapshots?.().catch(()=>{});
   if (!job.chatId && !job.replyToMessageId) return;
+  if(job.prd&&event.phase==='prd_body_checkpoint'){
+    context.prd?.publisher.wake(job.questionId);
+    return;
+  }
   if (job.prd && ['completed','failed'].includes(event.type)) await context.prd?.onCompleted(await context.store.getJob(job.id));
   if(event.type==='completed'&&!job.prd){
     await context.reports?.enqueue(await context.store.getJob(job.id));

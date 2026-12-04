@@ -27,7 +27,7 @@ function sameBrowserLoginRecipient(previous,next){
 }
 
 // Durable delivery outbox: a failed update NEVER reruns Codex or creates another task.
-const prdMention = notice => notice?.kind === 'prd_delivery'
+const prdMention = notice => ['prd_delivery','prd_preview'].includes(notice?.kind)
   || (notice?.kind === 'clarification' && notice.requestKey?.startsWith('prd:'));
 
 export class LiveCards {
@@ -75,8 +75,8 @@ export class LiveCards {
       const reopening = generation > (existing?.generation ?? 0);
       if (deliveryToken && existing?.deliveryToken === deliveryToken && existing.terminal && terminal && !reopening) return;
       if (existing?.terminal && !terminal && !reopening) return; // Late progress cannot overwrite a conclusion.
-      const replacingWaitingMention = !reopening && terminal && ['browser_login', 'environment_approval', 'environment_setup_missing','clarification'].includes(existing?.terminalMention?.kind)
-        && terminalMention && (!terminalMention.kind||terminalMention.kind==='prd_delivery'||existing.terminalMention.kind==='clarification'&&terminalMention.kind==='clarification'&&existing.terminalMention.requestKey!==terminalMention.requestKey);
+      const replacingWaitingMention = !reopening && (terminal || terminalMention?.kind==='prd_preview') && ['browser_login', 'environment_approval', 'environment_setup_missing','clarification','prd_preview'].includes(existing?.terminalMention?.kind)
+        && terminalMention && (!terminalMention.kind||terminalMention.kind==='prd_delivery'||terminalMention.kind==='prd_preview'&&existing.terminalMention.kind!=='prd_preview'||existing.terminalMention.kind==='clarification'&&terminalMention.kind==='clarification'&&existing.terminalMention.requestKey!==terminalMention.requestKey);
       const refreshLoginNotice=!reopening&&sameBrowserLoginRecipient(existing?.terminalMention,terminalMention);
       if (!reopening && !replacingWaitingMention && !refreshLoginNotice && existing?.terminalMention && terminalMention
         && JSON.stringify(existing.terminalMention) !== JSON.stringify(terminalMention)) throw new Error('Requester mention identity cannot change');
@@ -85,7 +85,7 @@ export class LiveCards {
         deliveryToken: deliveryToken ?? (!reopening ? existing?.deliveryToken : undefined),
         mentionDelivered: reopening || replacingWaitingMention ? false : existing?.mentionDelivered,
         publicCompletionMention: publicCompletionMention || (!reopening && existing?.publicCompletionMention) || false,
-        terminalMention: destination.visibility==='requester'&&!publicCompletionMention?null:(replacingWaitingMention || refreshLoginNotice&&!existing.mentionDelivered) ? terminalMention : (reopening ? null : existing?.terminalMention) ?? (terminal || ['browser_login','environment_approval','environment_setup_missing','clarification'].includes(terminalMention?.kind) ? terminalMention : null),
+        terminalMention: destination.visibility==='requester'&&!publicCompletionMention?null:(replacingWaitingMention || refreshLoginNotice&&!existing.mentionDelivered) ? terminalMention : (reopening ? null : existing?.terminalMention) ?? (terminal || ['browser_login','environment_approval','environment_setup_missing','clarification','prd_preview'].includes(terminalMention?.kind) ? terminalMention : null),
         detailPages: resultPages(resultText),
         revision: (existing?.revision ?? 0) + 1, updatedAt: new Date().toISOString() };
       // A startup repair/duplicate progress must not create a new outbox revision
@@ -224,11 +224,11 @@ export class LiveCards {
         const current=state.cardMessages[key];
         if (current?.revision===entry.revision) current.terminalMention=null;
       });
-      if (!suppressPrdNotice && (!privateCard || entry.publicCompletionMention) && entry.terminalMention && !entry.mentionDelivered && latest.revision === entry.revision && questionReady && (entry.terminalMention.kind!=='clarification'||await stateView(this.store,s=>{const jobs=(s.jobs??[]).filter(j=>key.startsWith('question:')?j.questionId===key.slice(9):j.id===entry.terminalMention.jobId),j=jobs.at(-1);const m=entry.terminalMention,q=key.startsWith('question:')?s.questions?.[key.slice(9)]:null;if(m.requestKey?.startsWith('prd:')){const version=q?.prd?.intake?.version??(q?.prd&&needsPrdAnswer(j)?String(q.generation):null);return (j?.id??null)===m.jobId&&version!==null&&m.requestKey==='prd:'+version&&!s.cardMessages[key]?.prdReminders?.[m.requestKey]?.submitted;}return j?.id===m.jobId&&jobTerminalMention(j)?.requestKey===m.requestKey;}))) {
+      if (!suppressPrdNotice && (!privateCard || entry.publicCompletionMention) && entry.terminalMention && !entry.mentionDelivered && latest.revision === entry.revision && (questionReady || entry.terminalMention.kind==='prd_preview') && (entry.terminalMention.kind!=='clarification'||await stateView(this.store,s=>{const jobs=(s.jobs??[]).filter(j=>key.startsWith('question:')?j.questionId===key.slice(9):j.id===entry.terminalMention.jobId),j=jobs.at(-1);const m=entry.terminalMention,q=key.startsWith('question:')?s.questions?.[key.slice(9)]:null;if(m.requestKey?.startsWith('prd:')){const version=q?.prd?.intake?.version??(q?.prd&&needsPrdAnswer(j)?String(q.generation):null);return (j?.id??null)===m.jobId&&version!==null&&m.requestKey==='prd:'+version&&!s.cardMessages[key]?.prdReminders?.[m.requestKey]?.submitted;}return j?.id===m.jobId&&jobTerminalMention(j)?.requestKey===m.requestKey;}))) {
         if(entry.publicCompletionMention)await this.authorizeDestination?.(entry.destination,entry);
         const notice = await this.feishu.reply(entry.terminalMention.replyTo, entry.terminalMention.text, {
           profile: entry.terminalMention.profile, replyInThread: entry.terminalMention.replyInThread ?? entry.destination.replyInThread,
-          idempotencyKey: `aos-mention-${createHash('sha256').update(entry.terminalMention.kind==='clarification'?`${key}:${entry.generation}:clarification:${entry.terminalMention.requestKey}`:entry.generation ? `${key}:${entry.generation}` : key).digest('hex').slice(0, 32)}`,
+          idempotencyKey: `aos-mention-${createHash('sha256').update(['clarification','prd_preview'].includes(entry.terminalMention.kind)?`${key}:${entry.generation}:${entry.terminalMention.kind}:${entry.terminalMention.requestKey}`:entry.generation ? `${key}:${entry.generation}` : key).digest('hex').slice(0, 32)}`,
         });
         await this.store.transact((state) => {
           const current = state.cardMessages[key], requestKey = entry.terminalMention.requestKey;

@@ -77,7 +77,7 @@ export function localizePrdLayout(layout, capture) {
 }
 
 // Runs in the page. Preserve native UI ink for semantic chrome and known static copy.
-export function describePrdCapture({ attribute, secretSelector, brandedLabels }) {
+export function describePrdCapture({ attribute, secretSelector, brandedLabels, preserveData = false }) {
   const bounds = target => {
     const r=target.getBoundingClientRect();
     return {x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height)};
@@ -180,7 +180,7 @@ export function describePrdCapture({ attribute, secretSelector, brandedLabels })
   const sampled=new Set();
   const populatedFields=new Set();
   const sampleFormField=(element,geometry,style)=>{
-    if(rowCells.has(element.closest(cellSelector)) || !element.matches('input:not([type]),input[type=text],input[type=number],input[type=date],input[type=email],input[type=tel],textarea')
+    if(preserveData || rowCells.has(element.closest(cellSelector)) || !element.matches('input:not([type]),input[type=text],input[type=number],input[type=date],input[type=email],input[type=tel],textarea')
       || !element.value?.trim() || element.closest(secretSelector))return;
     const group=element.closest('.ant-form-item,.el-form-item,[role=group]');
     const label=element.labels?.[0]??group?.querySelector('label,[class*="form-item-label"],[class*="form-item__label"]');
@@ -202,6 +202,7 @@ export function describePrdCapture({ attribute, secretSelector, brandedLabels })
   };
 
   const sampleInk = (element,node,geometry,style,text)=>{
+    if (preserveData) return;
     element.setAttribute(attribute+'-sample',String(samples.length));
     const ink=document.createRange();
     ink.selectNodeContents(node);
@@ -351,7 +352,7 @@ export function describePrdCapture({ attribute, secretSelector, brandedLabels })
     controls.push({text,...geometry,color:style.color,ink:style.webkitTextFillColor||style.color,
       fontFamily:style.fontFamily,fontSize:style.fontSize});
   }
-  tableCapture.sampleFields=sampled.size;
+  tableCapture.sampleFields=preserveData?0:sampled.size;
   const actionRegions = [...document.querySelectorAll('button,[role="button"]')]
     .filter(element => !element.closest(secretSelector) && !element.parentElement?.closest('button,[role="button"]'))
     .flatMap(element => {

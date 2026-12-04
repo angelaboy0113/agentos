@@ -586,6 +586,16 @@ export class JsonStore {
         &&queueMemoryCheckpoint(state,job,entry.at)){
         return {job:structuredClone(job),event:{...entry,type:'queued'},nextJob:null};
       }
+      if(event.type==='progress'&&event.phase==='prd_body_checkpoint'){
+        const q=state.questions?.[job.questionId];
+        if(q&&!q.withdrawnAt&&!q.archivedAt&&job.prd?.auto&&(job.questionGeneration??q.generation)===q.generation
+          &&state.jobs.findLast(item=>item.questionId===q.id)?.id===job.id
+          &&job.prd.exportRevision===job.prd.revision&&job.analysisSourceSnapshot?.cacheKey
+          &&job.chatId===q.chatId&&job.projectId===q.projectId
+          &&(job.prdBodyCheckpoint?.revision!==job.prd.revision||job.prdBodyCheckpoint?.generation!==q.generation)){
+          job.prdBodyCheckpoint={revision:job.prd.revision,generation:q.generation,file:structuredClone(event.prdBody)};
+        }
+      }
       if (event.type === 'heartbeat' && job.lease) {
         job.lease.expiresAt = new Date(Date.now() + 120_000).toISOString();
       }

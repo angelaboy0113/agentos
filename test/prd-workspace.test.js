@@ -685,6 +685,48 @@ test('PRD without UI changes retains its prototype section and shares without an
   assert(!calls.includes('+media-insert'));
 });
 
+test('a visual checkpoint delivers one V1 to the same group while the PRD stays in progress', async t => {
+  let created = 0;
+  const doc = 'BodyPreviewToken';
+  const {store,workspace,send,dataDir,cards,projects} = await fixture(t, async (args, options) => {
+    if (args[0] === 'api') return {data:{open_id:owner}};
+    if (args[0] === 'auth') return {ok:true,missing:[]};
+    if (args[1] === '+create') {
+      created++;
+      assert.match(options.input,/V1 正文评审稿/);
+      assert.match(options.input,/本处原型待补/);
+      assert.doesNotMatch(options.input,/AGENTOSPRDFIGURE|PROTOTYPE/);
+      return {data:{document_id:doc,url:'https://unit.feishu.cn/docx/'+doc}};
+    }
+    if (args[1] === '+fetch') return '<h1>V1 正文评审稿</h1><table></table>';
+    if (args[1] === '+member-add') {assert.ok(args.includes(chat)); return {};}
+    if (args[1] === '+member-list') return {data:{items:[{member_id:chat,member_type:'openchat',perm:'edit'}]}};
+    assert.fail('V1 should not upload an unverified image');
+  });
+  projects.ownerOpenIdsByProfile = {[profile]:[owner]};
+  const updates = [];
+  cards.upsert = async (...args) => { updates.push(args); };
+  const {questionId} = await send('om_preview','我要做一个PRD：在订单详情新增状态');
+  const [job] = (await store.read()).jobs;
+  const body = md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n[[PROTOTYPE:detail]]');
+  const file = await saveArtifact(dataDir,job,'report-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbc','md',Buffer.from(body));
+  await store.transact(s => {
+    const q = s.questions[questionId];
+    Object.assign(s.jobs[0],{status:'running',prdBodyCheckpoint:{generation:q.generation,revision:job.prd.revision,file}});
+  });
+  await workspace.publisher.deliver(questionId,true);
+  await workspace.publisher.deliver(questionId,true);
+  const state = await store.read();
+  assert.equal(created,1);
+  assert.equal(state.questions[questionId].prd.previewDelivery?.phase,'delivered');
+  assert.equal(state.questions[questionId].prd.delivery,undefined);
+  assert.equal(state.jobs[0].status,'running');
+  const update = updates.at(-1);
+  assert.match(JSON.stringify(update[1]),/V1 正文评审稿/);
+  assert.equal(update[3].terminalMention.kind,'prd_preview');
+  assert.equal(update[3].terminalMention.replyTo,'om_preview');
+});
+
 test('cross-system PRD delivers styled cloud review draft as the owner with native table/image and scoped editable ACL', async t => {
   const calls = [];
   let image = false;
@@ -1047,7 +1089,7 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
     assert.equal(snapshot.designLayout.controls[0].text,'查询');
     assert.deepEqual(snapshot.designLayout.controls.map(control=>control.text),['查询','渠道经营复盘','例外处理',n?'分配金额':'预算来源：']);
     assert.doesNotMatch(JSON.stringify(snapshot.designLayout.controls),/DEMO-PRIVATE|AA123456|示例用户名/);
-    assert.equal(snapshot.designReference.visualPolicy,'brand-layout-v7');
+    assert.equal(snapshot.designReference.visualPolicy,'live-page-layout-v8');
     assert.equal(snapshot.designLayout.assets.length,2);
     assert.equal(snapshot.designLayout.backgrounds.length,1);
     assert.equal(snapshot.designLayout.brandRegions.length,2);
@@ -1055,7 +1097,7 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
     const base = await fs.readFile(path.join(dir,snapshot.designReference.name));
     if (!n) {
       await page.locator('#business').evaluate(el=>{el.textContent='BB999999';});
-      assert.equal((await capture()).designReference.sha256,hash(base),'business text remains redacted');
+      assert.notEqual((await capture()).designReference.sha256,hash(base),'visible business values remain in the actual capture');
     }
     const referenceId = await savePrdDesignReference(dataDir,job,snapshot.designReference);
     const future={...job,prd:{...job.prd,revision:job.prd.revision+1}};

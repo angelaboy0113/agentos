@@ -1,4 +1,4 @@
-import { prdBusinessWait, prdFinalContentIssue } from '../shared/prd-workspace.js';
+import { prdBodyReviewPassed, prdBusinessWait, prdFinalContentIssue } from '../shared/prd-workspace.js';
 import {createDocuments,documentFailureResult} from '../shared/document-artifacts.js';
 import {validateHandoff,enforceHandoff} from './harness.js';
 import {reportFile} from '../shared/report-files.js';
@@ -56,6 +56,22 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
   &&requests.some(request=>request.format==='png')&&requests.every(request=>['md','png'].includes(request.format))
   &&gate.issues.includes(incompleteQuestion)&&gate.issues.every(issue=>[incompleteQuestion,incompleteAnalysis].includes(issue));
  const materializable=candidate||draftWithOpenPrototypes||gate.issues.every(issue=>issue===incompleteAnalysis);
+ const markdown=requests.find(request=>request.format==='md');
+ const visualIssue=result.handoff?.checks?.find(check=>check.id==='prd-prototype-pending'
+  &&check.status==='failed'&&check.required===false&&check.evidence?.trim());
+ const canPreserveBody=typeof markdown?.content==='string'&&prdBodyReviewPassed(job,result)
+  &&!prdFinalContentIssue(markdown.content,job.prd.fixedFinalSections);
+ let preservedBody=[];
+ if(canPreserveBody && ((result.outcome==='partial'&&visualIssue&&requests.length===1)
+   || (materializable&&requests.some(request=>request.format==='png')))) {
+  try {
+   preservedBody=await createFiles(dataDir,job,[markdown]);
+  } catch (error) {
+   result=documentFailureResult(result,error);
+   return {job:current,result:enforceHandoff(result,await validateHandoff(current,result,workspace,{dataDir}))};
+  }
+  if(visualIssue)await emit({type:'progress',phase:'prd_body_checkpoint',prdBody:preservedBody[0]});
+ }
  if(candidate)await emit({type:'progress',phase:'prd_prototype_revision'});
  if(job.taskIntent==='analysis'&&result.documentRequests?.length&&materializable){
   try{
@@ -63,7 +79,8 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
     const issue=request.format==='md'&&prdFinalContentIssue(request.content, job.prd.fixedFinalSections);
     if(issue)throw Object.assign(Error(issue),{code:'PRD_FINAL_CONTENT'});
    }
-   const files=await createFiles(dataDir,job,result.documentRequests,{onProgress:event=>emit({type:'progress',...event})});
+   const remaining=preservedBody.length?requests.filter(request=>request!==markdown):requests;
+   const files=[...preservedBody,...(remaining.length?await createFiles(dataDir,job,remaining,{onProgress:event=>emit({type:'progress',...event})}):[])];
    if(candidate&&files.some(f=>f.sha256===candidate.sha256))throw Object.assign(Error('修订原型与待修订文件一致'),{code:'PRD_IMAGE_UNCHANGED'});
    current={...job,reportFiles:[...(job.reportFiles??[]),...files]};
    result={...result,exportFiles:[...(result.exportFiles??[]),...files],handoff:{...result.handoff,artifacts:[...(result.handoff?.artifacts??[]),...files.map(f=>({kind:'report',path:f.id}))]}};
@@ -75,6 +92,8 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
    }
    gate=await validateHandoff(current,result,workspace,{dataDir});
   }catch(error){
+   if(preservedBody.length&&requests.some(request=>request.format==='png'))
+    await emit({type:'progress',phase:'prd_body_checkpoint',prdBody:preservedBody[0]});
    result=documentFailureResult(result,error);
    gate=await validateHandoff(current,result,workspace,{dataDir});
    if(!candidate && job.prd?.inlinePrototypes && ['IMAGE_PROMPT','IMAGE_LIVE_SCREEN_REQUIRED'].includes(error.code)

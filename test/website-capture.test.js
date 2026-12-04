@@ -64,7 +64,7 @@ test('PRD captures a real browser PNG only for the confirmed visible target',asy
  assert.ok(framed.designReference.bytes>100);
 });
 
-test('PRD list captures require actual rows and replace sensitive cells without flattening state', async t => {
+test('PRD list captures require actual rows and preserve visible cells and controls', async t => {
  const driver=await chromium.launch({headless:true});
  t.after(()=>driver.close());
  const dir=await mkdtemp(path.join(await realpath(os.tmpdir()),'prd-list-evidence-'));
@@ -91,13 +91,13 @@ test('PRD list captures require actual rows and replace sensitive cells without 
   box.innerHTML='<tr><td>PRD-PRIVATE-A</td><td>PRIVATE CUSTOMER A</td><td><span style="color:red;background:#fee">审批中</span></td></tr>';
  });
  const populated=await capture();
- assert.deepEqual(populated.designReference.tableCapture,{tables:1,visibleRows:1,sampleFields:2,preservedStates:1});
- assert.deepEqual(populated.designLayout.samples.map(x=>x.text),['ACT-DEMO-001','示例单位 001']);
+ assert.deepEqual(populated.designReference.tableCapture,{tables:1,visibleRows:1,sampleFields:0,preservedStates:1});
+ assert.deepEqual(populated.designLayout.samples.map(x=>x.text),[]);
  assert(populated.designLayout.controls.some(c=>c.text==='审批中'&&c.color==='rgb(255, 0, 0)'));
  assert.doesNotMatch(JSON.stringify(populated),/PRD-PRIVATE-A|PRIVATE CUSTOMER A/);
  await page.locator('td').nth(0).evaluate(cell=>{cell.textContent='PRD-PRIVATE-B';});
  await page.locator('td').nth(1).evaluate(cell=>{cell.textContent='PRIVATE CUSTOMER B';});
- assert.equal((await capture()).designReference.sha256,populated.designReference.sha256);
+ assert.notEqual((await capture()).designReference.sha256,populated.designReference.sha256);
  await page.locator('.ant-table').evaluate(async grid=>{
   const icon='<svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="red"/></svg>';
   const canvas=document.createElement('canvas');
@@ -123,9 +123,9 @@ test('PRD list captures require actual rows and replace sensitive cells without 
  for(const text of ['门店主数据','店效执行数据','99价值链：全部','有无导购：全部','上一页','下一页','非活跃','查看详情'])
   assert(chrome.designLayout.controls.some(control=>control.text===text),text);
  assert.equal(chrome.designLayout.placeholders.length,1);
- assert(chrome.designLayout.samples.some(sample=>sample.text==='1 / 10'));
+ assert.deepEqual(chrome.designLayout.samples,[]);
  assert.doesNotMatch(JSON.stringify(chrome.designLayout),/杨某客户|762 \/ 935/);
- assert.equal(chrome.designReference.visualPolicy,'brand-layout-v7');
+ assert.equal(chrome.designReference.visualPolicy,'live-page-layout-v8');
 });
 
 
@@ -167,7 +167,7 @@ test('PRD selects a complete dialog or feedback region, preserving static copy a
  assert.equal((await capture('导入成功')).designReference.captureScope,'feedback');
  const section=await capture('申请材料','region');
  assert.equal(section.designReference.captureScope,'region');
- assert(section.designLayout.samples.some(sample=>sample.text==='示例单位 001'));
+ assert.deepEqual(section.designLayout.samples,[]);
  assert(!JSON.stringify(section).includes('private-dealer-name'));
  assert.equal((await capture('批量调整','page')).designLayout.viewportWidth,800);
  assert.equal((await capture('费用上账')).designReference.captureScope,'page');

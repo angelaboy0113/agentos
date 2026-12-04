@@ -108,6 +108,8 @@ export function questionView(state, questionId, projects = {}) {
   const prdAnswerVersion = prdFormVersion(q, job);
   const prdClarification = Boolean(prdAnswerVersion && (q.prd.intake || needsPrdAnswer(job)));
   const prdDeliveryComplete = prdDelivered(q, job);
+  const preview = q.prd?.previewDelivery;
+  const previewLink = preview?.revision === job?.prd?.revision && prdDeliveryLink(preview);
   if (sequence?.phase==='delivered') card.body.elements.unshift({tag:'markdown',content:`[打开飞书图解文档（提问者可读）](${sequence.url})`});
   if (sequence?.phase==='pending') {
     if(card.header.template==='green')card.header.template='blue';
@@ -126,6 +128,10 @@ export function questionView(state, questionId, projects = {}) {
     if (elements && currentDelivery?.notice) elements.push({tag:'markdown',content:currentDelivery.notice});
     const currentLink = prdDeliveryComplete && prdDeliveryLink(d);
     const previous = previousPrdDelivery(q, job?.prd?.revision ?? 0);
+    if (elements && previewLink && !currentLink) {
+      elements.unshift({tag:'markdown',content:`[打开飞书 PRD · V1 正文评审稿](${previewLink})\n原型仍在核验，完成后会在本卡补交。`});
+      if (card.header.template==='red') card.header.template='orange';
+    }
     if (elements && currentLink) elements.push({tag:'markdown',content:`[打开飞书 PRD 评审稿 · v0.${d.revision}](${currentLink})`});
     if (elements && previous) elements.push({tag:'markdown',content:`[对照上一版 · v0.${previous.revision}](${prdDeliveryLink(previous)})`});
     if (elements && prdAnswerVersion) {
@@ -177,6 +183,10 @@ export function questionView(state, questionId, projects = {}) {
       const text = requesterMentionText(q.senderId, '飞书 PRD 评审稿已就绪，本群成员可编辑。'
         + (url ? '\n' + url : '请在需求卡片查看。'));
       mention = text ? {kind:'prd_delivery',profile:q.profile,replyTo:q.messageId,text} : null;
+    } else if (previewLink && adminIds.length) {
+      mention = {kind:'prd_preview',profile:q.profile,replyTo:q.messageId,requestKey:'preview:'+preview.revision,
+        text:adminIds.map(id=>`<at user_id="${id}"></at>`).join(' ')+' 原型待补，已在本卡交付 V1 正文评审稿。'};
+
     }
   }
   if (!q.prd) mention=failureNotice(mention,{card,terminal,profile:q.profile,chatType:root.chatType,visibility:q.visibility,occurredAt:useJob?job.updatedAt:turn.completedAt??turn.aiCompletedAt??turn.createdAt},projects);
@@ -201,7 +211,7 @@ export function questionView(state, questionId, projects = {}) {
 // Fence a snapshot against incoming replies, transitions and result changes between read and publish.
 function sourceVersion(state, id) {
   const q = state.questions[id];
-  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, q.prd?.delivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
+  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
     // Heartbeats/progress may arrive during name lookup. They must not starve
     // publication; question rounds, status and accepted results still fence it.
     state.jobs.filter((j) => j.questionId === id).map((j) => [j.id, j.status, j.stage, j.nextJobId, jobActionVersion(j), j.result]),
