@@ -1133,7 +1133,7 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
     const actual = await producePrdPrototype(dataDir,job,JSON.stringify({
       mode:n?'new-page':'existing-page', prototypeKey:key, referenceId,
       prompt:'保留真实界面，在修改区增加查看活动入口',
-      areas:[{x:.25,y:.4,width:.5,height:.2},snapshot.designLayout.brandRegions[0],snapshot.designLayout.actionRegions[0]],
+      areas:[{x:.25,y:.4,width:.5,height:.2},snapshot.designLayout.brandRegions[0],...(!n?[snapshot.designLayout.actionRegions[0]]:[])],
     }),{generate:async ({references,editReference,prompt})=>{
       assert.equal(editReference,true);
       assert.equal(references[0].sha256,hash(base));
@@ -1166,6 +1166,22 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
       await assert.rejects(producePrdPrototype(dataDir,job,JSON.stringify(existingRecipe),{
         generate:async()=>assert.fail('Must protect existing rows before calling image editor'),
       }), /覆盖现有表格行/);
+      const action = snapshot.designLayout.actionRegions[0];
+      const newRecipe={mode:'new-page',prototypeKey:key,referenceId,prompt:'新页面的查询按钮',areas:[action]};
+      await assert.rejects(producePrdPrototype(dataDir,job,JSON.stringify({...newRecipe,
+        areas:[{...action,width:action.width/2}],
+      }),{generate:async()=>assert.fail('Must protect the original action boundary before generating')}), /改动区切到原控件/);
+      const replaced = await producePrdPrototype(dataDir,job,JSON.stringify(newRecipe),{
+        generate:async()=>{await editor.screenshot({path:modelOutput});return {file:modelOutput,root:dataDir,threadId:'test-new-action',model:'gpt-image-2'};},
+      });
+      const replacedPixel = await page.evaluate(async ({bytes,action})=>{
+        const img=new Image();img.src='data:image/png;base64,'+bytes;await img.decode();
+        const canvas=document.createElement('canvas');canvas.width=img.width;canvas.height=img.height;
+        const ctx=canvas.getContext('2d');ctx.drawImage(img,0,0);
+        return [...ctx.getImageData(Math.floor((action.x+action.width/2)*img.width),
+          Math.floor((action.y+action.height/2)*img.height),1,1).data];
+      },{bytes:replaced.bytes.toString('base64'),action});
+      assert.deepEqual(replacedPixel,[10,98,176,255],'new results do not receive old action pixels');
       const body=snapshot.designLayout.tableBodies[0];
       assert(body?.height>=height*2-.002);
       await assert.rejects(producePrdPrototype(dataDir,job,JSON.stringify({...existingRecipe,

@@ -103,16 +103,24 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
     || editableActions.some(index => !Number.isSafeInteger(index) || !existingActions[index]))) {
     throw layoutError('editableActions 只可填写确实要修改的现有按钮在 designLayout.actionRegions 的下标');
   }
+  const replacesAction = action => areas.some(area=>contains(area,action));
+  if (nativeEdit && !existing && existingActions.some(action=>
+    areas.some(area=>intersects(area,action)) && !replacesAction(action))) {
+    throw layoutError('新页面的改动区切到原控件。请把整个控件纳入替换区，或将它完整留在改动区外');
+  }
   const stationaryEdges = sectionEdges.filter(edge=>!shifts.some(shift=>contains(shift,edge)));
   const protectedRegions = [...(reference.brandRegions??[]),...frame,...stationaryEdges].concat(nativeEdit
-    ? existingActions.filter((region,index)=>!editableActions.includes(index)&&!shifts.some(shift=>contains(shift,region))) : []);
+    ? existingActions.filter((region,index)=>!editableActions.includes(index)&&!shifts.some(shift=>contains(shift,region))
+      && (existing || !replacesAction(region))) : []);
   const firstEdit = nativeEdit ? [
     'Edit the attached real UI screenshot in place. Preserve its aspect ratio, viewport framing, branding and layout outside the edit rectangles.',
     'Inside the edit rectangles preserve all unchanged components, exact labels, alignment, colors, row heights, button styles and layout seen in the screenshot.',
     'Reuse the visible reference controls for new fields, rows or actions. Keep visible workflow states and existing terminology. Leave masked fields and records masked; do not reconstruct them.',
     'For a standalone button, short notice or other discrete control, leave breathing room inside its rectangle so the final composite keeps every glyph, border and rounded corner.',
     'Keep every edited widget inside its existing panel; do not draw duplicate dividers, clipped rows, or contents across a scrollbar, the container edge, or pagination.',
-    'For a new page, adapt the reference components. Set the active menu, tab, breadcrumb and page heading to the same new page name. Do not retain a previous page name in active chrome.',
+    existing
+      ? 'Keep all existing controls and labels unless the request explicitly changes them.'
+      : 'For a new page, adapt the reference UI shell. Within the replacement area draw the entire new results panel, including all relevant actions and pagination. Use the simulated row count consistently. Remove unrelated old buttons and footer totals within that panel. Match the active menu, tab, breadcrumb and page heading.',
     'For a small dialog or status prompt, keep all borders visible; never extend it into the adjacent footer, controls or section.',
     'Return one full edited screenshot with no margins, captions, split panels, or annotations. The allowed rectangles use x, y, width and height as fractions of the screenshot.',
     JSON.stringify(visibleRegions),
