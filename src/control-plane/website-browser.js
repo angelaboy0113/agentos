@@ -485,7 +485,7 @@ export class WebsiteBrowser {
   if(!['browser_key','browser_scroll'].includes(tool)&&ref.type!==expected&&!(tool==='browser_click'&&ref.type==='search'))throw new BrowserInputError('BROWSER_CONTROL_TYPE','当前引用不是该工具对应的控件；菜单和详情用browser_click，输入框用browser_search，原生下拉框用browser_select。');
   s.lastReadAction={tool,controlLabel:cleanWebsiteText(current.label).slice(0,100),controlKind:current.kind,startedAt:new Date().toISOString()};
   if(current.kind==='dialog-opener')s.dialogPreviewUrl=websiteDOM(s).url();
-  s.queryAction=(tool==='browser_click'&&current.kind==='query')||(tool==='browser_key'&&args.key==='Enter'&&ref.type==='search');
+  s.queryAction=(tool==='browser_click'&&['query','query-toggle'].includes(current.kind))||(tool==='browser_key'&&args.key==='Enter'&&ref.type==='search');
   if(s.queryAction)s.lastQueryAction={startedAt:Date.now(),endedAt:Infinity};
   try{
    if(tool==='browser_key')await ref.el.press(args.key,{timeout:8000});

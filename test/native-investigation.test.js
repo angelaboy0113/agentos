@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,writeFile,symlink,realpath,link} from 'node:fs/promises';
+import {mkdtemp,mkdir,rm,writeFile,symlink,realpath,link} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -353,4 +353,42 @@ test('incomplete PRD review stays in the native thread and can ask for business 
  assert.equal(turns,2);
  assert.equal(result.outcome,'needs_clarification');
  assert.equal(result.nativeTiming.modelSessions,1);
+});
+
+test('native PRD inspection receives validated screenshot pixels with the reference',async t=>{
+ const directory=await temp(t),app=new EventEmitter();
+ const prdJob={...job,sourceEnvironment:'prd',prd:{auto:true,inlinePrototypes:true,revision:1},
+  artifactWorkspace:{directory,profile:'aos_artifact_01234567890123456789'}};
+ const referenceId='11111111-1111-4111-8111-111111111111';
+ const evidence=path.join(directory,'website-evidence',job.id);
+ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7mUAAAAASUVORK5CYII=','base64');
+ const name=referenceId+'.png';
+ await mkdir(evidence,{recursive:true});
+ await writeFile(path.join(evidence,name),png);
+ const manifest=path.join(evidence,'prd-1-'+referenceId+'.json');
+ const receipt={capture:'live-page-v1',jobId:job.id,questionId:job.questionId,projectId:job.projectId,
+  profile:job.originProfile,environment:'prd',revision:1,
+  item:{name,sha256:createHash('sha256').update(png).digest('hex'),bytes:png.length,pageUrl:'https://fixture.test/review'}};
+ await writeFile(manifest,JSON.stringify(receipt));
+ const direct={job:prdJob,sourceReceipts:[],call:async()=>({state:'tools',input:{results:[
+  {tool:'browser_screenshot',result:{referenceId,designLayout:{viewportWidth:1,viewportHeight:1}}}]}}),close:async()=>{}};
+ let handler;
+ app.start=async()=>{};app.readAccount=async()=>({account:{type:'chatgpt'}});
+ app.request=async()=>({thread:{id:'visual-thread'}});app.close=async()=>{};
+ app.turn=async()=>{
+  app.emit('notification',{method:'turn/started',params:{threadId:'visual-thread',turn:{id:'turn'}}});
+  const input={threadId:'visual-thread',turnId:'turn',namespace:null,tool:'agentos_environment_tool',
+   arguments:{tool:'browser_screenshot',arguments:'{}',summary:'inspect rendered reference'}};
+  const response=await handler({...input,callId:'valid-shot'});
+  assert.equal(response.success,true);
+  assert.match(response.contentItems[0].text,new RegExp(referenceId));
+  assert.deepEqual(response.contentItems[1],{type:'inputImage',imageUrl:'data:image/png;base64,'+png.toString('base64')});
+  await writeFile(manifest,JSON.stringify({...receipt,questionId:'another-question'}));
+  const denied=await handler({...input,callId:'foreign-shot'});
+  assert.equal(denied.success,false);
+  assert.deepEqual(denied.contentItems.map(item=>item.type),['inputText']);
+  return {text:JSON.stringify({outcome:'ready',summary:'verified',finalMessage:'complete'})};
+ };
+ await runNativeInvestigation({job:prdJob,config:{dataDir:directory},workspace:directory,prompt:'fixture',emit:async()=>{}},
+  {app,direct,runtime:async()=>({}),bindToolCall:fn=>handler=fn});
 });

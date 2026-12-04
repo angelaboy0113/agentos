@@ -36,8 +36,10 @@ export function controlMetadataBatch({elements,options,limit=Infinity}={elements
  const radioGroup=el.closest('[role="radiogroup"],[role="tablist"],.ant-radio-group,.el-radio-group,.t-radio-group');
  const radio=tag==='label'&&el.querySelectorAll('input[type="radio"]').length===1?el.querySelector('input[type="radio"]'):tag==='input'&&el.type==='radio'?el:null;
  const countedChoices=radioGroup&&[...radioGroup.querySelectorAll('label')].filter(n=>n.getClientRects().length);
- const radioForm=radioGroup?.closest('form,.ant-form,.el-form');
- const formButtons=radioForm?[...radioForm.querySelectorAll('button,[role=button]')].filter(n=>n.getClientRects().length).map(n=>n.innerText.trim()):[];
+ const searchBox=radioGroup?.closest('.search-box');
+ const siblingForms=searchBox?[...searchBox.querySelectorAll('form')].filter(form=>form.getClientRects().length):[];
+ const radioForm=radioGroup?.closest('form,.ant-form,.el-form')??(siblingForms.length===1?siblingForms[0]:null);
+ const formButtons=radioForm?[...radioForm.querySelectorAll('button,[role=button]')].filter(n=>n.getClientRects().length).map(n=>n.innerText.trim().replace(/^(搜|查|重)\s+(索|询|置)$/,'$1$2')):[];
  const searchRadioForm=formButtons.some(t=>/^(?:(?:开始|执行)?(?:查询|搜索|检索)(?:\s*[\/／]\s*分析)?|(?:run|start|execute) (?:query|search)|search|query)$/i.test(t))&&!formButtons.some(t=>/保存|提交|审批|支付|删除|修改|创建|发布|save|submit|approve|delete|create|publish/i.test(t));
  const queryRadio=radioGroup&&(radioGroup.closest('[role=search]')||searchRadioForm||countedChoices.length>=2&&countedChoices.every(n=>/[（(]\s*\d+\s*[）)]\s*$/.test(n.innerText.trim())));
  if(radioGroup&&radio){

@@ -32,7 +32,7 @@ async function safeBytes(file,root=null){
  let p=path.parse(resolved).root;for(const part of resolved.slice(p.length).split(path.sep)){p=path.join(p,part);if((await lstat(p)).isSymbolicLink())throw failure('IMAGE_PATH','图片路径不能包含符号链接');}
  const handle=await open(resolved,'r');try{const a=await handle.stat(),b=await lstat(resolved);if(!a.isFile()||a.nlink!==1||a.ino!==b.ino||a.dev!==b.dev||await realpath(resolved)!==resolved)throw failure('IMAGE_PATH','图片必须是独立普通文件');const bytes=await handle.readFile(),after=await handle.stat();if(after.size!==a.size||after.mtimeMs!==a.mtimeMs)throw failure('IMAGE_PATH','图片读取时发生变化');return {bytes,mtimeMs:a.mtimeMs};}finally{await handle.close();}
 }
-export async function readPrdDesignReference(dataDir,job,referenceId){
+export async function readPrdDesignReference(dataDir,job,referenceId,{includeBytes=false}={}){
  if(job.prd?.inlinePrototypes && !/^[a-f0-9-]{36}$/.test(referenceId ?? '')) return;
  if(job.prd?.auto&&/^[A-Za-z0-9_-]+$/.test(job.id)&&Number.isSafeInteger(job.prd.revision)){
   const dir=path.join(dataDir,'website-evidence',job.id),manifest=path.join(dir,'prd-'+job.prd.revision+(job.prd.inlinePrototypes?'-'+referenceId:'')+'.json');
@@ -72,6 +72,7 @@ export async function readPrdDesignReference(dataDir,job,referenceId){
    const file=path.join(dir,receipt.item.name),actual=await safeBytes(file),digest=sha(actual.bytes);
    if(digest!==receipt.item.sha256||actual.bytes.length!==receipt.item.bytes||!actual.bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')))throw failure('IMAGE_INPUT','原型参考截图校验失败');
    return {path:file,sha256:digest,kind:'website-design-reference',revision:receipt.revision,
+    ...(includeBytes?{bytes:actual.bytes}:{}),
     ...(scope?{subjectProjectId:scope.projectId}:{}),
     ...(receipt.item.captureScope?{captureScope:receipt.item.captureScope}:{}),
     ...(receipt.item.tableBodies?.length?{tableBodies:receipt.item.tableBodies}:{}),

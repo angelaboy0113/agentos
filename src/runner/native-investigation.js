@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {CodexAppServer} from '../shared/codex-app-server.js';
 import {codexEnvironment,loadCodexRuntimeSettings,resolveCodexBinary,conversationServerArgs} from '../shared/codex-runtime.js';
+import {readPrdDesignReference} from '../shared/image-generation.js';
 import {artifactPermissionArgs,artifactPolicy} from '../shared/artifact-workspace.js';
 import {failureDiagnostic} from '../shared/failure-diagnostic.js';
 import {continuousReviewDecision} from '../shared/investigation-review.js';
@@ -72,6 +73,31 @@ export async function materializeNativeInputs(value,options,download){
   return {...value,localTaskInputs:inputs,note:'已授权原始文件已加载至当前任务工作目录；直接读取 localTaskInputs.path，继续本会话制作与核验，不等待用户重传或重新开任务。'};
 }
 
+// Only a successful host screenshot can attach pixels. Never resolve paths or
+// image URLs supplied by the model, page text, or a saved tool result.
+async function nativePrdScreenshot(result,job,dataDir){
+  if(!job.prd?.auto||!job.prd.inlinePrototypes)return null;
+  const screenshot=result?.input?.results?.find(item=>item?.tool==='browser_screenshot')?.result;
+  if(screenshot?.partial||!screenshot?.referenceId)return null;
+  const reference=await readPrdDesignReference(dataDir,job,screenshot.referenceId,{includeBytes:true});
+  if(!reference?.bytes)return null;
+  return {type:'inputImage',imageUrl:'data:image/png;base64,'+reference.bytes.toString('base64')};
+}
+
+function toolReceiptInput(prompt, receipts, single = false) {
+  const images = [];
+  const textReceipts = receipts.map(receipt => {
+    if (!receipt.response) return receipt;
+    const contentItems = receipt.response.contentItems.filter(item => {
+      if (item.type !== 'inputImage') return true;
+      images.push({type:'image',url:item.imageUrl});
+      return false;
+    });
+    return {...receipt,response:{...receipt.response,contentItems}};
+  });
+  return [{type:'text',text:prompt+JSON.stringify(single ? textReceipts[0] : textReceipts)},...images];
+}
+
 export async function runNativeInvestigation(options,adapters={}) {
   const {job,config,workspace,attachmentPaths=[],emit}=options;
   const runtime=await (adapters.runtime??loadCodexRuntimeSettings)();
@@ -92,7 +118,12 @@ export async function runNativeInvestigation(options,adapters={}) {
         // original trusted workspace while using the refreshed job/scope identity.
         result=await materializeNativeInputs(result,{...options,job:{...(direct.job??job),artifactWorkspace:job.artifactWorkspace}},adapters.downloadInputs);
         const presented=await presentNativeToolResult(store,params.tool,result);
-        return {contentItems:[{type:'inputText',text:JSON.stringify(presented)}],success:true};
+        const contentItems=[{type:'inputText',text:JSON.stringify(presented)}];
+        if(params.tool==='agentos_environment_tool'&&params.arguments.tool==='browser_screenshot'){
+          const image=await nativePrdScreenshot(result,direct.job??job,config.dataDir);
+          if(image)contentItems.push(image);
+        }
+        return {contentItems,success:true};
       } catch(error) {
         return {contentItems:[{type:'inputText',text:JSON.stringify({error:failureDiagnostic(error),executed:'unknown',guidance:'保留既有证据；根据具体原因修正参数或等待授权，不能假设失败工具已完成。'})}],success:false};
       }
@@ -144,7 +175,7 @@ export async function runNativeInvestigation(options,adapters={}) {
       const completed=deferredResults.splice(0);deferredTools.clear();
       if(direct.waiting)break;
       hostContinuations++;
-      input=[{type:'text',text:'刚才结束时仍有已接受的工具调用正在执行；现在已完成并持久化，结果如下。不要重复执行，也不要把本机工具运行中说成需要用户配合。保留原需求与范围，继续本会话审阅真实结果、制作和交付；有真实外部缺口才等待。\n'+JSON.stringify(completed)}];
+      input=toolReceiptInput('刚才结束时仍有已接受的工具调用正在执行；现在已完成并持久化，结果如下。不要重复执行，也不要把本机工具运行中说成需要用户配合。保留原需求与范围，继续本会话审阅真实结果、制作和交付；有真实外部缺口才等待。\n',completed);
       active=true;continue;
     }
     // Consume legacy-shaped read continuations inside this same thread. Older
@@ -160,7 +191,7 @@ export async function runNativeInvestigation(options,adapters={}) {
       recoveredPrematureBlock=true;
       hostContinuations++;
       await emit({type:'progress',phase:'native_analysis_continuing',message:'只读工具已返回，继续在当前会话核验'});
-      input=[{type:'text',text:'上一轮给出了继续执行的步骤，当前只读调用已实际返回并保存。先核对下列工具回执，复用结果，在同一会话继续原需求。只有实际外部缺口才提交等待；确认所需证据和交付格式后再提交最终结果。\n'+JSON.stringify(completedRead)}];
+      input=toolReceiptInput('上一轮给出了继续执行的步骤，当前只读调用已实际返回并保存。先核对下列工具回执，复用结果，在同一会话继续原需求。只有实际外部缺口才提交等待；确认所需证据和交付格式后再提交最终结果。\n',[completedRead],true);
       active=true;
       continue;
     }
