@@ -98,6 +98,9 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
   }
   const visibleRegions = areas.map(({x,y,width,height})=>({x,y,width,height}));
   const existingActions = reference.actionRegions ?? [];
+  if (focus && [...existingActions,...frame].some(region=>intersects(focus,region)&&!contains(focus,region))) {
+    throw layoutError('局部原型裁切到原有操作控件或外框，请保留整个控件及外框，或将其完整留在取景外');
+  }
   const editableActions = spec.editableActions ?? [];
   if (nativeEdit && (!Array.isArray(editableActions)
     || editableActions.some(index => !Number.isSafeInteger(index) || !existingActions[index]))) {

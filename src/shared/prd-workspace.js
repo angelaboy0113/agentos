@@ -88,7 +88,7 @@ export function prdGuidance(job) {
   if (!job.prd) return '';
   const exporting = job.prd.exportRevision === job.prd.revision;
   const revising = job.prd.previousRevision
-    ? '本轮是对上一版交付稿的修订。保留未改动的业务规则和布局。涉及界面时，用编号和浅色描边标出变更。正文的实际新增或改写由程序原位标黄。'
+    ? '本轮是对上一版交付稿的修订。保留未改动的业务规则和布局。涉及界面时，界面成图保留产品自身样式，在正文对应图注说明变更。正文的实际新增或改写由程序原位标黄。'
     : '';
   const finalPolicy = job.prd.businessFinal
     ? `业务口径包括会改变范围、角色权限、数据含义、计算规则、状态流转或关键交互的决定。初稿中互相矛盾、留空、有多个候选、或要求确认的规则必须逐项问清。不能把自己的建议、行业惯例或泛泛的“继续、导出”当作用户确认。用 outcome=needs_clarification、investigation.status=wait、blocker.kind=user_input；needed 直接写给用户，逐条编号，一条只问一个决定；尽可能给出选项和它们的区别。核心目标保持 open，不请求生成或交付任何定稿文件。部分回答后只追问余项。已明确的规则无需重复确认。发起人审阅后发布的会议初稿中，明确列在「已确认的业务口径」里的规则可直接沿用；和其它要求矛盾的仍需问清。尚未知的工程实现细节留在技术依据或卡片，不作为用户业务待确认项，不写进定稿。
@@ -101,7 +101,7 @@ export function prdGuidance(job) {
 最终交付时三个业务核验项须实际通过，分别填写 status=passed 和具体依据；整体交付仍由 original-question 承担。三个 handoff.check 分别为：prd-business-purpose（原话或本卡确认的背景、问题和预期效果）、prd-module-impact（固定源码或已核验现状、受影响模块和业务范围确认依据）、prd-page-fidelity（逐张按目标页核对现有控件与拟议改动；确无界面变更时说明依据）。这些证据留在卡片，不增加正文二级章节。` : '';
   const structure = job.prd.businessFinal
     ? job.prd.fixedFinalSections
-      ? `按以下顺序使用二级标题，不得省略或另加二级标题：${prdFinalSections.join('、')}。各章节无适用内容时正文写「无」。可用三级标题细分。业务口径对齐逐条列出初稿与原卡已确认的业务决定和依据。在功能正文把每条口径落到具体入口、角色、判断顺序、正常结果、异常恢复及历史数据处理，按改动补足数量或金额算例。影响分析逐模块写现状、改动、上下游与可见后果，标明适用与不适用的依据。表格一行只写一个场景或影响点，长逻辑放到对应小节，并让表格可独立阅读。没有适用的口径才写「无」。页面设计与原型内按功能分三级小节，图放在对应说明下；确实无界面改动时该节写「无」，不提交 PNG。涉及界面改动但截图未取得时不能写「无」交付。`
+      ? `按以下顺序使用二级标题，不得省略或另加二级标题：${prdFinalSections.join('、')}。各章节无适用内容时正文写「无」。可用三级标题细分。业务口径对齐逐条列出初稿与原卡已确认的业务决定和依据。在功能正文把每条口径落到具体入口、角色、判断顺序、正常结果、异常恢复及历史数据处理，按改动补足数量或金额算例。复杂业务用同一笔明确标为示意的单据走完正常路径和关键异常，逐步给出前后状态、金额变化、失败时保留什么、由谁接着处理。区分无数据、查询失败和权限不足的页面结果。影响分析逐模块写现状、改动、上下游与可见后果，标明适用与不适用的依据。表格一行只写一个场景或影响点，长逻辑放到对应小节，并让表格可独立阅读。没有适用的口径才写「无」。页面设计与原型内按功能分三级小节，图放在对应说明下；确实无界面改动时该节写「无」，不提交 PNG。涉及界面改动但截图未取得时不能写「无」交付。`
       : '按最终业务正文要求输出，以摘要开篇'
     : '至少包含业务目标、范围、双端影响、业务规则、页面设计、验收、待确认、版本';
   return `
@@ -169,30 +169,31 @@ export function prdBusinessAligned(job, result) {
       && check.status === 'passed' && check.evidence?.trim());
 }
 
+function reviewEvidenceCovers(check, id, labels, valid) {
+  if (check?.id !== id || check.status !== 'passed' || typeof check.evidence !== 'string') return false;
+  const entries = new Map();
+  for (const line of check.evidence.split(/\r?\n/)) {
+    const [, label, value] = /^\s*([^：:]+)[：:]\s*(.*)$/.exec(line) ?? [];
+    const key = label?.trim();
+    if (!labels.includes(key)) continue;
+    if (entries.has(key)) return false;
+    entries.set(key, value.trim());
+  }
+  return labels.every(label => entries.get(label) && valid(entries.get(label)));
+}
+
 export function prdReviewBasisMissing(job, result) {
   if (!job.prd?.reviewBasis) return [];
   const checks = result?.handoff?.checks ?? [];
   const missing = ['prd-business-purpose', 'prd-module-impact', 'prd-page-fidelity'].filter(id =>
     !checks.some(check => check?.id === id && check.status === 'passed'
       && typeof check.evidence === 'string' && check.evidence.trim()));
-  if (job.prd.processDesign && !checks.some(check => {
-    if (check?.id !== processDesignCheck || check.status !== 'passed' || typeof check.evidence !== 'string') return false;
-    const lines = check.evidence.trim().split(/\r?\n/);
-    return lines.length === processEvidenceLabels.length && processEvidenceLabels.every((label, i) => {
-      const match = /^([^：:]+)[：:]\s*(.+)$/.exec(lines[i]);
-      const content = match?.[2].trim();
-      return match?.[1].trim() === label && Boolean(content)
-        && !/^(?:无|不适用|待核实|未知|已核对)[。.]?$/.test(content);
-    });
-  })) missing.push(processDesignCheck);
-  if (job.prd.decisionReview && !checks.some(check => {
-    if (check?.id !== decisionCheck || check.status !== 'passed' || typeof check.evidence !== 'string') return false;
-    const lines = check.evidence.trim().split(/\r?\n/);
-    return lines.length === decisionLabels.length && decisionLabels.every((label, i) => {
-      const match = /^([^：:]+)[：:]\s*(适用|不适用)[｜|]\s*(\S.*)$/.exec(lines[i]);
-      return match?.[1].trim() === label;
-    });
-  })) missing.push(decisionCheck);
+  if (job.prd.processDesign && !checks.some(check =>
+    reviewEvidenceCovers(check, processDesignCheck, processEvidenceLabels,
+      content => !/^(?:无|不适用|待核实|未知|已核对)[。.]?$/.test(content)))) missing.push(processDesignCheck);
+  if (job.prd.decisionReview && !checks.some(check =>
+    reviewEvidenceCovers(check, decisionCheck, decisionLabels,
+      content => /^(?:适用|不适用)[｜|]\s*\S/.test(content)))) missing.push(decisionCheck);
   return missing;
 }
 

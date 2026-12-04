@@ -588,6 +588,45 @@ const alignedPrdResult = {
   ] },
 };
 
+test('supplemental PRD review prose does not replace or invalidate required business evidence', () => {
+  const job = {prd:{reviewBasis:true,processDesign:true,decisionReview:true}};
+  const review = structuredClone(alignedPrdResult);
+  const decision = review.handoff.checks.find(check=>check.id==='prd-design-decisions');
+  decision.evidence += '\n历史及金额：另附操作示例。';
+  assert.deepEqual(prdReviewBasisMissing(job,review),[]);
+  decision.evidence += '\n权限及状态：不适用｜相互矛盾的结论。';
+  assert.deepEqual(prdReviewBasisMissing(job,review),['prd-design-decisions']);
+});
+
+test('a mistaken final-ready handoff delivers only reviewed V1 when the prototype is explicitly missing', async t => {
+  const {store,send,dataDir}=await fixture(t);
+  await send('om_draft_visual','我要做一个PRD：订单详情补充状态');
+  const job=(await store.read()).jobs[0];
+  job.analysisSourceSnapshot={cacheKey:'fixed'};
+  const result=structuredClone(alignedPrdResult);
+  result.handoff.artifacts=[];
+  result.handoff.risks=[];
+  result.handoff.returnTo='none';
+  result.handoff.checks.push(
+    {id:'original-question',required:true,status:'passed',evidence:'误把正文核验当成定稿'},
+    {id:'prd-prototype-pending',required:false,status:'failed',evidence:'订单详情缺现场截图'},
+  );
+  result.documentRequests=[{format:'md',title:'订单状态',purpose:'正文评审',
+    content:md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n订单详情\n\n[[PROTOTYPE:detail]]')}];
+  const events=[];
+  const {result:out}=await prepareDocumentHandoff(job,result,dataDir,{dataDir,emit:async event=>events.push(event)});
+  assert.equal(out.outcome,'partial');
+  assert.equal(out.investigation.goals[0].status,'open');
+  assert.equal(events.find(event=>event.phase==='prd_body_checkpoint')?.prdBody?.format,'md');
+  assert.equal(out.handoffGate.passed,true);
+  const rejected={...result,handoff:{...result.handoff,checks:[...result.handoff.checks,
+    {id:'other-required-rule',required:true,status:'failed',evidence:'业务规则未通过'}]}};
+  events.length=0;
+  const {result:invalid}=await prepareDocumentHandoff(job,rejected,dataDir,{dataDir,emit:async event=>events.push(event)});
+  assert.equal(invalid.outcome,'blocked');
+  assert.equal(events.length,0);
+});
+
 test('unanswered PRD decisions return to the form before creating files', async t => {
   const { store, send, dataDir } = await fixture(t, () => assert.fail('No cloud writes'));
   await send('om_waiting', '我要做一个 PRD：订单详情显示状态');
@@ -1206,6 +1245,11 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
       assert(rowIntact);
     }
     if (!n) {
+      const action = snapshot.designLayout.actionRegions[0];
+      const crop={...action,width:action.width/2};
+      await assert.rejects(producePrdPrototype(dataDir,job,JSON.stringify({
+        mode:'existing-page',prototypeKey:key,referenceId,prompt:'原控件边界',areas:[crop],focusCrop:crop,
+      }),{generate:async()=>assert.fail('Must reject a crop through a control before generating')}),/裁切到原有操作控件/);
       const partial=await producePrdPrototype(dataDir,job,JSON.stringify({
         mode:'existing-page',prototypeKey:key,referenceId,prompt:'只展示提示',
         areas:[{x:.35,y:.5,width:.2,height:.1}],

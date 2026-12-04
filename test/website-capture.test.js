@@ -27,6 +27,23 @@ test('capture gate reports ongoing requests, spinners and blank pages without cl
  pending.page.evaluate=async()=>({loading:false,blank:true,documentReady:true,signature:'same'});assert.equal((await waitForCaptureReady(pending,{timeoutMs:30,quietMs:5,sampleMs:5})).status,'blank_timeout');
 });
 
+test('page readiness distinguishes determinate business metrics from real loading in the selected frame', async t => {
+  const browser=await chromium.launch({headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.setContent('<div aria-busy="true">Outside the selected workspace</div><iframe></iframe>');
+  const frame=page.frames().at(-1);
+  await frame.setContent('<h1>库存匹配率</h1><div role="progressbar" aria-valuenow="72">72%</div><progress value="72" max="100"></progress>');
+  const state={page,pendingReads:new Set()};
+  const options={target:frame,quietMs:5,sampleMs:5,timeoutMs:150};
+  assert.equal((await waitForCaptureReady(state,options)).status,'ready');
+  await frame.locator('[role="progressbar"]').evaluate(el=>el.removeAttribute('aria-valuenow'));
+  const waiting=await waitForCaptureReady(state,options);
+  assert.equal(waiting.status,'loading_timeout');
+  assert.equal(waiting.loadingIndicator,true);
+  assert.equal(waiting.documentReady,true);
+});
+
 test('PRD captures a real browser PNG only for the confirmed visible target',async t=>{
  const dir=await mkdtemp(path.join(await realpath(os.tmpdir()),'prd-capture-'));
  const server=http.createServer((req,res)=>{

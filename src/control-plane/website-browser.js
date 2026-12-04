@@ -18,7 +18,7 @@ function readControlOptions(s){
   dialogOpeners:websiteDialogOpeners(url,query?.readDialogOpeners),
   dialogPreview:s.dialogPreviewUrl===url};
 }
-import {waitForCaptureReady,screenshotSecretSelector} from '../shared/website-capture.js';
+import {waitForCaptureReady,screenshotSecretSelector,websiteLoadingSelector} from '../shared/website-capture.js';
 import {browserLoginState,authResponseState} from '../shared/browser-login-state.js';
 import { randomUUID,createHash } from 'node:crypto';
 import {BrowserInputError,validateBrowserTool,websitePageLocation,websitePageRoute} from '../shared/browser-tool-input.js';
@@ -578,7 +578,7 @@ export class WebsiteBrowser {
    s.refs.set(ref,{el,type:info.type,kind:info.kind,rawLabel:info.label,linkHref:info.linkHref});controls.push({ref,type:info.type,label,kind:info.kind,...(info.options?{options:info.options}:{})});
   }
   const fields=await websiteDOM(s).evaluate(websiteFields,{secretSelector:screenshotSecretSelector});
-  const loading=!text.trim()||s.pendingReads.size>0||await websiteDOM(s).locator('[aria-busy="true"],.el-loading-mask,.ant-spin-spinning,[role="progressbar"]').evaluateAll(xs=>xs.some(x=>x.getClientRects().length&&getComputedStyle(x).visibility!=='hidden'));
+  const loading=!text.trim()||s.pendingReads.size>0||await websiteDOM(s).locator(websiteLoadingSelector).evaluateAll(xs=>xs.some(x=>x.getClientRects().length&&getComputedStyle(x).visibility!=='hidden'));
   return {stage:'已读取业务网页',pageStatus:loading?'loading':'ready',loading,...pendingWebsiteReads(s),action:websiteActionDiagnostics(s,s.lastReadAction),controlsLimited:controls.length>=300,url:websitePageLocation(s.page.url()),route:websitePageRoute(s.page.url()),pageText:cleanWebsiteText(text),fields:fields.slice(0,100),fieldsLimited:fields.length>100,controls,blockedRequests:[...s.blocked].slice(-10),rows:[],note:'来自当前网页；菜单可通过read-action展开；仅当前引用有效。异步列表尚在加载或截图出现新内容后，应使用最新快照的控件，不沿用加载前清单判断按钮缺失。'};
  }
  async screenshot(s,args={}){
@@ -586,11 +586,11 @@ export class WebsiteBrowser {
   const prd=Boolean(s.job.prd?.auto), dom=websiteDOM(s);
   const pageUrl=()=>websitePageLocation(dom.url());
   if(prd&&(!args.targetText||args.url!==pageUrl()))throw new BrowserInputError('BROWSER_ARGUMENTS','请先打开目标页面，传入当前快照的url及详情区标题targetText。');
-  const readiness=await waitForCaptureReady(s);
+  const readiness=await this.readAcrossNavigation(s,()=>waitForCaptureReady(s,{target:dom}));
   const login=await this.loginStatus(s);
   if(login.loginRequired)return {loginRequired:true,stage:'登录已过期，等待本机重新登录'};
   if(login.loginState==='access_denied')return {partial:true,pageStatus:'access_denied',stage:'站点拒绝访问，未保存业务截图',rows:[]};
-  if(prd&&readiness.status!=='ready')return {partial:true,stage:'页面尚未稳定，未保存视觉基线',rows:[]};
+  if(prd&&readiness.status!=='ready')return {partial:true,stage:'页面尚未稳定，未保存视觉基线',readiness,rows:[]};
   const dir=path.join(this.evidenceRoot,s.job.id);await mkdir(dir,{recursive:true,mode:0o700});await chmod(this.evidenceRoot,0o700);await chmod(dir,0o700);
   const name=randomUUID()+'.png',file=path.join(dir,name);
   if (prd) {
@@ -613,8 +613,9 @@ export class WebsiteBrowser {
     }
     if(matches.length===1){
      await matches[0].scrollIntoViewIfNeeded({timeout:3000}).catch(()=>{});
-     if((await waitForCaptureReady(s)).status!=='ready')
-      return {partial:true,stage:'目标区域滚动后尚未稳定，未保存视觉基线',rows:[]};
+     const scrolled=await this.readAcrossNavigation(s,()=>waitForCaptureReady(s,{target:dom}));
+     if(scrolled.status!=='ready')
+      return {partial:true,stage:'目标区域滚动后尚未稳定，未保存视觉基线',readiness:scrolled,rows:[]};
      capture=await describeTarget();
     }
    }

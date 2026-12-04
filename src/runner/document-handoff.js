@@ -47,20 +47,34 @@ export function prdPrototypeRevision(job,result,gate) {
 // handoff can verify it. Never waive unrelated gate failures or final checks.
 export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=async()=>{},createFiles=createDocuments}){
  result=await bindReviewedReportArtifacts(job,prdBusinessWait(job,result),dataDir);
+ const requests=result.documentRequests??[];
+ const markdown=requests.find(request=>request.format==='md');
+ const visualIssue=result.handoff?.checks?.find(check=>check.id==='prd-prototype-pending'
+  &&check.status==='failed'&&check.required===false&&check.evidence?.trim());
+ const canPreserveBody=typeof markdown?.content==='string'&&prdBodyReviewPassed(job,result)
+  &&!prdFinalContentIssue(markdown.content,job.prd.fixedFinalSections);
+ // A reviewed body with an explicitly missing visual cannot take the final
+ // publication path even if the generated handoff accidentally says ready.
+ if(result.outcome==='ready'&&visualIssue&&canPreserveBody&&requests.length===1
+   &&result.investigation?.goals?.some(goal=>goal.id==='original-question'&&goal.required===true)
+   &&!result.handoff.checks.some(check=>check.required&&check.id!=='original-question'&&check.status!=='passed')){
+  result={...result,outcome:'partial',
+   summary:'正文已核验，原型待补。',finalMessage:'正文已核验，原型待补。'+visualIssue.evidence,
+   investigation:{...result.investigation,status:'wait',
+    goals:result.investigation.goals.map(goal=>goal.id==='original-question'?{...goal,status:'open'}:goal),
+    blocker:{kind:'unavailable',needed:'补齐并复核现有页面的原型证据。',evidence:visualIssue.evidence}},
+   handoff:{...result.handoff,
+    checks:result.handoff.checks.map(check=>check.id==='original-question'?{...check,status:'not_run',evidence:visualIssue.evidence}:check),
+    risks:[...new Set([...(result.handoff.risks??[]),visualIssue.evidence])]}};
+ }
  let current=job,gate=await validateHandoff(current,result,workspace,{dataDir});
  const candidate=prdPrototypeRevision(job,result,gate);
- const requests=result.documentRequests??[];
  const draftWithOpenPrototypes=job.prd?.auto&&job.prd.inlinePrototypes&&result.outcome==='partial'
   &&result.investigation?.status==='continue'&&!result.investigation.blocker
   &&result.investigation.goals?.some(goal=>goal.id==='original-question'&&goal.required===true&&goal.status==='open')
   &&requests.some(request=>request.format==='png')&&requests.every(request=>['md','png'].includes(request.format))
   &&gate.issues.length>0&&gate.issues.every(issue=>[incompleteQuestion,incompleteAnalysis].includes(issue));
  const materializable=candidate||draftWithOpenPrototypes||gate.issues.every(issue=>issue===incompleteAnalysis);
- const markdown=requests.find(request=>request.format==='md');
- const visualIssue=result.handoff?.checks?.find(check=>check.id==='prd-prototype-pending'
-  &&check.status==='failed'&&check.required===false&&check.evidence?.trim());
- const canPreserveBody=typeof markdown?.content==='string'&&prdBodyReviewPassed(job,result)
-  &&!prdFinalContentIssue(markdown.content,job.prd.fixedFinalSections);
  let preservedBody=[];
  if(canPreserveBody && ((result.outcome==='partial'&&visualIssue&&requests.length===1)
    || (materializable&&requests.some(request=>request.format==='png')))) {
