@@ -2664,3 +2664,7 @@ PRD 话题只接收艾特对应助手的消息和经过原卡校验的表单提�
 ## 1.154.18
 
 - Show only that day's earned point and the latest account total on check-in receipts. A repeated check-in shows the already-earned point without awarding it twice.
+
+### 1.156.34
+
+受控截图支持按网站登记身份等敏感区域，生产 PRD 在浏览器保存原图时完成遮挡，保留其余现场内容。

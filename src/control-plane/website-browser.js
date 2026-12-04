@@ -584,6 +584,8 @@ export class WebsiteBrowser {
  async screenshot(s,args={}){
   if(!/^[A-Za-z0-9_-]+$/.test(s.job.id))throw new Error('Invalid evidence job');
   const prd=Boolean(s.job.prd?.auto), dom=websiteDOM(s);
+  const reviewedMasks=s.environment?.queries?.[s.job.environmentAccess?.queryId]?.screenshotMaskSelectors??[];
+  const maskSelector=[screenshotSecretSelector,...reviewedMasks].join(',');
   const pageUrl=()=>websitePageLocation(dom.url());
   if(prd&&(!args.targetText||args.url!==pageUrl()))throw new BrowserInputError('BROWSER_ARGUMENTS','请先打开目标页面，传入当前快照的url及详情区标题targetText。');
   const readiness=await this.readAcrossNavigation(s,()=>waitForCaptureReady(s,{target:dom}));
@@ -625,12 +627,12 @@ export class WebsiteBrowser {
     stage:'目标画面叠有加载或请求错误提示，未保存原型底图。请核对诊断，按原只读入口重试，确认实际业务内容渲染后再截。'});
    if(await dom.evaluate(hasBlockingPrdFeedback,capture))return blockedCapture();
    const options={path:file,type:'png',timeout:10000,animations:'disabled',caret:'hide',
-    mask:[dom.locator(screenshotSecretSelector),dom.locator('iframe,frame')],maskColor:'#6b7280'};
+    mask:[dom.locator(maskSelector),dom.locator('iframe,frame')],maskColor:'#6b7280'};
    const frameElement=s.dom?await s.dom.frameElement():null;
    let pixels, layout, labelAttribute;
    try {
     labelAttribute = 'data-agentos-label-'+randomUUID();
-    layout = await dom.evaluate(describePrdCapture,{attribute:labelAttribute,secretSelector:screenshotSecretSelector,preserveData:true,
+    layout = await dom.evaluate(describePrdCapture,{attribute:labelAttribute,secretSelector:maskSelector,preserveData:true,
      brandedLabels:[s.environment?.displayName].filter(Boolean)});
     if(layout.tableCapture?.tables&&!layout.tableCapture.visibleRows&&!args.emptyState){
      return {...await this.snapshot(s),partial:true,pageStatus:'list_requires_rows',tableCapture:layout.tableCapture,
@@ -662,9 +664,9 @@ export class WebsiteBrowser {
    if(JSON.stringify(await describeTarget().catch(()=>null))!==JSON.stringify(capture)){await rm(file,{force:true});throw new BrowserInputError('BROWSER_CONTENT_CHANGED','截图期间目标已变化，请重新打开目标界面。');}
    if(await dom.evaluate(hasBlockingPrdFeedback,capture)){await rm(file,{force:true});return blockedCapture();}
    return {designReference:{name,sha256:createHash('sha256').update(pixels).digest('hex'),bytes:pixels.length,
-    capturedAt:new Date().toISOString(),pageUrl:args.url,visualPolicy:'live-page-layout-v8',captureScope:capture.kind,brandRegions:layout.brandRegions,actionRegions:layout.actionRegions,tableRows:layout.tableRows,tableBodies:layout.tableBodies,sectionEdges:layout.sectionEdges,frameRegions:layout.frameRegions,tableCapture:layout.tableCapture},designLayout:{...layout,captureScope:capture.kind},rows:[],stage:'已截取真实目标页面，保留现场业务数据与控件，凭据及显式敏感区已遮挡'};
+    capturedAt:new Date().toISOString(),pageUrl:args.url,visualPolicy:'live-page-layout-v8',captureScope:capture.kind,brandRegions:layout.brandRegions,actionRegions:layout.actionRegions,tableRows:layout.tableRows,tableBodies:layout.tableBodies,sectionEdges:layout.sectionEdges,frameRegions:layout.frameRegions,tableCapture:layout.tableCapture},designLayout:{...layout,captureScope:capture.kind},rows:[],stage:'已截取真实目标页面，保留现场业务数据与控件，凭据和已登记敏感区已遮挡'};
   }
-  const buffer=await s.page.screenshot({path:file,type:'png',fullPage:false,timeout:10000,mask:s.page.frames().map(frame=>frame.locator(screenshotSecretSelector)),maskColor:'#6b7280',...(readiness.status==='ready'?{}:{style:'body::after{content:"页面加载尚未完成 · 现场截图";position:fixed;top:8px;right:12px;z-index:2147483647;background:#fff3cd;color:#704d00;padding:6px 10px;border:1px solid #e6ce81;border-radius:4px;font:13px sans-serif;pointer-events:none}'})});await chmod(file,0o600);
+  const buffer=await s.page.screenshot({path:file,type:'png',fullPage:false,timeout:10000,mask:s.page.frames().map(frame=>frame.locator(maskSelector)),maskColor:'#6b7280',...(readiness.status==='ready'?{}:{style:'body::after{content:"页面加载尚未完成 · 现场截图";position:fixed;top:8px;right:12px;z-index:2147483647;background:#fff3cd;color:#704d00;padding:6px 10px;border:1px solid #e6ce81;border-radius:4px;font:13px sans-serif;pointer-events:none}'})});await chmod(file,0o600);
   return {...await this.snapshot(s),...(readiness.status==='ready'?{}:{pageStatus:'loading',partial:true}),stage:readiness.status==='ready'?'已保存稳定网页截图':'已保存加载未完成的现场截图',screenshot:{name,sha256:createHash('sha256').update(buffer).digest('hex'),bytes:buffer.length,capturedAt:new Date().toISOString(),url:websitePageLocation(s.page.url()),route:websitePageRoute(s.page.url()),readiness},rows:[],note:'已等待接口、加载指示和页面稳定；正常业务字段保留，凭据及显式敏感区用灰色遮挡。readiness.status为ready仅代表渲染稳定，不代表业务正常；其它状态是加载未完成的现场证据。截图由控制服务校验后发送原话题，不能代替未打开页面的检查。'};
  }
  async release(id){const s=this.pages.get(id);this.pages.delete(id);await s?.page.close().catch(()=>{});}
