@@ -1,13 +1,14 @@
 import test from 'node:test';
+import JSZip from 'jszip';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,rm,symlink,readdir} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {randomUUID,createHash} from 'node:crypto';
+import {randomUUID,createHash,randomBytes} from 'node:crypto';
 import {validateHandoff} from '../src/runner/harness.js';
 import {ReportDatasets} from '../src/runner/report-datasets.js';
 import {reportFile} from '../src/shared/report-files.js';
-import {prepareReportParts,FEISHU_FILE_PART_BYTES} from '../src/shared/report-parts.js';
+import {prepareReportParts,prepareReportAttachment,reportDisplayStem,FEISHU_FILE_PART_BYTES} from '../src/shared/report-parts.js';
 import {ReportDelivery} from '../src/control-plane/report-delivery.js';
 const digest=x=>createHash('sha256').update(x).digest('hex');
 async function root(t){const r=await mkdtemp(path.join(os.tmpdir(),'aos-transport-'));t.after(()=>rm(r,{recursive:true,force:true}));return r;}
@@ -35,16 +36,55 @@ test('CSV parts retain quoted newlines, escaped quotes, unicode and all rows; by
  const wide=Buffer.from('\uFEFF"描述"\r\n"'+('文本'.repeat(1000))+'"\r\n');await writeFile(file,wide);const b=await prepareReportParts(file,{maxBytes:256});try{assert.equal(b.mode,'bytes');const parts=b.parts.filter(x=>x.name.endsWith('.bin'));assert.deepEqual(Buffer.concat(await Promise.all(parts.map(p=>readFile(p.file)))),wide);assert.ok(b.parts.every(x=>x.bytes<=256));}finally{await b.close();}
  assert.deepEqual(await readdir(r),['example.csv']);
 });
-test('real >30MB transport resumes after a failed part, freezes private routing, never duplicates recorded parts',async t=>{
- const r=await root(t),header=Buffer.from('\uFEFF"key","text"\r\n'),row=Buffer.from('"a","'+('x'.repeat(1000))+'"\r\n'),content=Buffer.concat([header,...Array.from({length:31000},()=>row)]);assert.ok(content.length>30_000_000);const item=await registered(r,content);
- const job={id:'JOB-source',questionId:'q',status:'completed',taskIntent:'analysis',result:{outcome:'ready'},reportFiles:[item],reportReviews:{[item.id]:{status:'accepted',verificationHash:item.verificationHash}}};
- const state={jobs:[job],questions:{q:{generation:1,messageId:'om-origin',profile:'owner',visibility:'requester',senderId:'ou_sender'}}};const store={read:async()=>structuredClone(state),transact:async f=>f(state)};let failed=false;const sent=[],attempts=[];
- const context={store,config:{dataDir:r},feishu:{replyFile:async(message,file,options)=>{const bytes=await readFile(file),name=path.basename(file);attempts.push({name,options,message});assert.ok(bytes.length<=FEISHU_FILE_PART_BYTES);assert.equal(options.privateRecipient,'ou_sender');assert.equal(options.profile,'owner');if(name.includes('part0002')&&!failed){failed=true;throw new Error('network');}sent.push({name,bytes});return {data:{message_id:'om-'+sent.length}};}}};
- const first=new ReportDelivery(context);await first.enqueue(job);await first.close();const [key]=Object.keys(state.reportDeliveries);assert.equal(state.reportDeliveries[key].messageId,undefined);assert.equal(state.reportDeliveries[key].parts.length,1);state.reportDeliveries[key].retryAt=0;state.questions.q.profile='changed';const second=new ReportDelivery(context);await second.retry();await second.close();assert.equal(sent.filter(x=>x.name.includes('part0001')).length,1);assert.equal(state.reportDeliveries[key].partCount,3);assert.equal(state.reportDeliveries[key].failures,0);
- const csv=sent.filter(x=>x.name.endsWith('.csv'));assert.deepEqual(Buffer.concat(csv.map((x,i)=>i?x.bytes.subarray(header.length):x.bytes)),content);const part2=attempts.filter(x=>x.name.includes('part0002'));assert.equal(part2[0].options.idempotencyKey,part2[1].options.idempotencyKey);assert.equal(part2[1].message,'om-origin');assert.ok(!(await readdir(path.join(r,'exports','JOB-source'))).some(n=>n.startsWith('.delivery-')));
+test('a real >30MB CSV is sent as one named ZIP, with stable private retry and exact source bytes',async t=>{
+ const r=await root(t),header=Buffer.from('\uFEFF"key","text"\r\n'),row=Buffer.from('"a","'+('x'.repeat(1000))+'"\r\n'),content=Buffer.concat([header,...Array.from({length:31000},()=>row)]);
+ assert.ok(content.length>30_000_000);const item=await registered(r,content);
+ const job={id:'JOB-source',questionId:'q',status:'completed',taskIntent:'analysis',originalQuestion:'导出旧统计表',result:{outcome:'ready'},reportFiles:[item],reportReviews:{[item.id]:{status:'accepted',verificationHash:item.verificationHash}}};
+ const state={jobs:[job],conversations:[{id:'latest',content:'补充后重新导出，文件名叫「11月经销商业绩明细.csv」'}],questions:{q:{generation:1,messageId:'om-origin',latestTurnId:'latest',profile:'owner',visibility:'requester',senderId:'ou_sender'}}};
+ const store={read:async()=>structuredClone(state),transact:async f=>f(state)};
+ const attempts=[];
+ const context={store,config:{dataDir:r},feishu:{replyFile:async(message,file,options)=>{
+  attempts.push({options,message,bytes:await readFile(file),name:path.basename(file)});
+  if(attempts.length===1)throw new Error('network');
+  return {data:{message_id:'om-verified'}};
+ }}};
+ const first=new ReportDelivery(context);await first.enqueue(job);await first.close();
+ const [entry]=Object.values(state.reportDeliveries);assert.equal(entry.messageId,undefined);
+ entry.retryAt=0;state.questions.q.profile='changed';
+ const second=new ReportDelivery(context);await second.retry();await second.retry();await second.close();
+ assert.equal(entry.partCount,1);assert.equal(attempts.length,2);
+ const [a,b]=attempts;
+ assert.equal(b.message,'om-origin');assert.equal(b.options.profile,'owner');assert.equal(b.options.privateRecipient,'ou_sender');
+ assert.equal(a.options.idempotencyKey,b.options.idempotencyKey);assert.deepEqual(a.bytes,b.bytes);
+ assert.equal(b.name,'11月经销商业绩明细.zip');assert.ok(b.bytes.length<FEISHU_FILE_PART_BYTES);
+ const zip=await JSZip.loadAsync(b.bytes,{checkCRC32:true});
+ assert.deepEqual(Object.keys(zip.files),['11月经销商业绩明细.csv']);
+ assert.equal(digest(await zip.file('11月经销商业绩明细.csv').async('nodebuffer')),item.sha256);
+ assert.ok(!(await readdir(path.join(r,'exports','JOB-source'))).some(n=>n.startsWith('.delivery-')));
 });
-test('generation changes during multipart send stop remaining parts, preserve already sent receipt and clean copies',async t=>{
- const r=await root(t),header=Buffer.from('\uFEFF"key","text"\r\n'),row=Buffer.from('"a","'+('x'.repeat(1000))+'"\r\n'),item=await registered(r,Buffer.concat([header,...Array.from({length:31000},()=>row)]));
- const job={id:'JOB-source',questionId:'q',status:'completed',result:{outcome:'ready'},reportFiles:[item],reportReviews:{[item.id]:{status:'accepted',verificationHash:item.verificationHash}}},state={jobs:[job],questions:{q:{generation:1,messageId:'origin'}}};let calls=0;
- const service=new ReportDelivery({store:{read:async()=>structuredClone(state),transact:async f=>f(state)},config:{dataDir:r},feishu:{replyFile:async()=>{calls++;state.questions.q.generation=2;return {data:{message_id:'first'}};}}});await service.enqueue(job);await service.close();assert.equal(calls,1);const entry=Object.values(state.reportDeliveries)[0];assert.equal(entry.parts[0].messageId,'first');assert.equal(entry.messageId,undefined);assert.ok(!(await readdir(path.join(r,'exports','JOB-source'))).some(n=>n.startsWith('.delivery-')));
+
+test('one attachment retains distinct report components and rejects a ZIP larger than the platform budget',async t=>{
+ const r=await root(t);
+ const files=await Promise.all(['明细','汇总'].map(async (name,index)=>{
+  const file=path.join(r,index+'.csv'),content=Buffer.from('不同列\r\n'+name);
+  await writeFile(file,content);return {file,name,bytes:content.length,sha256:digest(content)};
+ }));
+ const prepared=await prepareReportAttachment(files,'当期业绩清单');
+ try{
+  assert.equal(prepared.parts.length,1);
+  const zip=await JSZip.loadAsync(await readFile(prepared.parts[0].file),{checkCRC32:true});
+  assert.deepEqual(Object.keys(zip.files),['明细.csv','汇总.csv']);
+  for(const f of files)assert.equal(digest(await zip.file(f.name+'.csv').async('nodebuffer')),f.sha256);
+ }finally{await prepared.close();}
+ const file=path.join(r,'wide.csv'),buffer=randomBytes(5000);
+ await writeFile(file,buffer);
+ await assert.rejects(prepareReportAttachment([{file,bytes:buffer.length,sha256:digest(buffer)}],'太大的文件',{maxBytes:500}),{code:'DELIVERY_ATTACHMENT_TOO_LARGE'});
+ assert.ok(!(await readdir(r)).some(n=>n.startsWith('.delivery-')));
+});
+
+test('display names prefer the latest user title and remove path and internal identifier text',()=>{
+ assert.equal(reportDisplayStem('帮我导出一份经销商 11 月份实际业绩明细，全量导出','导出旧表'),'经销商 11 月份实际业绩明细');
+ assert.equal(reportDisplayStem('追加经销商层级','导出经销商名单'),'经销商名单 - 追加经销商层级');
+ assert.equal(reportDisplayStem('文件名改为「本月进销存.xlsx」','导出旧表'),'本月进销存');
+ assert.equal(reportDisplayStem('文件名为「../report-c88cd3a7-1bfa-4c4f-87cd-c0f8662b97df.csv」','','汇总'),'汇总');
 });

@@ -46,7 +46,7 @@ test('CLI report reply uses a confined relative file and the original bot profil
  const entry=path.join(root,'fake-cli.cjs'),file=path.join(root,'report-example.csv');await writeFile(file,'private-csv');
  await writeFile(entry,`const fs=require('fs');const args=process.argv.slice(2);const p=args[args.indexOf('--file')+1];process.stdout.write(JSON.stringify({ok:true,data:{message_id:'sent',args,content:fs.readFileSync(p,'utf8')}}));`);
  const client=new LarkCliFeishuClient({dataDir:root,cliEntry:entry});const result=await client.replyFile('om-original',file,{profile:'owner',replyInThread:true,idempotencyKey:'stable-key'});
- assert.equal(result.ok,true);assert.equal(result.data.content,'private-csv');assert.ok(result.data.args.includes('owner'));assert.ok(result.data.args.includes('--reply-in-thread'));assert.ok(result.data.args.includes('reports/report-example.csv'));assert.equal(await readFile(path.join(root,'lark-cli','reports','report-example.csv'),'utf8'),'private-csv');
+ assert.equal(result.ok,true);assert.equal(result.data.content,'private-csv');assert.ok(result.data.args.includes('owner'));assert.ok(result.data.args.includes('--reply-in-thread'));const relative=result.data.args[result.data.args.indexOf('--file')+1];assert.match(relative,/^reports\/send-[^/]+\/report-example\.csv$/);await assert.rejects(readFile(path.join(root,'lark-cli',relative)),{code:'ENOENT'});
 });
 test('only the newest finalized report is queued; intermediate drafts and historical unverified files remain local',async()=>{
  const proof='a'.repeat(64),files=[{id:'draft',questionGeneration:1},{id:'verified-old',verificationHash:proof,questionGeneration:1},{id:'verified-new',verificationHash:proof,questionGeneration:1}];
@@ -92,10 +92,10 @@ test('private report outbox preserves private recipient through retry and never 
  const restarted=new ReportDelivery(context);await restarted.retry();assert.equal(calls.length,2);assert.equal(calls[1].options.privateRecipient,'ou_asker');assert.equal(calls[1].options.profile,'owner');assert.equal(calls[0].options.idempotencyKey,calls[1].options.idempotencyKey);await restarted.retry();assert.equal(calls.length,2);assert.equal(state.reportDeliveries[key].messageId,'om-report');await restarted.close();
 });
 
-test('explicit accepted report set queues every component without superseding the main file',async()=>{
+test('explicit accepted report set queues one package recording every reviewed component',async()=>{
  const files=['main','supplement'].map((id,i)=>({id,verificationHash:String(i+1).repeat(64),questionGeneration:1}));
  const job={id:'j',questionId:'q',status:'completed',result:{outcome:'ready'},reportFiles:files,reportReviews:Object.fromEntries(files.map(f=>[f.id,{status:'accepted',verificationHash:f.verificationHash}])),reportDeliverySet:{files:files.map(f=>({fileId:f.id,verificationHash:f.verificationHash}))}};
  const state={jobs:[job],questions:{q:{generation:1,messageId:'root'}}};const svc=new ReportDelivery({store:{read:async()=>structuredClone(state),transact:async f=>f(state)},config:{dataDir:'/unused'},feishu:{}});
- await svc.enqueue(job);await svc.enqueue(job);assert.equal(Object.keys(state.reportDeliveries).length,2);assert.ok(Object.values(state.reportDeliveries).every(e=>!e.superseded));
+ await svc.enqueue(job);await svc.enqueue(job);assert.equal(Object.keys(state.reportDeliveries).length,1);const [entry]=Object.values(state.reportDeliveries);assert.deepEqual(entry.items.map(e=>e.item.id),['main','supplement']);assert.ok(!entry.superseded);
  await svc.close();
 });

@@ -3,6 +3,7 @@ import {createHash,randomInt} from 'node:crypto';
 import {isAdministrator} from './authorization.js';
 import {messageIdOf} from './live-cards.js';
 import {reportEligible} from '../shared/report-acceptance.js';
+import {reportDeliveryItems} from '../shared/report-files.js';
 
 // Public capability facts for conversation only; never expose materials or keys.
 export function publicStickerPolicy(agents,profile){
@@ -54,7 +55,7 @@ export function stickerSuccess(state,q,card,agent,library) {
     const required=manifest?.length ? manifest : files.slice(-1).map(f=>({fileId:f.id,verificationHash:f.verificationHash}));
     if((job.tabularDelivery||job.result?.reportAssessment?.decision==='deliver'||job.reportDeliverySet)&&!required.length)return false;
     if(manifest?.length && required.some(m=>!files.some(f=>f.id===m.fileId&&f.verificationHash===m.verificationHash)))return false;
-    if(required.some(m=>!values(state.reportDeliveries).some(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&e.messageId&&e.item?.id===m.fileId&&e.item.verificationHash===m.verificationHash)))return false;
+    if(required.some(m=>!values(state.reportDeliveries).some(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&e.messageId&&reportDeliveryItems(e).some(({item})=>item.id===m.fileId&&item.verificationHash===m.verificationHash))))return false;
   }
   return ![...values(state.reportDeliveries),...values(state.websiteEvidenceDeliveries)].some(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&!e.messageId);
 }

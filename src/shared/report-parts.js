@@ -1,11 +1,72 @@
 import {pipeline} from 'node:stream/promises';
 import {createReadStream,createWriteStream} from 'node:fs';
-import {mkdtemp,open,stat,rm,writeFile,readdir} from 'node:fs/promises';
+import {copyFile,mkdtemp,open,stat,rm,writeFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {hashFile} from './file-digest.js';
 // Feishu IM upload accepts at most 30 MB per file. This is a transport chunk,
 // never a maximum report size. Leave room for the multipart envelope.
 export const FEISHU_FILE_PART_BYTES=29_000_000;
+
+// Use only text from the current user request (or a verified document title).
+// The result is a display basename, never an artifact identifier or path.
+export function reportDisplayStem(question, originalQuestion, title){
+ function clean(value){
+  return [...String(value??'').normalize('NFC').replace(/https?:\/\/\S+|!\[[^\]]*\]\([^)]*\)|report-[\da-f-]{36}/gi,'')
+   .replace(/[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,' ').replace(/^[.\s]+|[.\s]+$/g,'')
+   .replace(/\s+/g,' ').trim()].slice(0,65).join('').trim();
+ }
+ function topic(value){
+  const text=String(value??'').replace(/<at\b[^>]*>.*?<\/at>/gi,' ').replace(/^@[^\n，,]+助手\s*/,'').trim();
+  const explicitlyNamed=text.match(/(?:文件名(?:称)?(?:叫|为|是|设为|改成|改为)?|命名为|命名成|另存为)\s*[:：]?\s*[「『“"《`']?([^」』”"》`'，,。；;\n]{2,100})/i)?.[1];
+  const withExtension=text.match(/[「『“"《`']([^」』”"》`'\n]+\.(?:csv|xlsx|docx|pdf|zip|html|pptx))[」』”"》`']/i)?.[1];
+  if(explicitlyNamed||withExtension)return clean((explicitlyNamed??withExtension).replace(/\.(?:csv|xlsx|docx|pdf|zip|html|pptx)\s*$/i,''));
+  const part=text.split(/[，,。；;？?\n]/).find(x=>/(?:导出|生成|输出|整理|追加|补充|新增|加上).{2,}/.test(x));
+  const subject=clean(part?.replace(/^.*?(?:导出|生成|输出|整理)(?:出|一下|一份|一个|一张)?\s*/,'')
+   .replace(/^(?:一份|一个|一张|全量|完整的|当前的)\s*/,'')
+   .replace(/(?:[，, ]*(?:给我|发给我|发我|就行|即可|格式为.*|用(?:Excel|CSV|XLSX)).*)$/i,''));
+  if(/^.{2,}$/.test(subject)&&!/(?:密码|口令|凭据|token|secret)/i.test(subject))return subject;
+  return '';
+ }
+ const latest=topic(question);
+ const previous=originalQuestion===question?'':topic(originalQuestion);
+ if(/^(?:追加|补充|新增|加上)/.test(latest)&&previous)return clean(previous+' - '+latest);
+ return latest||clean(title)||previous||'业务导出清单';
+}
+
+export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_PART_BYTES}={}){
+ if(!files.length||!Number.isSafeInteger(maxBytes)||maxBytes<16)throw new Error('交付文件配置无效');
+ if(typeof stem!=='string'||!stem||/[/:\\\x00-\x1f]/.test(stem)||files.some(f=>f.name&&/[/:\\\x00-\x1f]/.test(f.name)))throw new Error('交付文件名称无效');
+ const root=await mkdtemp(path.join(path.dirname(files[0].file),'.delivery-'));
+ const close=()=>rm(root,{recursive:true,force:true});
+ const bundled=files.length>1||files[0].bytes>maxBytes;
+ const extension=file=>path.extname(file.file).toLowerCase();
+ const name=stem+(bundled?'.zip':extension(files[0]));
+ const target=path.join(root,name);
+ try{
+  if(!bundled)await copyFile(files[0].file,target);
+  else{
+   const {default:JSZip}=await import('jszip'),zip=new JSZip();
+   const used=new Set();
+   for(const [i,file] of files.entries()){
+    const component=files.length===1?stem:file.name||stem+(i===0?' - 主表':' - 附表'+(i+1));
+    let itemName=component+extension(file),suffix=2;
+    while(used.has(itemName.toLowerCase())){
+     itemName=component+' ('+suffix+')'+extension(file);
+     suffix++;
+    }
+    used.add(itemName.toLowerCase());
+    zip.file(itemName,createReadStream(file.file),{date:new Date('2000-01-01T00:00:00Z'),createFolders:false});
+   }
+   await pipeline(zip.generateNodeStream({type:'nodebuffer',streamFiles:true,compression:'DEFLATE'}),createWriteStream(target,{flags:'wx',mode:0o600}));
+  }
+  const bytes=(await stat(target)).size;
+  if(bytes>maxBytes)throw Object.assign(new Error('合并压缩后仍超过飞书单附件上限'),{code:'DELIVERY_ATTACHMENT_TOO_LARGE'});
+  for(const file of files)if(await hashFile(file.file)!==file.sha256)throw new Error('交付期间原文件摘要发生变化');
+  const sha256=await hashFile(target);
+  if(!bundled&&sha256!==files[0].sha256)throw new Error('交付副本摘要不符');
+  return {parts:[{file:target,name,bytes,sha256}],close};
+ }catch(error){await close();throw error;}
+}
 class WideRecord extends Error {}
 async function* records(file,maxBytes){
  let quoted=false,fragments=[],length=0;

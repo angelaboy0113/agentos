@@ -1,14 +1,15 @@
 import{deliveryHeld,deliveryFailure,deliveryFingerprint}from'../shared/delivery-retry.js';
 import {inspectReport} from '../shared/report-inspection.js';
-import {prepareReportParts} from '../shared/report-parts.js';
+import {prepareReportAttachment,prepareReportParts,reportDisplayStem} from '../shared/report-parts.js';
 import {hashFile} from '../shared/file-digest.js';
 import {stateView,questionStateView} from '../shared/state-view.js';
 import {privateRecipient} from './private-cards.js';
 import {reportEligible,recordReportReview} from '../shared/report-acceptance.js';
 import {createHash} from 'node:crypto';
-import {reportFile} from '../shared/report-files.js';
+import {reportDeliveryItems,reportFile} from '../shared/report-files.js';
 import {resolveProjectId} from '../shared/project-scope.js';
 import {messageIdOf} from './live-cards.js';
+import {currentUserQuestion} from '../shared/user-request-scope.js';
 // Reports are per-question business artifacts, never shared knowledge or a public download URL.
 export class ReportDelivery {
  constructor(context){this.context=context;this.workers=new Map();this.closed=false;}
@@ -29,15 +30,29 @@ export class ReportDelivery {
    const selectedReports=manifest?.length ? manifest.map(m=>eligible.find(({item})=>item.id===m.fileId&&item.verificationHash===m.verificationHash)).filter(Boolean) : eligible.slice(-1);
    if(manifest?.length && selectedReports.length!==manifest.length)return;
    const selected=[...new Map([...selectedReports,...eligible.filter(x=>x.item.kind==='document')].map(x=>[x.item.id,x])).values()];
-   const selectedKeys=new Set(selected.map(({source,item})=>source.id+':'+item.id));
-   for(const {source,item} of selected){
-    if(q&&item.questionGeneration!==q.generation)continue;
-    const key=source.id+':'+item.id;
-    for(const [oldKey,entry] of Object.entries(state.reportDeliveries))if(!selectedKeys.has(oldKey)&&!entry.messageId&&entry.questionId===job.questionId&&entry.questionGeneration===q?.generation)entry.superseded=true;
-    if(state.reportDeliveries[key])continue;
-    const messageId=q?.messageId??job.originMessageId??job.replyToMessageId;if(!messageId)continue;
-    state.reportDeliveries[key]={sourceJobId:source.id,questionId:job.questionId,questionGeneration:q?.generation,item,partialDelivery:current.result?.outcome==='partial',destination:{messageId,privateRecipient:privateRecipient(state,current),profile:q?.profile??job.originProfile??job.agentProfile,replyInThread:q?.replyInThread??job.originReplyInThread??false},createdAt:new Date().toISOString()};
+   const messageId=q?.messageId??current.originMessageId??current.replyToMessageId;
+   if(!selected.length||!messageId)return;
+   const scope=entry=>job.questionId?entry.questionId===job.questionId&&entry.questionGeneration===q?.generation:entry.sourceJobId===job.id;
+   const entries=Object.entries(state.reportDeliveries).filter(([,entry])=>scope(entry)&&!entry.superseded);
+   const selectedItems=selected.map(({source,item})=>({sourceJobId:source.id,item}));
+   const matches=(a,b)=>a.sourceJobId===b.sourceJobId&&a.item.id===b.item.id&&a.item.verificationHash===b.item.verificationHash;
+   // Do not replay a previously attempted legacy send under a different name or payload.
+   const retained=entries.filter(([,e])=>e.messageId||e.parts?.some(p=>p.messageId)||!e.displayStem&&(e.failures||e.deliveryRetry));
+   const remaining=selectedItems.filter(i=>!retained.some(([,e])=>reportDeliveryItems(e).some(old=>matches(i,old))));
+   if(!remaining.length){
+    for(const [oldKey,e] of entries)if(!retained.some(([k])=>k===oldKey))e.superseded=true;
+    return;
    }
+   const [first]=remaining;
+   const key=remaining.length===1?first.sourceJobId+':'+first.item.id:current.id+':bundle:'+createHash('sha256').update(JSON.stringify(remaining.map(i=>[i.sourceJobId,i.item.id,i.item.verificationHash]))).digest('hex').slice(0,24);
+   for(const [oldKey,e] of entries)if(oldKey!==key&&!retained.some(([k])=>k===oldKey))e.superseded=true;
+   const previous=state.reportDeliveries[key];
+   if(previous&&(previous.displayStem&&!previous.superseded||retained.some(([k])=>k===key)))return;
+   const latestTurn=state.conversations?.find(t=>t.id===q?.latestTurnId);
+   const displayStem=reportDisplayStem(latestTurn?.content??currentUserQuestion(current),current.originalQuestion??currentUserQuestion(current),first.item.title);
+   state.reportDeliveries[key]={...first,...(remaining.length>1?{items:remaining}:{}),displayStem,
+    questionId:job.questionId,questionGeneration:q?.generation,partialDelivery:current.result?.outcome==='partial',
+    destination:{messageId,privateRecipient:privateRecipient(state,current),profile:q?.profile??current.originProfile??current.agentProfile,replyInThread:q?.replyInThread??current.originReplyInThread??false},createdAt:new Date().toISOString()};
   });
   await this.retry();
  }
@@ -78,15 +93,20 @@ export class ReportDelivery {
  async deliver(key,entry){
   if(deliveryHeld('reportDeliveries',entry))return;
   try{
-   if(!/^[a-f0-9]{64}$/.test(entry.item.verificationHash??'')){await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{superseded:true,error:'旧文件无最终核验记录，保留本地，不自动发送'}));return;}
-   const {file}=await reportFile(this.context.config.dataDir,entry.sourceJobId,entry.item,{includeContent:false});
-   const prepared=await prepareReportParts(file);
+   const components=reportDeliveryItems(entry);
+   if(components.some(({item})=>!/^[a-f0-9]{64}$/.test(item.verificationHash??''))){await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{superseded:true,error:'旧文件无最终核验记录，保留本地，不自动发送'}));return;}
+   const files=[];
+   for(const {sourceJobId,item} of components){
+    const {file}=await reportFile(this.context.config.dataDir,sourceJobId,item,{includeContent:false});
+    files.push({file,bytes:item.bytes,sha256:item.sha256,name:item.title?reportDisplayStem('', '',item.title):null});
+   }
+   const prepared=entry.displayStem?await prepareReportAttachment(files,entry.displayStem):await prepareReportParts(files[0].file);
    try{
-    if(await hashFile(file)!==entry.item.sha256)throw new Error('文件在分卷时发生变化');
+    if(!entry.displayStem&&await hashFile(files[0].file)!==entry.item.sha256)throw new Error('文件在分卷时发生变化');
     const ids=[];
     for(const [index,part] of prepared.parts.entries()){
      const current=await questionStateView(this.context.store,{id:entry.sourceJobId,questionId:entry.questionId});
-     if(deliveryHeld('reportDeliveries',current.reportDeliveries?.[key])||!deliveryEligible(current,entry)||current.reportDeliveries[key]?.superseded||(entry.questionId&&current.questions?.[entry.questionId]?.generation!==entry.questionGeneration))return;
+     if(deliveryHeld('reportDeliveries',current.reportDeliveries?.[key])||!deliveryEligible(current,entry)||current.reportDeliveries[key]?.superseded||!current.reportDeliveries[key]||deliveryFingerprint('reportDeliveries',current.reportDeliveries[key])!==deliveryFingerprint('reportDeliveries',entry)||(entry.questionId&&current.questions?.[entry.questionId]?.generation!==entry.questionGeneration))return;
      const recipient=privateRecipient(current,current.jobs.find(j=>j.id===entry.sourceJobId));if(entry.destination.privateRecipient&&entry.destination.privateRecipient!==recipient)throw new Error('Private recipient changed');
      const prior=current.reportDeliveries[key]?.parts?.[index];
      if(prior&&(prior.sha256!==part.sha256||prior.name!==part.name))throw new Error('投递分卷内容发生变化');
@@ -100,13 +120,21 @@ export class ReportDelivery {
     await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{messageId:ids[0],messageIds:ids,deliveryRetry:undefined,partCount:ids.length,deliveredAt:new Date().toISOString(),failures:0,retryAt:0}));
    }finally{await prepared.close();}
   }catch(error){
-   await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);});
+   await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='合并压缩后仍超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}});
   }
  }
  async close(){this.closed=true;await Promise.allSettled([...this.workers.values()]);}
 }
 
-function deliveryEligible(state,entry){if(state.questions?.[entry.questionId]?.withdrawnAt)return false;const source=state.jobs.find(j=>j.id===entry.sourceJobId);const reviewer=state.jobs.filter(j=>(entry.questionId?j.questionId===entry.questionId:j.id===entry.sourceJobId)&&j.reportReviews?.[entry.item.id]).at(-1);return reportEligible(reviewer??source??{},entry.item);}
+function deliveryEligible(state,entry){
+ if(state.questions?.[entry.questionId]?.withdrawnAt)return false;
+ return reportDeliveryItems(entry).every(({sourceJobId,item})=>{
+  const source=state.jobs.find(j=>j.id===sourceJobId);
+  if(!source||entry.questionId&&source.questionId!==entry.questionId)return false;
+  const reviewer=state.jobs.filter(j=>(entry.questionId?j.questionId===entry.questionId:j.id===sourceJobId)&&j.reportReviews?.[item.id]).at(-1);
+  return reportEligible(reviewer??source,item);
+ });
+}
 
 function reportDeliveryReady(job){return job?.result?.outcome==='ready'||job?.result?.outcome==='partial'&&job.reportPartialDeliverySet?.files?.length>0;}
 

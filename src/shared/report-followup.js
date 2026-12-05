@@ -1,4 +1,4 @@
-import {reportFile} from './report-files.js';
+import {reportDeliveryItems,reportFile} from './report-files.js';
 import {hashFile} from './file-digest.js';
 import {stateView,questionStateView} from './state-view.js';
 
@@ -16,7 +16,7 @@ export function visibleReportJobs(state, actor, projectId) {
 
 export async function deliveredReportInputs(state,actor,projectId,dataDir,{attachmentId}={}){
  const jobs=visibleReportJobs(state,actor,projectId),inputs=[],unavailable=[];
- for(const entry of Object.values(state.reportDeliveries??{})){
+ for(const entry of deliveredComponents(state)){
   if(!entry.messageId||!jobs.some(j=>j.id===entry.sourceJobId)||!entry.item)continue;
   const id='delivered-'+entry.sourceJobId+'-'+entry.item.id;
   if(attachmentId&&id!==attachmentId)continue;
@@ -38,6 +38,11 @@ export async function deliveredReportInputs(state,actor,projectId,dataDir,{attac
  return {inputs,unavailable};
 }
 
+function deliveredComponents(state){
+ return Object.values(state.reportDeliveries??{}).filter(entry=>entry.messageId)
+  .flatMap(entry=>reportDeliveryItems(entry).map(component=>({...entry,...component})));
+}
+
 function sharedReportContext(state, actor, projectId, sourceJobId) {
  const profile=actor.profile??actor.originProfile;
  const jobs=(state.jobs??[]).filter(job=>
@@ -46,7 +51,7 @@ function sharedReportContext(state, actor, projectId, sourceJobId) {
   job.projectId===projectId&&(job.originProfile??job.agentProfile)===profile&&job.reportFiles?.length)
   .map(({id,questionId,sourceEnvironment,reportFiles})=>({id,questionId,sourceEnvironment,reportFiles}));
  const byId=new Map(jobs.map(job=>[job.id,job]));
- const reportDeliveries=Object.values(state.reportDeliveries??{}).filter(entry=>entry.messageId&&
+ const reportDeliveries=deliveredComponents(state).filter(entry=>
   entry.destination?.profile===profile&& !entry.destination?.privateRecipient&&
   entry.item?.filename?.endsWith('.csv')&&byId.get(entry.sourceJobId)?.reportFiles?.some(file=>
    file.id===entry.item.id&&file.sha256===entry.item.sha256&&file.verificationHash===entry.item.verificationHash));

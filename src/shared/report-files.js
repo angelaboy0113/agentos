@@ -3,6 +3,9 @@ import {hashFile} from './file-digest.js';
 import {lstat,realpath,readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
+export function reportDeliveryItems(entry){
+ return entry.items??(entry.item?[{sourceJobId:entry.sourceJobId,item:entry.item}]:[]);
+}
 export async function reportFile(dataDir,jobId,item,{includeContent=true,includeReceipt=false}={}){
  if(!/^[A-Za-z0-9_-]{1,100}$/.test(jobId)||!/^report-[a-f0-9-]{36}$/.test(item?.id??'')||item.filename!==item.id+'.'+(item.kind==='document'&&documentFormats.includes(item.format)?item.format:'csv')||item.complete!==true||!Number.isSafeInteger(item.rowCount)||item.rowCount<0||!Number.isSafeInteger(item.bytes)||item.bytes<1||!/^[a-f0-9]{64}$/.test(item.sha256??''))throw new Error('报表文件登记信息无效');
  const root=await realpath(path.join(dataDir,'exports')),file=path.join(dataDir,'exports',jobId,item.filename);
