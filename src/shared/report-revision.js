@@ -34,9 +34,9 @@ function csvTimestampFormatter(format){
   return format.pattern==='HH:mm:ss'?time:`${parts.year.padStart(4,'0')}-${parts.month}-${parts.day} ${time}`;
  };
 }
-// Strict RFC4180 cells, including embedded newlines, BOM, duplicates and empty strings.
-export function reportCsv(bytes){
- const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes).replace(/^\uFEFF/,''),rows=[];
+// Strict RFC4180 cells, including embedded newlines, BOM and empty strings.
+function parseCsvRows(bytes,{first=true}={}){
+ const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:!first}).decode(bytes),rows=[];
  let row=[],value='',quoted=false,closed=false;
  for(let i=0;i<text.length;i++){
   const c=text[i];
@@ -49,6 +49,15 @@ export function reportCsv(bytes){
   if(closed)fail('CSV结束引号后存在额外字符');value+=c;
  }
  if(quoted)fail('CSV引号未结束');if(row.length||value||closed){row.push(value);rows.push(row);}
+ return rows;
+}
+export function reportCsvRecord(bytes,options){
+ const rows=parseCsvRows(bytes,options);
+ if(rows.length!==1)fail('CSV记录边界不一致');
+ return rows[0];
+}
+export function reportCsv(bytes){
+ const rows=parseCsvRows(bytes);
  if(!rows.length||!rows[0].length||rows[0].some(c=>!c.trim())||new Set(rows[0]).size!==rows[0].length||rows.some(r=>r.length!==rows[0].length))fail('CSV表头或实际列数不一致');
  return {headers:rows[0],rows:rows.slice(1)};
 }

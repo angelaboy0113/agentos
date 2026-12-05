@@ -12,7 +12,7 @@ export function deliveryFailure(group,current,attempted,error,now=Date.now()){
  if(prior?.state==='attention')return false;
  // Save only allowlisted classifications, never raw SDK errors, URLs or tokens.
  const status=Number(error?.status??error?.statusCode??/\bHTTP (\d{3})\b/.exec(String(error?.message??''))?.[1]),code=String(error?.code??'');
- const permanent=[400,401,403,404,413,422].includes(status)||['DELIVERY_PERMISSION_DENIED','DELIVERY_INVALID_PAYLOAD','DELIVERY_INTEGRITY','DELIVERY_ATTACHMENT_TOO_LARGE','ENOENT','EACCES','EPERM','ELOOP'].includes(code)||/(?:\b11310\b|card table number over limit)/i.test(String(error?.message??''));
+ const permanent=[400,401,403,404,413,422].includes(status)||['DELIVERY_PERMISSION_DENIED','DELIVERY_INVALID_PAYLOAD','DELIVERY_INTEGRITY','DELIVERY_ATTACHMENT_TOO_LARGE','DELIVERY_WORKBOOK_LAYOUT','ENOENT','EACCES','EPERM','ELOOP'].includes(code)||/(?:\b11310\b|card table number over limit)/i.test(String(error?.message??''));
  const attempts=(prior?.attempts??0)+1,firstFailureAt=prior?.firstFailureAt??now;
  current.deliveryRetry={policy:'delivery-retry-v1',fingerprint,state:permanent||attempts>=12&&now-firstFailureAt>=1800000?'attention':'retrying',attempts,firstFailureAt,lastFailureAt:now,reason:permanent?'platform_rejected':'repeated_no_progress',errorClass:permanent?'permanent_rejection':'transport_or_validation'};
  if(current.deliveryRetry.state==='attention'){current.deliveryRetry.heldAt=now;current.error='投递待维护：已停止自动重试，原结果与回执保留';}

@@ -99,3 +99,13 @@ test('explicit accepted report set queues one package recording every reviewed c
  await svc.enqueue(job);await svc.enqueue(job);assert.equal(Object.keys(state.reportDeliveries).length,1);const [entry]=Object.values(state.reportDeliveries);assert.deepEqual(entry.items.map(e=>e.item.id),['main','supplement']);assert.ok(!entry.superseded);
  await svc.close();
 });
+
+test('explicitly separate files require an affirmative current request',async()=>{
+ const files=['main','detail'].map((id,i)=>({id,verificationHash:String(i+1).repeat(64),questionGeneration:1}));
+ for(const [text,expected] of [['每张表单独发送为独立附件',2],['不要拆成两个附件，汇总和明细分别作为工作表',1],['统计和明细分开导出，放同一个工作簿',1],['两张表各单独发一个 CSV 文件',2],['Send these two tables as separate files',2],['Make one workbook with separate sheets',1],['汇总和明细都给我',1]]){
+  const job={id:'j',questionId:'q',status:'completed',result:{outcome:'ready'},reportFiles:files,reportReviews:Object.fromEntries(files.map(f=>[f.id,{status:'accepted',verificationHash:f.verificationHash}])),reportDeliverySet:{files:files.map(f=>({fileId:f.id,verificationHash:f.verificationHash}))}};
+  const state={jobs:[job],questions:{q:{generation:1,messageId:'root',latestTurnId:'latest'}},conversations:[{id:'latest',content:text}]};
+  const svc=new ReportDelivery({store:{read:async()=>structuredClone(state),transact:async f=>f(state)},config:{dataDir:'/unused'},feishu:{}});
+  await svc.enqueue(job);assert.equal(Object.keys(state.reportDeliveries).length,expected,text);await svc.close();
+ }
+});

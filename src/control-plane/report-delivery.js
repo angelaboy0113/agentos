@@ -39,20 +39,24 @@ export class ReportDelivery {
    // Do not replay a previously attempted legacy send under a different name or payload.
    const retained=entries.filter(([,e])=>e.messageId||e.parts?.some(p=>p.messageId)||!e.displayStem&&(e.failures||e.deliveryRetry));
    const remaining=selectedItems.filter(i=>!retained.some(([,e])=>reportDeliveryItems(e).some(old=>matches(i,old))));
-   if(!remaining.length){
-    for(const [oldKey,e] of entries)if(!retained.some(([k])=>k===oldKey))e.superseded=true;
-    return;
-   }
-   const [first]=remaining;
-   const key=remaining.length===1?first.sourceJobId+':'+first.item.id:current.id+':bundle:'+createHash('sha256').update(JSON.stringify(remaining.map(i=>[i.sourceJobId,i.item.id,i.item.verificationHash]))).digest('hex').slice(0,24);
-   for(const [oldKey,e] of entries)if(oldKey!==key&&!retained.some(([k])=>k===oldKey))e.superseded=true;
-   const previous=state.reportDeliveries[key];
-   if(previous&&(previous.displayStem&&!previous.superseded||retained.some(([k])=>k===key)))return;
    const latestTurn=state.conversations?.find(t=>t.id===q?.latestTurnId);
-   const displayStem=reportDisplayStem(latestTurn?.content??currentUserQuestion(current),current.originalQuestion??currentUserQuestion(current),first.item.title);
-   state.reportDeliveries[key]={...first,...(remaining.length>1?{items:remaining}:{}),displayStem,
-    questionId:job.questionId,questionGeneration:q?.generation,partialDelivery:current.result?.outcome==='partial',
-    destination:{messageId,privateRecipient:privateRecipient(state,current),profile:q?.profile??current.originProfile??current.agentProfile,replyInThread:q?.replyInThread??current.originReplyInThread??false},createdAt:new Date().toISOString()};
+   const latest=latestTurn?.content??currentUserQuestion(current);
+   const separate=explicitSeparateReports(latest);
+   const groups=separate?remaining.map(item=>[item]):remaining.length?[remaining]:[];
+   const keys=new Set();
+   for(const items of groups){
+    const [first]=items;
+    const key=items.length===1?first.sourceJobId+':'+first.item.id:current.id+':bundle:'+createHash('sha256').update(JSON.stringify(items.map(i=>[i.sourceJobId,i.item.id,i.item.verificationHash]))).digest('hex').slice(0,24);
+    keys.add(key);
+    const previous=state.reportDeliveries[key];
+    if(previous&&(previous.displayStem&&!previous.superseded||retained.some(([k])=>k===key)))continue;
+    const stem=reportDisplayStem(latest,current.originalQuestion??currentUserQuestion(current),first.item.title);
+    const displayStem=separate&&selectedItems.length>1?stem+' - '+(selectedItems.findIndex(item=>matches(item,first))+1):stem;
+    state.reportDeliveries[key]={...first,...(items.length>1?{items}:{}),displayStem,
+     questionId:job.questionId,questionGeneration:q?.generation,partialDelivery:current.result?.outcome==='partial',
+     destination:{messageId,privateRecipient:privateRecipient(state,current),profile:q?.profile??current.originProfile??current.agentProfile,replyInThread:q?.replyInThread??current.originReplyInThread??false},createdAt:new Date().toISOString()};
+   }
+   for(const [oldKey,e] of entries)if(!keys.has(oldKey)&&!retained.some(([k])=>k===oldKey))e.superseded=true;
   });
   await this.retry();
  }
@@ -97,8 +101,9 @@ export class ReportDelivery {
    if(components.some(({item})=>!/^[a-f0-9]{64}$/.test(item.verificationHash??''))){await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{superseded:true,error:'旧文件无最终核验记录，保留本地，不自动发送'}));return;}
    const files=[];
    for(const {sourceJobId,item} of components){
-    const {file}=await reportFile(this.context.config.dataDir,sourceJobId,item,{includeContent:false});
-    files.push({file,bytes:item.bytes,sha256:item.sha256,name:item.title?reportDisplayStem('', '',item.title):null});
+    const {file,receipt}=await reportFile(this.context.config.dataDir,sourceJobId,item,{includeContent:false,includeReceipt:true});
+    const title=item.title??receipt.file?.title;
+    files.push({file,bytes:item.bytes,sha256:item.sha256,name:title?reportDisplayStem('', '',title):null});
    }
    const prepared=entry.displayStem?await prepareReportAttachment(files,entry.displayStem):await prepareReportParts(files[0].file);
    try{
@@ -120,10 +125,18 @@ export class ReportDelivery {
     await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{messageId:ids[0],messageIds:ids,deliveryRetry:undefined,partCount:ids.length,deliveredAt:new Date().toISOString(),failures:0,retryAt:0}));
    }finally{await prepared.close();}
   }catch(error){
-   await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='合并压缩后仍超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}});
+   await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='成品超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}if(error.code==='DELIVERY_WORKBOOK_LAYOUT'){e.workbookLayoutIssue=true;e.error='合并工作簿需要确认工作表布局，已保留全部源表。';}});
   }
  }
  async close(){this.closed=true;await Promise.allSettled([...this.workers.values()]);}
+}
+
+function explicitSeparateReports(question){
+ const request=String(question??'');
+ if(/(?:合并(?:成|到|在)|只(?:要|发|交付)|放在(?:同|一)|用同一个)\s*(?:一(?:个|份)|同一(?:个|份))?\s*(?:Excel|工作簿|文件|附件)|(?:one|single)\s+(?:workbook|attachment)|同一(?:个|份)\s*(?:Excel|工作簿)/i.test(request))return false;
+ const clauses=request.split(/[，。！？；\n.,;!?]/);
+ return clauses.some(text=>!/(?:不要|不用|不必|无需|别|不需要|不想|不希望|只要一|\b(?:do not|don't|without|no)\b)/i.test(text)
+  &&/(?:分开(?:发|交付|发送)|分开导出.*(?:文件|附件)|分别(?:发|交付|导出)(?:送)?.*?(?:文件|附件)|每(?:个表|张表|份明细)(?:各)?(?:单独|单列)(?:交付|导出|发送|一个文件)|各(?:自)?(?:单独)?(?:发|交付|导出).*?(?:一个|一份).*?(?:文件|附件)|拆成(?:两个|两份|多个|多份|[2-9]个).*?(?:文件|附件)|\bseparate\s+(?:files|attachments|workbooks)\b|\b(?:one|a)\s+(?:file|attachment|workbook)\s+(?:per|for each)\b)/i.test(text));
 }
 
 function deliveryEligible(state,entry){

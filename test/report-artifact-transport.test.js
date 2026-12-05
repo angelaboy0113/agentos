@@ -1,5 +1,6 @@
 import test from 'node:test';
 import JSZip from 'jszip';
+import ExcelJS from 'exceljs';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,rm,symlink,readdir} from 'node:fs/promises';
 import os from 'node:os';
@@ -72,9 +73,10 @@ test('one attachment retains distinct report components and rejects a ZIP larger
  const prepared=await prepareReportAttachment(files,'当期业绩清单');
  try{
   assert.equal(prepared.parts.length,1);
-  const zip=await JSZip.loadAsync(await readFile(prepared.parts[0].file),{checkCRC32:true});
-  assert.deepEqual(Object.keys(zip.files),['明细.csv','汇总.csv']);
-  for(const f of files)assert.equal(digest(await zip.file(f.name+'.csv').async('nodebuffer')),f.sha256);
+  assert.equal(prepared.parts[0].name,'当期业绩清单.xlsx');
+  const workbook=new ExcelJS.Workbook();await workbook.xlsx.readFile(prepared.parts[0].file);
+  assert.deepEqual(workbook.worksheets.map(sheet=>sheet.name),['明细','汇总']);
+  assert.deepEqual(workbook.worksheets.map(sheet=>[sheet.getCell('A1').value,sheet.getCell('A2').value]),[['不同列','明细'],['不同列','汇总']]);
  }finally{await prepared.close();}
  const file=path.join(r,'wide.csv'),buffer=randomBytes(5000);
  await writeFile(file,buffer);
@@ -87,4 +89,30 @@ test('display names prefer the latest user title and remove path and internal id
  assert.equal(reportDisplayStem('追加经销商层级','导出经销商名单'),'经销商名单 - 追加经销商层级');
  assert.equal(reportDisplayStem('文件名改为「本月进销存.xlsx」','导出旧表'),'本月进销存');
  assert.equal(reportDisplayStem('文件名为「../report-c88cd3a7-1bfa-4c4f-87cd-c0f8662b97df.csv」','','汇总'),'汇总');
+});
+
+test('CSV and an existing workbook keep exact multiline text, number types and formulas on separate sheets',async t=>{
+ const r=await root(t),csv=path.join(r,'table.csv'),xlsx=path.join(r,'source.xlsx');
+ const longText='这是一段可跨 UTF-8 流边界的备注。'.repeat(47);
+ const extraRows=Array.from({length:600},(_,i)=>'"'+(902+i)+'","'+longText+'"\r\n').join('');
+ const table=Buffer.from('\uFEFF"编号","备注"\r\n"000901","原值换行\n含引号""保留"""\r\n'+extraRows);
+ await writeFile(csv,table);
+ const input=new ExcelJS.Workbook(),totals=input.addWorksheet('明细');
+ totals.addRows([['笔数','合计'],[4,{formula:'A2*2',result:8}]]);
+ totals.getCell('A2').numFmt='0.00';
+ await input.xlsx.writeFile(xlsx);
+ const other=await readFile(xlsx);
+ const prepared=await prepareReportAttachment([
+  {file:csv,name:'明细',bytes:table.length,sha256:digest(table)},
+  {file:xlsx,bytes:other.length,sha256:digest(other)},
+ ],'最新核对结果');
+ try{
+  const workbook=new ExcelJS.Workbook();await workbook.xlsx.readFile(prepared.parts[0].file);
+  assert.deepEqual(workbook.worksheets.map(sheet=>sheet.name),['明细','明细 2']);
+  const [left,right]=workbook.worksheets;
+  assert.equal(left.getCell('A2').value,'000901');assert.equal(left.getCell('B2').value,'原值换行\n含引号"保留"');
+  assert.equal(left.rowCount,602);assert.equal(left.getCell('B602').value,longText);
+  assert.equal(right.getCell('A2').value,4);assert.equal(right.getCell('A2').numFmt,'0.00');
+  assert.deepEqual(right.getCell('B2').value,{formula:'A2*2',result:8});
+ }finally{await prepared.close();}
 });

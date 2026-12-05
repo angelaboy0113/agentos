@@ -105,10 +105,11 @@ export function questionView(state, questionId, projects = {}) {
   const label = card.header.title.content;
   card.header.title.content = questionTitle(q.title);
   card.header.subtitle.content = `${q.id} · ${label}`;
-  if (!q.prd && reportCapacityBlocked(state, q)) {
+  const fileDeliveryBlock=!q.prd&&reportDeliveryBlock(state,q);
+  if (fileDeliveryBlock) {
     card.header.template = 'orange';
     card.header.subtitle.content = q.id + ' · 文件待交付';
-    card.body.elements.unshift({tag:'markdown',content:'完整文件已核验并保留。合并压缩后仍超过飞书单附件容量，维护者需确认其他受控交付方式。'});
+    card.body.elements.unshift({tag:'markdown',content:fileDeliveryBlock==='layout'?'完整源表已核验并保留。合成 Excel 需要核对工作表布局。':'完整文件已核验并保留。成品超过飞书单附件容量，维护者需确认其他受控交付方式。'});
   }
   const prdAnswerVersion = prdFormVersion(q, job);
   const prdClarification = Boolean(prdAnswerVersion && (q.prd.intake || needsPrdAnswer(job)));
@@ -217,12 +218,13 @@ export function questionView(state, questionId, projects = {}) {
     destination: cardDestination(q) };
 }
 // Fence a snapshot against incoming replies, transitions and result changes between read and publish.
-function reportCapacityBlocked(state,q) {
-  return Object.values(state.reportDeliveries??{}).some(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&!e.messageId&&e.attachmentTooLarge);
+function reportDeliveryBlock(state,q) {
+  const issue=Object.values(state.reportDeliveries??{}).find(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&!e.messageId&&(e.attachmentTooLarge||e.workbookLayoutIssue));
+  return issue?.workbookLayoutIssue?'layout':issue?.attachmentTooLarge?'capacity':null;
 }
 function sourceVersion(state, id) {
   const q = state.questions[id];
-  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, reportCapacityBlocked(state,q), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
+  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, reportDeliveryBlock(state,q), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
     // Heartbeats/progress may arrive during name lookup. They must not starve
     // publication; question rounds, status and accepted results still fence it.
     state.jobs.filter((j) => j.questionId === id).map((j) => [j.id, j.status, j.stage, j.nextJobId, jobActionVersion(j), j.result]),
@@ -234,7 +236,7 @@ const locks = new WeakMap();
 export function publishQuestion(context, id, {forceRevision=false} = {}) {
   let queue = locks.get(context.store); if (!queue) { queue = new Map(); locks.set(context.store, queue); }
   const work = (queue.get(id) ?? Promise.resolve()).catch(() => {}).then(async () => {
-    const snapshot = await stateView(context.store,s=>({questions:{[id]:s.questions[id]},recoveryEvents:Object.fromEntries(Object.entries(s.recoveryEvents??{}).filter(([,e])=>e.questionId===id)),jobs:(s.jobs??[]).filter(j=>j.questionId===id),conversations:(s.conversations??[]).filter(t=>t.questionId===id||t.id===s.questions[id]?.rootTurnId||t.id===s.questions[id]?.latestTurnId),environmentEnrollments:Object.fromEntries(Object.entries(s.environmentEnrollments??{}).filter(([,e])=>e.questionId===id)),reportDeliveries:Object.fromEntries(Object.entries(s.reportDeliveries??{}).filter(([,e])=>e.questionId===id&&e.attachmentTooLarge)),cardMessages:{['question:'+id]:s.cardMessages?.['question:'+id]}}));
+    const snapshot = await stateView(context.store,s=>({questions:{[id]:s.questions[id]},recoveryEvents:Object.fromEntries(Object.entries(s.recoveryEvents??{}).filter(([,e])=>e.questionId===id)),jobs:(s.jobs??[]).filter(j=>j.questionId===id),conversations:(s.conversations??[]).filter(t=>t.questionId===id||t.id===s.questions[id]?.rootTurnId||t.id===s.questions[id]?.latestTurnId),environmentEnrollments:Object.fromEntries(Object.entries(s.environmentEnrollments??{}).filter(([,e])=>e.questionId===id)),reportDeliveries:Object.fromEntries(Object.entries(s.reportDeliveries??{}).filter(([,e])=>e.questionId===id&&(e.attachmentTooLarge||e.workbookLayoutIssue))),cardMessages:{['question:'+id]:s.cardMessages?.['question:'+id]}}));
     if(snapshot.questions[id]?.withdrawnAt||snapshot.questions[id]?.archivedAt)return null;
     const version = sourceVersion(snapshot, id);
     const view = questionView(snapshot, id, context.projects);
