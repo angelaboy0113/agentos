@@ -53,3 +53,31 @@ test('business CSV artifact replays matching rows from different bound sources a
  assert.equal((await inspectReport(dir,view,{fileId:file.id})).status,'verified');
  await assert.rejects(createDocuments(dir,input,[{...request,content:{artifactFile:'old.csv',sourceFile:null}}]),error=>error.code==='DOCUMENT_INPUT'&&/业务CSV/.test(error.message)&&!/XLSX/.test(error.message));
 });
+
+test('terminal source event accepts a newly verified CSV and still rejects a missing handoff or changed digest',async t=>{
+ const {createControlPlane}=await import('../src/control-plane/server.js');
+ const dir=await mkdtemp(path.join(os.tmpdir(),'aos-terminal-csv-'));
+ let app;
+ t.after(async()=>{
+  if(app){await app.conversations.stop();app.server.closeAllConnections();await new Promise(r=>app.server.close(r));}
+  await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:100});
+ });
+ const original=await source(dir,job.id,['编号','状态'],[['001','已核验']]);
+ const lease={id:'lease',runnerId:'runner'};
+ const j={...job,taskIntent:'analysis',status:'running',stage:'developer',lease,events:[],context:[],reportFiles:[original]};
+ const {directory}=await prepareArtifactWorkspace(dir,j.id);
+ await writeFile(path.join(directory,'out.csv'),encodeReportCsv(['编号'],[['001']]));
+ const [file]=await createDocuments(dir,j,[{format:'csv',title:'已核验清单',purpose:'保留编号',content:JSON.stringify({artifactFile:'out.csv',headers:['编号'],sources:[{fileId:original.id,filters:[],columns:[{from:'编号'}]}]})}]);
+ app=await createControlPlane({dataDir:dir,storeFile:path.join(dir,'state.json'),runnerToken:'synthetic-runner',projects:{projects:{one:{}},chatProjectMap:{}},agents:{agents:{}},feishuClient:{enabled:false},conversationModel:false});
+ await app.store.transact(s=>s.jobs.push(j));
+ await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+ const url='http://127.0.0.1:'+app.server.address().port+'/api/v1/jobs/'+j.id+'/events';
+ const result={outcome:'ready',summary:'已核验编号',finalMessage:'已核验编号',handoffGate:{passed:true},exportFiles:[file]};
+ const post=value=>fetch(url,{method:'POST',headers:{authorization:'Bearer synthetic-runner','content-type':'application/json'},body:JSON.stringify({type:'completed',leaseId:lease.id,runnerId:lease.runnerId,result:value})});
+ assert.notEqual((await post({...result,handoffGate:{passed:false}})).status,200);
+ assert.notEqual((await post({...result,exportFiles:[{...file,sha256:'a'.repeat(64)}]})).status,200);
+ const done=await post(result);
+ assert.equal(done.status,200,await done.text());
+ const stored=await app.store.getJob(j.id);
+ assert(stored.reportFiles.some(x=>x.id===file.id&&x.sha256===file.sha256));
+});

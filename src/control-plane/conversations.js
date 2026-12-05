@@ -617,7 +617,14 @@ export class ConversationService {
         documentOnly = decision.requiresSourceInspection === false && !environmentAccess && !selected
           && (requestedDocumentFormats(turn.content).length > 0 || Boolean(this.context.sequenceDocuments && diagramDocumentRequested(turn.content)));
         try {
-          if (!documentOnly) sourceEnvironment = environmentAccess
+          if (documentOnly) {
+            // Files whose scope was checked above carry the environment of the
+            // delivered evidence even when no new repository inspection is needed.
+            const fileEnvironments = new Set(attachments.filter(a=>a.source?.kind==='delivered-report')
+              .map(a=>a.source.sourceEnvironment).filter(Boolean));
+            if (fileEnvironments.size>1) return {notice:'所选的已交付文件来自不同环境，请说明本次要复用哪一个环境的文件。'};
+            if (fileEnvironments.size===1) sourceEnvironment=selectSourceEnvironment(project,[...fileEnvironments][0]);
+          } else sourceEnvironment = environmentAccess
             ? sourceEnvironmentForTier(project, environmentAccess.tier, decision.sourceEnvironment)
             : selectSourceEnvironment(project, selected || (await stateView(store,s=>questionSourceContext(s,{...turn,projectId},project)))?.id);
         }

@@ -75,17 +75,17 @@ test('reattached verified CSV matches by bytes across threads only in the same p
 
 test('real conversation intake exposes generated files even without any uploaded attachment/history; selected file enters followup job',async t=>{
  const f=await fixture(t),app=await createControlPlane({dataDir:f.root,storeFile:path.join(f.root,'state.json'),projects:{projects:{one:{repoPath:f.root,analysisSourceMode:'isolated',analysisEnvironments:{prd:{repositories:[]}}}},chatProjectMap:{group:'one'}},agents:{agents:{developer:{profile:'bot'}}},feishuClient:{enabled:false},conversationResponder:async()=>{throw Error('no model invoked');}});
- t.after(()=>app.conversations.stop());await app.store.transact(s=>Object.assign(s,f.state,{conversations:[{...f.actor,role:'developer',content:'把上面的文件只保留编号和金额',status:'queued'}]}));
- const turn={...f.actor,role:'developer',content:'把上面的文件只保留编号和金额'};
+ t.after(()=>app.conversations.stop());await app.store.transact(s=>Object.assign(s,f.state,{conversations:[{...f.actor,role:'developer',content:'把上面的文件只保留编号和金额，输出 XLSX',status:'queued'}]}));
+ const turn={...f.actor,role:'developer',content:'把上面的文件只保留编号和金额，输出 XLSX'};
  const input=await app.conversations.buildInput(turn);assert.equal(input.deliveredFiles.files.length,1);assert.equal(input.attachments.length,1);
  if(process.env.AGENTOS_FOLLOWUP_MODEL_TEST==='1'){
   const {CodexConversationEngine}=await import('../src/control-plane/codex-conversation.js');
   const engine=new CodexConversationEngine({dataDir:path.join(f.root,'model-test')});
   try{const selected=await engine.decide(input,{sessionKey:'synthetic-file-followup'});assert.equal(selected.action,'create_task');assert.equal(selected.intent,'analysis');assert.ok(selected.attachmentIds.includes(input.attachments[0].id));console.log('Real model selected original file: '+JSON.stringify({action:selected.action,intent:selected.intent,attachmentCount:selected.attachmentIds.length,timing:selected.timing}));}finally{await engine.close();}
  }
- const decision={action:'create_task',intent:'analysis',instruction:'读取已交付文件；保留编号和金额',attachmentIds:[input.attachments[0].id],sourceEnvironment:'prd',requiresSourceInspection:false,reply:'',jobId:''};
+ const decision={action:'create_task',intent:'analysis',instruction:'读取已交付文件；保留编号和金额',attachmentIds:[input.attachments[0].id],sourceEnvironment:'',requiresSourceInspection:false,reply:'',jobId:''};
  const outcome=await app.conversations.apply({...turn,decision,attachmentPool:input.attachments});
- const created=await app.store.getJob(outcome.jobId);assert.equal(created.attachments[0].source.kind,'delivered-report');assert.equal(created.sourceEnvironment,'prd');
+ const created=await app.store.getJob(outcome.jobId);assert.equal(created.attachments[0].source.kind,'delivered-report');assert.equal(created.sourceEnvironment,'prd');assert.equal(created.documentOnly,true);
 });
 
 test('modify actual delivered CSV, independently inspect every output cell, deliver revised version with retry and follow up again',async t=>{
