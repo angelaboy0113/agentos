@@ -210,6 +210,7 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
       }
     },
     async document(session, title, sections, audience, state, save, {styled = false} = {}) {
+      const legacyCheckpoint = styled && !state.layoutVersion && Boolean(state.token);
       const figures = styled ? sections.flatMap(section => section.figures ?? []) : [];
       const layout = styled ? meetingMinutesLayout(sections) : null;
       const lines = layout?.lines ?? sections.flatMap(section => [section.head, ...section.lines]);
@@ -219,6 +220,7 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
       if (!state.token) {
         if (state.creating) throw meetingError('document_creation_unverified');
         state.creating = true;
+        if (styled) state.layoutVersion = 2;
         await save();
         const result = await api('POST', '/open-apis/docx/v1/documents', null, {title});
         const token = result?.document?.document_id;
@@ -230,7 +232,9 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
       let granted = await ensureAudience(session, token, audience);
       const verified = async () => {
         const content = normalized(await readBody(token));
-        return lines.every(line => content.includes(normalized(line)));
+        if (lines.every(line => content.includes(normalized(line)))) return true;
+        return Boolean(legacyCheckpoint && (granted || state.figureDelivery?.status === 'verified')
+          && layout.legacyLines.every(line => content.includes(normalized(line))));
       };
       if (!granted && figures.length && !state.figureDelivery) {
         const overwrite = content => call(['docs','+update','--doc',token,'--command','overwrite',
@@ -259,6 +263,7 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
         throw meetingError('meeting_figure_readback_failed');
       }
       if (!granted) {
+        if (styled && !legacyCheckpoint) state.layoutVersion = 2;
         await drive('+member-add', token, ['--member-id', audience.id, '--member-type', audience.type,
           '--perm', audience.perm, '--yes']);
         granted = await ensureAudience(session, token, audience);

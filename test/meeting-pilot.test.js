@@ -65,15 +65,20 @@ test('private meeting distribution deduplicates real attendees, and alerts only 
   assert.deepEqual(session.attendeeDelivery.sent,{ou_host:'om_verified'});
 });
 
-test('meeting layout keeps native tables, decision callouts, and confines transcript times to the appendix', () => {
+test('meeting layout surfaces decisions, actions and pending items, with evidence beside the relevant topic', () => {
   const layout=meetingMinutesLayout([
     {head:'议题 1｜预算',lines:['最终决定｜继续核对','原话｜2026/11/30 13:30:00｜甲｜“继续核对”']},
-    {head:'待办',lines:['核对金额｜负责人 甲｜截止 待确认（2026/11/30 13:30:00）']},
+    {head:'议题 2｜方案',lines:['最终决定｜待确认。','原话｜转写位置 58 秒｜“先了解情况”']},
+    {head:'待办',lines:['核对金额｜负责人 甲｜截止 待确认（2026/11/30 13:30:00）','补充前期资料']},
+    {head:'待确认事项',lines:['确认备用口径（转写位置 58 秒、2026/11/30 13:30:00）']},
   ]);
-  assert.match(layout.body,/<table>/);
-  assert.match(layout.body,/<callout /);
-  assert.doesNotMatch(layout.body.split('附录')[0],/13:30:00/);
-  assert.match(layout.body.split('附录')[1],/13:30:00/);
+  const [summary,topics]=layout.body.split('<h1>议题回顾</h1>');
+  assert.match(summary,/<h1>已定事项<\/h1>[\s\S]*light-green[\s\S]*<h1>行动清单<\/h1>[\s\S]*<table>[\s\S]*<h1>仍需确认<\/h1>[\s\S]*light-yellow/);
+  assert.doesNotMatch(summary,/13:30:00|转写位置|<b>方案<\/b>/);
+  assert.match(summary,/补充前期资料<\/p><\/td><td><p>待确认/);
+  assert.match(topics,/<h2>预算<\/h2>[\s\S]*<blockquote>[\s\S]*甲 · 13:30:00[\s\S]*<h2>方案<\/h2>[\s\S]*light-yellow[\s\S]*转写位置 58 秒/);
+  assert.match(layout.body,/<blockquote><p>“先了解情况”<\/p>/);
+  assert.ok(layout.legacyLines.includes('待办清单') && layout.legacyLines.includes('还待确认'));
 });
 
 async function fixture(t, transport, model = {summarizeMeeting:async () => output}) {
@@ -138,8 +143,8 @@ test('explicit fresh internal meeting chat captures once across restarts and pla
   assert.equal(sections[2].figures,undefined);
   assert.ok(sectionsFor(resumed,true).every(section=>!section.figures));
   const html=meetingMinutesLayout(sections,{includeFigures:true}).body;
-  assert.ok(html.indexOf('会中截图｜')>html.indexOf('按售达方判断分流',html.indexOf('分议题记录')));
-  assert.ok(html.indexOf('会中截图｜')<html.indexOf('另一个议题',html.indexOf('分议题记录')));
+  assert.ok(html.indexOf('会中截图｜')>html.indexOf('按售达方判断分流',html.indexOf('议题回顾')));
+  assert.ok(html.indexOf('会中截图｜')<html.indexOf('另一个议题',html.indexOf('议题回顾')));
 });
 
 test('native meeting document verifies the inline image before sharing and rolls back to text if placement fails', async t => {
@@ -198,6 +203,25 @@ test('native meeting document verifies the inline image before sharing and rolls
   await transport.document(session,'纪要',sections,audience,fallback,async()=>{},{styled:true});
   assert.equal(fallback.figureDelivery.status,'omitted');
   assert.ok(!xml.includes(caption));
+});
+
+test('already shared legacy minutes pass readback when delivery resumes after the layout upgrade', async t => {
+  const {context}=await fixture(t,{});
+  const session={appId:agent.appId,id:'mtg-0123456789abcdef',meetingId};
+  const sections=[
+    {head:'议题 1｜订单分流',lines:['最终决定｜按售达方判断','原话｜2026/11/30 13:30:00｜甲｜“按售达方判断”']},
+    {head:'待办',lines:['查主数据｜负责人 甲｜截止 待确认']},
+    {head:'待确认事项',lines:['无']},
+  ];
+  const transport=createMeetingTransport(context,settings,async args=>{
+    const [module,cmd,route]=args;
+    if(cmd==='+permission-get-setting')return {data:{permission_public:{link_share_entity:'closed',external_access_entity:'closed'}}};
+    if(cmd==='+member-list')return {data:{items:[{member_id:sender,member_type:'openid',perm:'view'}]}};
+    if(module==='api'&&cmd==='GET'&&route.endsWith('/raw_content'))return {data:{content:'先看结论 按售达方判断 待办清单 查主数据 甲 待确认 分议题记录 还待确认 附录 13:30:00 甲 “按售达方判断”'}};
+    assert.fail('a shared legacy document must not be rewritten or re-shared');
+  });
+  const url=await transport.document(session,'纪要',sections,{type:'openid',id:sender,perm:'view'},{token:'docToken'},async()=>{},{styled:true});
+  assert.match(url,/\/docx\/docToken$/);
 });
 
 test('a new member joins once, resumes recorded pages on restart and publishes only the reviewed requirements', async t => {
