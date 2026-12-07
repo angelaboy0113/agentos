@@ -81,3 +81,31 @@ test('terminal source event accepts a newly verified CSV and still rejects a mis
  const stored=await app.store.getJob(j.id);
  assert(stored.reportFiles.some(x=>x.id===file.id&&x.sha256===file.sha256));
 });
+
+test('CSV detail expansion replays aligned lists, original order and only-first-row amounts',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'aos-csv-expand-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const headers=['批次','位置列表','负责人列表','预算'],data=[['B-02','002;001','李;赵','12.30'],['B-01','010','王','-0.1']];
+ const a=await source(dir,job.id,headers,data);
+ const input={...job,reportFiles:[a]},working=await prepareArtifactWorkspace(dir,job.id);
+ const output=['批次','位置','负责人','预算金额'];
+ const spec={artifactFile:'detail.csv',headers:output,sources:[{fileId:a.id,filters:[],columns:[{from:'批次'},{item:'位置列表'},{item:'负责人列表'},{first:'预算'}],
+  expand:{lists:[{column:'位置列表',separator:';'},{column:'负责人列表',separator:';'}],parentKey:['批次'],rowKey:['批次','位置'],checkTotals:['预算金额']}}]};
+ const request={format:'csv',title:'巡检位点明细',purpose:'展开巡检地点并保留每批首行预算',content:JSON.stringify(spec)};
+ const actual=[['B-02','002','李','12.30'],['B-02','001','赵',''],['B-01','010','王','-0.1']];
+ const name=path.join(working.directory,'detail.csv');
+ await writeFile(name,encodeReportCsv(output,[actual[1],actual[0],actual[2]]));
+ await assert.rejects(createDocuments(dir,input,[request]),/行序/);
+ await writeFile(name,encodeReportCsv(output,[actual[0],[...actual[1].slice(0,3),'12.30'],actual[2]]));
+ await assert.rejects(createDocuments(dir,input,[request]),/实际CSV/);
+ await writeFile(name,encodeReportCsv(output,actual));
+ const [report]=await createDocuments(dir,input,[request]);
+ await validateNewCsvArtifact(dir,input,report);
+ const review=await inspectReport(dir,{...job,reportFiles:[report]},{fileId:report.id});
+ assert.deepEqual(review.calculationAudit.expansion,{parentCount:2,detailCount:3,rowKey:['批次','位置'],totals:[{column:'预算金额',total:'12.2'}]});
+ assert.equal(review.calculationAudit.checkedRows,3);
+ for(const [list,people,pattern] of [['001;001','李;赵',/组合键/],['001;','李;赵',/空明细/],['001;002','李',/行数不一致/]]){
+  const bad=await source(dir,job.id,headers,[['B-02',list,people,'7']]);
+  const badSpec={...spec,sources:[{...spec.sources[0],fileId:bad.id}]};
+  await assert.rejects(createDocuments(dir,{...job,reportFiles:[bad]},[{...request,content:JSON.stringify(badSpec)}]),pattern);
+ }
+});

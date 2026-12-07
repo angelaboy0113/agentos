@@ -4,6 +4,7 @@ import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {readArtifactFile} from './artifact-workspace.js';
 import {reportFile} from './report-files.js';
+import {reportRowExpansion} from './report-row-expansion.js';
 import {encodeReportCsv,reportCsv} from './report-revision.js';
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -25,7 +26,7 @@ export function boundVerifiedCsvSource(job,id){
 }
 
 async function rowsFromSource(dataDir,rule,source,headers){
- if(!fields(rule,['fileId','filters','columns'])||!Array.isArray(rule.filters)||!Array.isArray(rule.columns)||rule.columns.length!==headers.length)fail('CSV配方每个来源须提供精确筛选和与输出表头对应的列映射');
+ if(!fields(rule,['fileId','filters','columns','expand'])||!Array.isArray(rule.filters)||!Array.isArray(rule.columns)||rule.columns.length!==headers.length)fail('CSV配方每个来源须提供精确筛选和与输出表头对应的列映射');
  const saved=await reportFile(dataDir,source.sourceJobId,source,{includeReceipt:true});
  const table=reportCsv(saved.content);
  if(table.rows.length!==source.rowCount)fail('CSV来源实际行数与核验登记不一致');
@@ -34,9 +35,13 @@ async function rowsFromSource(dataDir,rule,source,headers){
   if(!fields(f,['column','values'])||index(f.column)<0||!strings(f.values))fail('CSV筛选须声明实际列及精确字符串集合');
   return [index(f.column),new Set(f.values)];
  });
+ const expansion=rule.expand===undefined?null:reportRowExpansion(rule.expand,table.headers,headers,rule.columns);
  const project=rule.columns.map(c=>{
-  if(!fields(c,['from','constant','meta'])||Object.keys(c).length!==1)fail('CSV列来源只能是原始列、明确标签或来源位置');
-  if(index(c.from)>=0)return row=>row[index(c.from)];
+  if(!fields(c,['from','constant','meta','item','first'])||Object.keys(c).length!==1)fail('CSV列来源只能是原始列、明确标签或来源位置');
+  const from=index(c.from),first=index(c.first);
+  if(from>=0)return row=>row[from];
+  if(expansion&&first>=0)return (row,_i,detail)=>detail.position===0?row[first]:'';
+  if(expansion?.item(c.item))return (_row,_i,detail)=>detail.items.get(c.item);
   if(typeof c.constant==='string')return ()=>c.constant;
   if(c.meta==='filename')return ()=>source.filename;
   if(c.meta==='rowNumber')return (_row,i)=>String(i+2);
@@ -44,14 +49,20 @@ async function rowsFromSource(dataDir,rule,source,headers){
   fail('CSV投影引用未知列或来源字段');
  });
  const rows=[];
- for(const [i,row] of table.rows.entries())if(filters.every(([column,values])=>values.has(row[column])))rows.push(project.map(p=>p(row,i)));
- return {rows,sources:{fileId:source.id,sourceJobId:source.sourceJobId,sha256:source.sha256,inputRows:table.rows.length,matchedRows:rows.length,readWindow:saved.receipt.readWindow??null}};
+ let matchedRows=0;
+ for(const [i,row] of table.rows.entries())if(filters.every(([column,values])=>values.has(row[column]))){
+  matchedRows++;
+  if(expansion)for(const detail of expansion.expand(row,i,project))rows.push(detail);
+  else rows.push(project.map(p=>p(row,i)));
+ }
+ return {rows,sources:{fileId:source.id,sourceJobId:source.sourceJobId,sha256:source.sha256,inputRows:table.rows.length,matchedRows,readWindow:saved.receipt.readWindow??null,...(expansion?{expansion:expansion.audit()}:{})}};
 }
 
 async function replay(dataDir,recipe,sourceFiles){
  const {headers,sources,group}=recipe;
  if(!fields(recipe,['headers','sources','group'])||!strings(headers)||new Set(headers).size!==headers.length||headers.some(x=>!x.trim()||/^[\s\uFEFF]*[=+@-]/.test(x))
   ||!Array.isArray(sources)||!sources.length||new Set(sources.map(s=>s?.fileId)).size!==sources.length||sourceFiles.length!==sources.length)fail('CSV配方需要唯一表头和不重复的已核验来源');
+ if(sources.some(rule=>rule?.expand!==undefined)&&(sources.length!==1||group!==undefined))fail('展开配方只接受一份明确来源，且不能与汇集合并在同一次转换');
  const rows=[],coverage=[];
  for(const [i,rule] of sources.entries()){
   if(sourceFiles[i].id!==rule.fileId)fail('CSV配方与绑定来源不一致');
@@ -105,7 +116,8 @@ export async function inspectVerifiedCsvArtifact(dataDir,job,item,saved,args){
  const table=await replay(dataDir,proof.recipe,proof.sourceFiles);
  if(!csvBytes(table.headers,table.rows).equals(saved.content)||!isDeepStrictEqual(table.coverage,proof.coverage)||table.rows.length!==item.rowCount)fail('实际CSV与持久化来源或配方不一致');
  const binding={sourceJobId:item.sourceJobId??job.id,fileId:item.id,sha256:item.sha256,verificationHash:item.verificationHash,rowCount:item.rowCount};
- const calculationAudit={status:'passed',checkedRows:table.rows.length,checkedCells:table.rows.length*table.headers.length};
+ const expansion=table.coverage[0]?.expansion;
+ const calculationAudit={status:'passed',checkedRows:table.rows.length,checkedCells:table.rows.length*table.headers.length,...(expansion?{expansion}:{})};
  if(args.section==='rows'){
   const headers=args.columns??table.headers;
   if(!strings(headers)||new Set(headers).size!==headers.length||headers.some(h=>!table.headers.includes(h)))fail('请选择实际CSV表头');
