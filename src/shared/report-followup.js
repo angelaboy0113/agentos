@@ -101,3 +101,21 @@ export async function boundReportInput(store,job,attachment,dataDir){
  if(!item)throw new Error('原交付文件不再属于当前机器人、群、可见问题链或已交付回执');
  return {file:item.path};
 }
+
+export async function boundReportLineage(store,job,attachment,dataDir,paging){
+ await boundReportInput(store,job,attachment,dataDir);
+ const {reportLineage}=await import('./report-lineage.js');
+ const source=attachment.source,profile=job.originProfile??job.agentProfile;
+ const root={...source.report,sourceJobId:source.sourceJobId};
+ const resolve=ref=>stateView(store,state=>{
+  const origin=state.jobs.find(j=>j.id===ref.sourceJobId),q=state.questions?.[origin?.questionId];
+  if(!origin||origin.archivedAt||q?.withdrawnAt||origin.chatId!==job.chatId||origin.projectId!==job.projectId
+   ||(origin.originProfile??origin.agentProfile)!==profile
+   ||(origin.visibility==='requester'||q?.visibility==='requester')&&(job.visibility!=='requester'||origin.senderId!==job.senderId)
+   ||source.sourceEnvironment&&origin.sourceEnvironment&&source.sourceEnvironment!==origin.sourceEnvironment)return null;
+  return origin.reportFiles?.find(item=>item.id===ref.id&&item.sha256===ref.sha256&&item.verificationHash===ref.verificationHash);
+ });
+ const result=await reportLineage(dataDir,root,resolve,paging);
+ await boundReportInput(store,job,attachment,dataDir);
+ return result;
+}

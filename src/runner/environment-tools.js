@@ -321,7 +321,7 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
   let browser;
   if (q.browser === true && e.kind === 'nacos') { browser = await (adapters.browser ?? createNacosBrowser)(e,q,cred,adapters); spec.push(...browser.spec); }
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows){const final=spec.find(x=>x.tool==='finalize_report');spec.push({...final,tool:'refresh_report',description:'参数与finalize_report相同。仅当当前口径变更或取数时点超窗需要重算时使用：预检已有来源recipe及派生依赖，在一个新只读事务里集中刷新完整来源、独立基准、维度和对象范围，再重做草稿并核验。不能执行保存SQL；旧数据无recipe或含临时in_set须先补齐。历史快照差异本身不要求重算。返回新文件供原问题审阅，不自动发群。'});}
-  if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows)spec.push({tool:'inspect_report',args:{fileId:'本任务已登记的report-ID',section:'可选summary/columns/sources/checks/scope/rows，默认summary',offset:'可选非负整数',limit:'元信息1至4；rows为正整数按输出字节分页',columns:['rows可选实际表头']},description:'只读查看与某份已登记报表和核验记录；XLSX用summary查看数据页范围与核验结果，CSV可查看实际表头、完整公式、来源、预览、主键范围对照及全文件逐行重算校验；不查数据库，不执行路径，不用另一个数据集冒充该文件。默认摘要，长文本用section分页；逐行审阅显式section=rows、offset/limit并沿nextOffset读完，返回实际文件行号/键/单元格，不再把summary前三行当全部。新文件审阅优先使用，不重新compose或让用户上传已有CSV。'});
+  if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows)spec.push({tool:'inspect_report',args:{fileId:'本任务已登记的report-ID',attachmentId:'已交付报表附件 ID，与 fileId 二选一；只读其历史取数与核验链',section:'fileId可选summary/columns/sources/checks/scope/rows；attachmentId只支持缺省或sources',offset:'可选非负整数',limit:'元信息1至4；rows为正整数按输出字节分页',columns:['rows可选实际表头']},description:'补查已交付、改名或另存报表，先用 attachmentId 查历史取数范围及独立核验，不因CSV不含查询条件就重查或要求用户重传。可按nextOffset沿来源分页。只读查看与某份已登记报表和核验记录；XLSX用summary查看数据页范围与核验结果，CSV可查看实际表头、完整公式、来源、预览、主键范围对照及全文件逐行重算校验；不查数据库，不执行路径，不用另一个数据集冒充该文件。默认摘要，长文本用section分页；逐行审阅显式section=rows、offset/limit并沿nextOffset读完，返回实际文件行号/键/单元格，不再把summary前三行当全部。新文件审阅优先使用，不重新compose或让用户上传已有CSV。'});
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.readTaskInput&&(adapters.hasTaskSheetInputs||adapters.reportJob?.attachments?.some(x=>['authorized-native-cloud-sheet','delivered-report'].includes(x.source?.kind))))spec.push({tool:'import_task_input',args:{attachmentId:'current task attachment ID',columns:[{index:0,as:'original_identifier',type:'string',normalization:'none'}],rowKey:'input_row'},description:'把本任务已登记的完整原生表格或已交付CSV输入按实际0-based列索引转为持久数据集，无新查询。原生表格不猜表头；CSV有已核验表头，索引从首列0开始且不把表头当数据行，单元格保留字符串和行序，不自动把空串转null、去重或转数字。CSV只支持normalization=none；原生表格仍支持type=string和明确integer_decimal整数值匹配，不改变旧配方。保留原始来源/完整范围与转换配方；未知参数报错。用collect_dataset_values完整建立in_set，再在当前已授权库补查缺少字段；append_report_columns可保留原文件全部单元格并关联新增列。输入不是SQL或独立金额基准。'});
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.readTaskInput&&adapters.reportJob?.attachments?.some(a=>a.source?.kind==='delivered-report'&&revisableReportFormat(a.source.report)))spec.push({
    tool:'revise_report_file',
@@ -413,7 +413,17 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
         if(tool==='sample_dataset')return datasets.sample(args);
         if(tool==='relate_dataset')return datasets.relate(args);
         if(tool==='enrich_dataset')return datasets.enrich(args);
-        if(tool==='inspect_report'){await adapters.authorize?.();return inspectReport(adapters.dataDir,reportView,args);}
+        if(tool==='inspect_report'){
+          await adapters.authorize?.();
+          if(args.attachmentId!==undefined){
+            if(args.fileId!==undefined||args.columns!==undefined||(args.section!==undefined&&args.section!=='sources'))throw new ReportInputError('来源追溯只支持 attachmentId、sources 和分页参数');
+            if(!adapters.readReportLineage||!adapters.reportJob?.attachments?.some(a=>a.id===args.attachmentId&&a.source?.kind==='delivered-report'))throw new ReportInputError('报表来源未绑定当前已交付附件');
+            const lineage=await adapters.readReportLineage(args.attachmentId,{offset:args.offset,limit:args.limit});
+            await adapters.authorize?.();
+            return lineage;
+          }
+          return inspectReport(adapters.dataDir,reportView,args);
+        }
         if(tool==='summarize_dataset')return datasets.summarize(args);
         if(tool==='transform_dataset')return datasets.transform(args);
         if(tool==='inspect_dataset')return datasets.inspect(args);

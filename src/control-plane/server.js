@@ -695,6 +695,13 @@ async function route(context) {
     const job = await store.getJob(decodeURIComponent(attachmentMatch[1]));
     const attachment = job?.attachments.find((item) => item.id === decodeURIComponent(attachmentMatch[2]));
     if (!attachment) return json(response, 404, { ok: false, error: 'Attachment not found' });
+    if(url.searchParams.get('view')==='report-lineage'){
+      if(attachment.source?.kind!=='delivered-report')return json(response,404,{ok:false,error:'报表来源未绑定当前附件'});
+      const offset=Number(url.searchParams.get('offset')??0),limit=Number(url.searchParams.get('limit')??4);
+      const {boundReportLineage}=await import('../shared/report-followup.js');
+      const lineage=await boundReportLineage(store,job,attachment,config.dataDir,{offset,limit});
+      return json(response,200,lineage);
+    }
     const inputPath=attachment.source?.kind==='delivered-report'
       ? (await (await import('../shared/report-followup.js')).boundReportInput(store,job,attachment,config.dataDir)).file : attachment.path;
     const info = await stat(inputPath);
