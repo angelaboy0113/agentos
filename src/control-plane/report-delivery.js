@@ -1,6 +1,6 @@
 import{deliveryHeld,deliveryFailure,deliveryFingerprint}from'../shared/delivery-retry.js';
 import {inspectReport} from '../shared/report-inspection.js';
-import {FEISHU_FILE_PART_BYTES,prepareReportAttachment,prepareReportParts,reportDisplayStem} from '../shared/report-parts.js';
+import {FEISHU_FILE_PART_BYTES,prepareReportAttachment,prepareReportParts,explicitReportStem,reportDisplayStem,verifiedReportStem} from '../shared/report-parts.js';
 import {hashFile} from '../shared/file-digest.js';
 import {stateView,questionStateView} from '../shared/state-view.js';
 import {privateRecipient} from './private-cards.js';
@@ -51,8 +51,10 @@ export class ReportDelivery {
     const previous=state.reportDeliveries[key];
     if(previous&&(previous.displayStem&&!previous.superseded||retained.some(([k])=>k===key)))continue;
     const stem=reportDisplayStem(latest,current.originalQuestion??currentUserQuestion(current),first.item.title);
-    const displayStem=separate&&selectedItems.length>1?stem+' - '+(selectedItems.findIndex(item=>matches(item,first))+1):stem;
-    state.reportDeliveries[key]={...first,...(items.length>1?{items}:{}),displayStem,
+    const suffix=separate&&selectedItems.length>1?' - '+(selectedItems.findIndex(item=>matches(item,first))+1):'';
+    const displayStem=stem+suffix;
+    const resolveTitle=items.length===1&&!explicitReportStem(latest);
+    state.reportDeliveries[key]={...first,...(items.length>1?{items}:{}),displayStem,...(resolveTitle?{resolveTitle:true,nameSuffix:suffix}:{}),
      questionId:job.questionId,questionGeneration:q?.generation,partialDelivery:current.result?.outcome==='partial',
      destination:{messageId,privateRecipient:privateRecipient(state,current),profile:q?.profile??current.originProfile??current.agentProfile,replyInThread:q?.replyInThread??current.originReplyInThread??false},createdAt:new Date().toISOString()};
    }
@@ -102,10 +104,22 @@ export class ReportDelivery {
    const files=[];
    for(const {sourceJobId,item} of components){
     const {file,receipt}=await reportFile(this.context.config.dataDir,sourceJobId,item,{includeContent:false,includeReceipt:true});
-    const title=item.title??receipt.file?.title;
-    files.push({file,bytes:item.bytes,sha256:item.sha256,name:title?reportDisplayStem('', '',title):null});
+    const title=receipt.file?.title??item.title;
+    files.push({file,bytes:item.bytes,sha256:item.sha256,name:verifiedReportStem(title)||null});
    }
-   const cloud=entry.displayStem&&typeof this.context.feishu.uploadReportLink==='function';
+   if(entry.resolveTitle){
+    const named=await this.context.store.transact(state=>{
+     const current=state.reportDeliveries?.[key];
+     if(!current||current.superseded||!deliveryEligible(state,entry)||deliveryFingerprint('reportDeliveries',current)!==deliveryFingerprint('reportDeliveries',entry))return null;
+     if(files[0].name&&!current.messageId&&!current.parts?.length&&!current.failures&&!current.cloudUpload)
+      current.displayStem=files[0].name+(current.nameSuffix??'');
+     delete current.resolveTitle;delete current.nameSuffix;
+     return current.displayStem;
+    });
+    if(!named)return;
+    entry={...entry,displayStem:named};
+   }
+   const cloud=Boolean(entry.displayStem&&typeof this.context.feishu.uploadReportLink==='function');
    const stagedDownload=cloud?entry.cloudUpload?.part:null;
    const prepared=stagedDownload
     ?{parts:[stagedDownload],close:async()=>{}}
@@ -123,9 +137,23 @@ export class ReportDelivery {
      if(part.file&&await hashFile(part.file)!==part.sha256)throw new Error('投递分卷摘要不符');
      const identity=prepared.parts.length===1?key:key+':'+index+':'+part.sha256;
      const options={...entry.destination,privateRecipient:recipient,idempotencyKey:'aos-report-'+createHash('sha256').update(identity).digest('hex').slice(0,32)};
-     const result=cloud&&part.bytes>FEISHU_FILE_PART_BYTES
-      ?await this.deliverDownload(key,entry,current,part,options)
-      :await this.context.feishu.replyFile(options.messageId,part.file,options);
+     let result;
+     if(cloud&&(part.bytes>FEISHU_FILE_PART_BYTES||current.reportDeliveries[key].attachmentSizeRejected)){
+      result=await this.deliverDownload(key,entry,current,part,options);
+     }else{
+      try{result=await this.context.feishu.replyFile(options.messageId,part.file,options);}
+      catch(error){
+       if(!cloud||!(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'||error.status===413))throw error;
+       const fallback=await this.context.store.transact(state=>{
+        const saved=state.reportDeliveries?.[key];
+        if(!saved||saved.superseded||saved.messageId||!deliveryEligible(state,entry)
+         ||deliveryFingerprint('reportDeliveries',saved)!==deliveryFingerprint('reportDeliveries',entry))return false;
+        saved.attachmentSizeRejected=true;return true;
+       });
+       if(!fallback)return;
+       result=await this.deliverDownload(key,entry,current,part,options);
+      }
+     }
      const id=messageIdOf(result);if(!id)throw new Error('没有文件消息编号');ids.push(id);
      await this.context.store.transact(state=>{const e=state.reportDeliveries[key];e.parts??=[];e.parts[index]={name:part.name,sha256:part.sha256,bytes:part.bytes,messageId:id,deliveredAt:new Date().toISOString()};});
     }
@@ -157,7 +185,7 @@ export class ReportDelivery {
   }
   const url=await feishu.shareReportLink(checkpoint.upload,part,{...options,audience,checkCurrent});
   await checkCurrent();
-  return feishu.replyReportLink(options.messageId,'完整文件「'+part.name+'」已核验，可在飞书云空间下载。\n'+url,options);
+  return feishu.replyReportLink(options.messageId,'完整文件「'+part.name+'」已核验，可在飞书云空间下载。\n'+url,{...options,idempotencyKey:options.idempotencyKey+'-link'});
  }
  async close(){this.closed=true;await Promise.allSettled([...this.workers.values()]);}
 }

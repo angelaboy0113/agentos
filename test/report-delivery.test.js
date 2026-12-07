@@ -109,3 +109,43 @@ test('explicitly separate files require an affirmative current request',async()=
   await svc.enqueue(job);assert.equal(Object.keys(state.reportDeliveries).length,expected,text);await svc.close();
  }
 });
+
+test('a definite attachment size rejection switches to the same named verified file link and persists the route',async t=>{
+ const {writeFile,mkdir}=await import('node:fs/promises');
+ const {createHash}=await import('node:crypto');
+ const root=await mkdtemp(path.join(os.tmpdir(),'agentos-report-link-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const job={id:'JOB-link',questionId:'q',status:'completed',currentQuestion:'这个文件名能不能改一下，是南区事业部12月。',result:{outcome:'ready'}};
+ const dir=path.join(root,'exports',job.id);await mkdir(dir,{recursive:true});
+ const id='report-00000000-0000-4000-8000-000000000001',filename=id+'.csv';
+ const digest=value=>createHash('sha256').update(value).digest('hex');
+ const bytes=Buffer.from('"编号"\r\n"1"\r\n');
+ const item={id,filename,bytes:bytes.length,sha256:digest(bytes),rowCount:1,complete:true,questionGeneration:1};
+ const body=JSON.stringify({version:1,status:'verified',file:{...item,title:'南区事业部12月新增订单明细.csv'},coverage:{rowCount:1}});
+ item.verificationHash=digest(body);job.reportFiles=[item];
+ await writeFile(path.join(dir,filename),bytes);
+ await writeFile(path.join(dir,id+'.verification.json'),body);
+ const state={jobs:[job],questions:{q:{messageId:'root',profile:'bot',chatId:'oc_group',generation:1,replyInThread:true}}};
+ const calls=[],store={read:async()=>structuredClone(state),transact:async fn=>fn(state)};
+ let failLink=true,attachmentError=Error('timed out');
+ const feishu={
+  replyFile:async(_root,file,opts)=>{calls.push(['attachment',path.basename(file),opts.idempotencyKey]);throw attachmentError;},
+  reportCloudAudience:async()=>({type:'openchat',id:'oc_group'}),
+  uploadReportLink:async part=>{calls.push(['upload',part.name,part.sha256]);return {token:'test'};},
+  shareReportLink:async(_upload,_part,opts)=>{await opts.checkCurrent();return 'https://example.invalid/file';},
+  replyReportLink:async(_root,text,opts)=>{calls.push(['link',text,opts.idempotencyKey]);if(failLink)throw Error('offline');return {data:{message_id:'link-message'}};}
+ };
+ const context={store,config:{dataDir:root},feishu};
+ const first=new ReportDelivery(context);
+ await first.enqueue(job);
+ const entry=Object.values(state.reportDeliveries)[0],name='南区事业部12月新增订单明细.csv';
+ assert.equal(calls.length,1);assert.equal(calls[0][1],name);assert(!entry.attachmentSizeRejected);
+ attachmentError=Object.assign(Error('payload too large'),{code:'DELIVERY_ATTACHMENT_TOO_LARGE'});
+ entry.retryAt=0;await first.retry();await first.close();
+ assert.deepEqual(calls.map(x=>x[0]),['attachment','attachment','upload','link']);assert(entry.attachmentSizeRejected);
+ assert.equal(calls[2][1],name);assert.equal(calls[2][2],item.sha256);
+ failLink=false;entry.retryAt=0;
+ const restarted=new ReportDelivery(context);await restarted.retry();await restarted.close();
+ assert.deepEqual(calls.map(x=>x[0]),['attachment','attachment','upload','link','link']);
+ assert.equal(calls[3][2],calls[4][2]);assert.notEqual(calls[1][2],calls[3][2]);
+ assert.equal(entry.messageId,'link-message');assert.equal(entry.parts[0].name,name);
+});

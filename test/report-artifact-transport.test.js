@@ -116,3 +116,13 @@ test('CSV and an existing workbook keep exact multiline text, number types and f
   assert.deepEqual(right.getCell('B2').value,{formula:'A2*2',result:8});
  }finally{await prepared.close();}
 });
+
+test('report titles remain business filenames for conversational rename, image and office exports',()=>{
+ assert.equal(reportDisplayStem('这个文件名能不能改一下，我统计的不是新疆大区12月了，是南区事业部12月。','导出新疆大区12月订单','南区事业部2026年12月新增订单明细_按提交日期.csv'),'南区事业部2026年12月新增订单明细_按提交日期');
+ assert.equal(reportDisplayStem('能不能改一下？','','门店筛选原型.png'),'门店筛选原型');
+ assert.equal(reportDisplayStem('文件名叫「交互流程截屏.png」','','通用原型.png'),'交互流程截屏');
+ assert.equal(reportDisplayStem('文件名是旧版表格，文件名改为「新版报表.xlsx」','','原始业务清单.xlsx'),'新版报表');
+ assert.equal(reportDisplayStem('帮我改一下文件名能不能换掉','','活动明细.xlsx'),'活动明细');
+ assert.equal(reportDisplayStem('参考「旧版.csv」，请新增一列','','门店新清单.csv'),'门店新清单');
+ assert(Buffer.byteLength(reportDisplayStem('','', '报📊'.repeat(100)+'.csv'))<=220);
+});

@@ -101,6 +101,12 @@ export class LarkCliFeishuClient {
       return await runLarkCli(['im',options.privateRecipient?'+messages-send':'+messages-reply','--as','bot',...(options.privateRecipient?['--user-id',options.privateRecipient]:['--message-id',messageId]),'--file',path.relative(this.cwd,staged),
         ...(!options.privateRecipient&&options.replyInThread?['--reply-in-thread']:[]),'--idempotency-key',larkIdempotencyKey(options.idempotencyKey),'--json'],
         {cwd:this.cwd,cliEntry:this.cliEntry,profile:options.profile,timeoutMs:30000+Math.ceil((await stat(staged)).size/64000)*1000});
+    } catch(error) {
+      // Only a definite size rejection is safe to reroute. A timeout may
+      // have sent the original attachment successfully.
+      if (error.status===413||/HTTP (?:status )?413\b|"status(?:_code)?":\s*413\b|(?:file|attachment) size (?:exceeds?|is above|is too large|should be (?:less|smaller) than)|(?:file|attachment) (?:is )?too large|(?:文件|附件)(?:大小|体积)?(?:超过|超出|过大|不能超过|不得超过)/i.test(error.message))
+        error.code='DELIVERY_ATTACHMENT_TOO_LARGE';
+      throw error;
     } finally {
       await rm(staging,{recursive:true,force:true});
     }

@@ -9,21 +9,43 @@ import {reportCsvRecord} from './report-revision.js';
 // never a maximum report size. Leave room for the multipart envelope.
 export const FEISHU_FILE_PART_BYTES=29_000_000;
 
-// Use only text from the current user request (or a verified document title).
-// The result is a display basename, never an artifact identifier or path.
+const extension=/\.(?:csv|tsv|xlsx|xls|docx|doc|pdf|zip|html?|pptx|ppt|png|jpe?g|webp|gif|svg|txt|md|json)$/i;
+
+function displayText(value){
+ const cleaned=String(value??'').normalize('NFC').replace(/https?:\/\/\S+|!\[[^\]]*\]\([^)]*\)|report-[\da-f-]{36}/gi,'')
+  .replace(/[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,' ').replace(/^[.\s]+|[.\s]+$/g,'')
+  .replace(/\s+/g,' ').trim();
+ if(!cleaned||/^(?:能不能|可不可以|是否|怎么|如何|改一下|修改一下|改个名|换个名|重命名|另存一下|same file\b)/i.test(cleaned))return '';
+ const chars=[...cleaned].slice(0,65);
+ while(Buffer.byteLength(chars.join(''))>220)chars.pop();
+ return chars.join('').replace(/[.\s]+$/g,'');
+}
+
+export function explicitReportStem(question){
+ const text=String(question??'').replace(/<at\b[^>]*>.*?<\/at>/gi,' ');
+ const matches=[...text.matchAll(/(?:文件名(?:称)?\s*(?:就叫|命名为|叫|设为|改成|改为|为|是|[:：])|命名为|命名成|另存为|rename\s+(?:it|the file)\s+to|(?:file\s*name|filename)\s*[:=])\s*[:：]?\s*[「『“"《`']?([^」』”"》`'，,。；;！!？?\n]{2,150})/gi)];
+ const name=matches.at(-1)?.[1];
+ const quoted=text.match(/(?:改成|改为|叫|保存为|命名为|文件叫|save as)\s*[「『“"《`']([^」』”"》`'\n]+)[」』”"》`']/i)?.[1];
+ const selected=name??(extension.test(quoted??'')?quoted:'');
+ return displayText(selected.trim().replace(extension,''));
+}
+
+// A verified label describes the actual deliverable. An affirmative filename
+// in the current turn is the only user text that overrides that label.
+export const verifiedReportStem=title=>displayText(String(title??'').trim().replace(extension,''));
+
 export function reportDisplayStem(question, originalQuestion, title){
- function clean(value){
-  return [...String(value??'').normalize('NFC').replace(/https?:\/\/\S+|!\[[^\]]*\]\([^)]*\)|report-[\da-f-]{36}/gi,'')
-   .replace(/[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,' ').replace(/^[.\s]+|[.\s]+$/g,'')
-   .replace(/\s+/g,' ').trim()].slice(0,65).join('').trim();
- }
+ const explicit=explicitReportStem(question);
+ if(explicit)return explicit;
+ const verified=verifiedReportStem(title);
+ if(verified)return verified;
  function topic(value){
   const text=String(value??'').replace(/<at\b[^>]*>.*?<\/at>/gi,' ').replace(/^@[^\n，,]+助手\s*/,'').trim();
-  const explicitlyNamed=text.match(/(?:文件名(?:称)?(?:叫|为|是|设为|改成|改为)?|命名为|命名成|另存为)\s*[:：]?\s*[「『“"《`']?([^」』”"》`'，,。；;\n]{2,100})/i)?.[1];
-  const withExtension=text.match(/[「『“"《`']([^」』”"》`'\n]+\.(?:csv|xlsx|docx|pdf|zip|html|pptx))[」』”"》`']/i)?.[1];
-  if(explicitlyNamed||withExtension)return clean((explicitlyNamed??withExtension).replace(/\.(?:csv|xlsx|docx|pdf|zip|html|pptx)\s*$/i,''));
+  const named=explicitReportStem(text);
+  if(named)return named;
+  if(/文件名(?:称)?(?:能不能|可不可以|能否|怎么|如何|改一下|改一改)/.test(text))return '';
   const part=text.split(/[，,。；;？?\n]/).find(x=>/(?:导出|生成|输出|整理|追加|补充|新增|加上).{2,}/.test(x));
-  const subject=clean(part?.replace(/^.*?(?:导出|生成|输出|整理)(?:出|一下|一份|一个|一张)?\s*/,'')
+  const subject=displayText(part?.replace(/^.*?(?:导出|生成|输出|整理)(?:出|一下|一份|一个|一张)?\s*/,'')
    .replace(/^(?:一份|一个|一张|全量|完整的|当前的)\s*/,'')
    .replace(/(?:[，, ]*(?:给我|发给我|发我|就行|即可|格式为.*|用(?:Excel|CSV|XLSX)).*)$/i,''));
   if(/^.{2,}$/.test(subject)&&!/(?:密码|口令|凭据|token|secret)/i.test(subject))return subject;
@@ -31,8 +53,8 @@ export function reportDisplayStem(question, originalQuestion, title){
  }
  const latest=topic(question);
  const previous=originalQuestion===question?'':topic(originalQuestion);
- if(/^(?:追加|补充|新增|加上)/.test(latest)&&previous)return clean(previous+' - '+latest);
- return latest||clean(title)||previous||'业务导出清单';
+ if(/^(?:追加|补充|新增|加上)/.test(latest)&&previous)return displayText(previous+' - '+latest);
+ return latest||previous||'业务导出清单';
 }
 
 export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_PART_BYTES,allowDownload=false}={}){
