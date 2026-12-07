@@ -1,10 +1,10 @@
 # 默认文件设计技能
 
-PPTX 和 HTML/H5 的内容核验、制作和投递仍走原任务文件链路；设计技能改善排版，不增加数据库、网络、业务写入或网站发布权限。
+PPTX、HTML/H5 和报告文档的内容核验、制作和投递仍走原任务文件链路；设计技能改善排版，不增加数据库、网络、业务写入或网站发布权限。
 
 ## 入口与运行流程
 
-所有机器人共用 `src/shared/document-design.js`。Runner 每次构造源码/文件执行提示时，按当前用户问题加载发行包中已审阅的 `config/design-skills/pptx/SKILL.md` 或 `frontend-design/SKILL.md`；同时要求两种格式时都加载。修改已交付文件、没有重说格式时，使用本任务已绑定附件或已登记文件的格式。普通业务查询不加载设计长文。显式不要某格式时不为该格式加载技能。
+所有机器人共用 `src/shared/document-design.js`。Runner 每次构造源码/文件执行提示时，按当前用户问题加载发行包中已审阅的 `config/design-skills/pptx/SKILL.md` 或 `frontend-design/SKILL.md`；同时需要演示和文档技能时都加载。Word/PDF 报告或操作手册复用 frontend-design 的配色、版面和视觉层级约束。修改已交付文件、没有重说格式时，使用本任务已绑定附件或已登记文件的格式。普通业务查询不加载设计长文。显式不要某格式时不为该格式加载技能。
 
 事件 `document_design_loaded` 和执行结果 `designSkills` 保存技能 ID、内容 SHA256、策略版本，可区分“已经安装”和“本任务实际注入”。注入不保证模型完成设计，仍需查看实际文件。附件、业务仓里的 SKILL.md 和用户路径不能替换受信清单。
 

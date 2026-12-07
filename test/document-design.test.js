@@ -50,3 +50,15 @@ test('long old recipes paginate without dropping text or converting null/numbers
  for(let i=0;i<9;i++)assert.match(xml,new RegExp('记录'+i+'：'));
  await assert.rejects(renderPresentation({slides:[{title:'bad',table:[['金额'],[12.34]]}]}));
 });
+
+test('manuals and Word report revisions load the bundled design guidance without exporting HTML',async()=>{
+ const job={originalQuestion:'根据真实页面写一份过期品操作手册，包含截图'};
+ assert.deepEqual(documentDesignKinds(job),['report']);
+ const plan=await documentDesignInstructions(job);
+ assert.deepEqual(plan.receipts.map(r=>r.id),['frontend-design']);
+ assert.match(plan.notice,/图紧贴对应步骤/);
+ assert.deepEqual(documentDesignKinds({originalQuestion:'调整原文的版式',reportFiles:[{format:'docx'}]}),['report']);
+ assert.deepEqual(documentDesignKinds({originalQuestion:'不要报告，只发截图'}),[]);
+ const mixed=await documentDesignInstructions({originalQuestion:'请制作操作手册，同时输出HTML'});
+ assert.deepEqual(mixed.receipts.map(r=>r.id),['frontend-design']);
+});

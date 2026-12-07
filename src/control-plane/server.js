@@ -1,3 +1,4 @@
+import {reportScreenshotMode,saveReportFigure} from '../shared/report-figures.js';
 import {readFile} from 'node:fs/promises';
 import { BotReadPilot, validateBotReadPilot } from './bot-read-pilot.js';
 import { MeetingPilot, loadMeetingPilot, meetingSettingsForAssistants } from './meeting-pilot.js';
@@ -572,7 +573,15 @@ async function route(context) {
       delete result.designReference;
     }
     result=await recoverWebsiteToolLogin(context,job,e,result);
-    if(body.tool==='read_cloud_sheet')result=await registerCloudSheetInput(store,config.dataDir,job,e,result);if(body.tool==='read_cloud_document')result=await registerCloudDocumentInput(store,config.dataDir,job,e,result);if(body.tool==='browser_screenshot'&&result.screenshot)Object.assign(result.screenshot,await context.websiteEvidence.capture(job,result.screenshot));result.screenshotDeliveries=await context.websiteEvidence.status(job);return json(response,200,{result});
+    if(body.tool==='read_cloud_sheet')result=await registerCloudSheetInput(store,config.dataDir,job,e,result);if(body.tool==='read_cloud_document')result=await registerCloudDocumentInput(store,config.dataDir,job,e,result);if(body.tool==='browser_screenshot'&&result.screenshot){
+      if(reportScreenshotMode(job)){
+        const current=await store.getJob(job.id);
+        if(current?.status!=='running'||current.lease?.id!==job.lease.id)throw new Error('Report screenshot lease changed');
+        Object.assign(result.screenshot,await saveReportFigure(config.dataDir,job,result.screenshot));
+        result.note='真实截图已保存为本任务的报告图，使用 screenshot.referenceId 在对应正文位置嵌入。';
+      }else Object.assign(result.screenshot,await context.websiteEvidence.capture(job,result.screenshot));
+    }
+    result.screenshotDeliveries=await context.websiteEvidence.status(job);return json(response,200,{result});
   }
   const eventMatch = url.pathname.match(/^\/api\/v1\/jobs\/([^/]+)\/events$/);
   if (request.method === 'POST' && eventMatch) {

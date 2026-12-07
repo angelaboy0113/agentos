@@ -1,3 +1,5 @@
+import {renderWordReport,resolveReportImageLinks} from './word-report.js';
+import {readReportFigure} from './report-figures.js';
 import {producePrdPrototype} from './prd-prototype.js';
 import {htmlImageRequested,creativeImageRequested,generateNativeImage} from './image-generation.js';
 import {currentUserQuestion} from './user-request-scope.js';
@@ -23,7 +25,8 @@ async function visual(html,format){
  const browser=await chromium.launch({headless:true});
  try{const ctx=await browser.newContext({javaScriptEnabled:false,acceptDownloads:false,viewport:{width:1280,height:900}});await ctx.route('**/*',r=>r.abort());const p=await ctx.newPage();await p.setContent(html,{waitUntil:'load'});const content=await p.locator('body').innerText();if(!content.trim())fail('实际渲染内容为空');const overflow=await p.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth);if(overflow)fail('文档横向溢出，需调整布局后再生成');if(format==='check')return {visible:true,overflow:false};return format==='pdf'?await p.pdf({format:'A4',printBackground:true,margin:{top:'16mm',bottom:'16mm',left:'12mm',right:'12mm'}}):await p.screenshot({fullPage:true,type:'png'});}finally{await browser.close();}
 }
-async function encode(format,content){
+async function encode(format,content,context){
+ if(context&&['html','pdf'].includes(format))content=await resolveReportImageLinks(text(content),context.dataDir,context.job);
  if(format==='html'){const html=offlineHtml(content);await visual(html,'check');return Buffer.from(html);}
  if(['pdf','png'].includes(format))return visual(offlineHtml(content),format);
  if(['txt','md'].includes(format))return Buffer.from(text(content));
@@ -33,7 +36,10 @@ async function encode(format,content){
  const spec=parse(content);
  if(format==='zip'){if(!Array.isArray(spec.entries)||!spec.entries.length)fail('ZIP需要entries');const {default:JSZip}=await import('jszip');const zip=new JSZip(),seen=new Set();for(const e of spec.entries){if(!/^[\w\u3400-\u9fff .-]+\.(?:txt|md|csv|json|html|svg)$/.test(e.name)||seen.has(e.name))fail('ZIP条目名称无效或重复');seen.add(e.name);zip.file(e.name,await encode(e.name.split('.').at(-1),text(e.content)));}return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});}
  if(format==='xlsx'){if(!Array.isArray(spec.sheets)||!spec.sheets.length)fail('XLSX需要sheets');const {default:ExcelJS}=await import('exceljs');const wb=new ExcelJS.Workbook();for(const sheet of spec.sheets){const ws=wb.addWorksheet(text(sheet.name));if(!Array.isArray(sheet.rows))fail('工作表缺少rows');for(const row of sheet.rows){if(!Array.isArray(row)||row.some(v=>v!==null&&typeof v!=='string'))fail('工作簿原始单元格必须为字符串或null，避免金额和长编号损失');ws.addRow(row);}ws.views=[{state:'frozen',ySplit:1}];}return Buffer.from(await wb.xlsx.writeBuffer());}
- if(format==='docx'){if(!Array.isArray(spec.sections)||!spec.sections.length)fail('DOCX需要sections');const {Document,Packer,Paragraph,Table,TableRow,TableCell}=await import('docx');const children=[];for(const section of spec.sections){children.push(new Paragraph({text:text(section.title),heading:'Heading1'}));for(const p of section.paragraphs??[])children.push(new Paragraph(text(p)));for(const table of section.tables??[]){children.push(new Table({rows:table.map(row=>new TableRow({children:row.map(v=>new TableCell({children:[new Paragraph(text(v))]}))}))}));}}return Packer.toBuffer(new Document({sections:[{children}]}));}
+ if(format==='docx')return renderWordReport(spec,id=>{
+  if(!context)fail('报告截图缺少当前任务范围');
+  return readReportFigure(context.dataDir,context.job,id);
+ });
  if(format==='pptx'){const {renderPresentation}=await import('./presentation-renderer.js');return renderPresentation(spec);}
  fail('未安装该格式渲染器；不能伪造扩展名或擅自替换用户要求');
 }
@@ -126,7 +132,7 @@ export async function createDocuments(dataDir,job,requests,options={}){
   files.push(await createVerifiedCsvArtifact(dataDir,directory,job,originalRequest));
   continue;
  }
- let request=await resolveDocumentRequest(dataDir,job,originalRequest);if(!documentFormats.includes(request.format))fail('不支持的格式；需安装并验证对应渲染器');text(request.title);text(request.purpose);const image=request.format==='png'?(job.prd?.auto?await producePrdPrototype(dataDir,job,request.content,options):!htmlImageRequested(job)?await generateNativeImage(dataDir,job,request.content,options):null):null;const native=!image&&typeof request.content==='object'?await encodeNative(dataDir,job,request):null;if(native)request=native.request;if(image)request={...request,imageGeneration:image.provenance};const bytes=image?.bytes??native?.bytes??await encode(request.format,text(request.content)),audit=await inspectDocumentBytes(request.format,bytes);if(request.format==='png')audit.generation=image?.provenance.provider??'explicit-html-screenshot';
+ let request=await resolveDocumentRequest(dataDir,job,originalRequest);if(!documentFormats.includes(request.format))fail('不支持的格式；需安装并验证对应渲染器');text(request.title);text(request.purpose);const image=request.format==='png'?(job.prd?.auto?await producePrdPrototype(dataDir,job,request.content,options):!htmlImageRequested(job)?await generateNativeImage(dataDir,job,request.content,options):null):null;const native=!image&&typeof request.content==='object'?await encodeNative(dataDir,job,request):null;if(native)request=native.request;if(image)request={...request,imageGeneration:image.provenance};const bytes=image?.bytes??native?.bytes??await encode(request.format,text(request.content),{dataDir,job}),audit=await inspectDocumentBytes(request.format,bytes);if(request.format==='png')audit.generation=image?.provenance.provider??'explicit-html-screenshot';
  const {officePreview}=await import('./office-preview.js');const preview=await officePreview(bytes,request.format,directory);if(preview)audit.preview=preview;
  if(request.worksheetAudit){
   if(!native)await verifyWorkbookCells(bytes,parse(request.content).sheets);

@@ -34,6 +34,7 @@ required.unshift('src/shared/interface-document.js','scripts/render-interface-do
 required.unshift('src/control-plane/admin-metrics.js','test/admin-metrics.test.js');
 required.unshift('src/shared/delivery-retry.js','src/control-plane/delivery-maintenance.js','test/delivery-retry.test.js','docs/delivery-maintenance.md');
 required.unshift('src/shared/website-document-diagnostics.js','test/website-document-diagnostics.test.js','src/shared/connected-read-scope.js','scripts/prepare-connected-read-scope.mjs','test/connected-read-scope.test.js','config/connected-read-policy.example.json','docs/connected-read-scope.md');
+required.unshift('src/shared/report-figures.js','src/shared/word-report.js','test/document-artifacts.test.js');
 required.unshift('src/control-plane/meeting-pilot.js','src/control-plane/meeting-transport.js','src/control-plane/meeting-minutes-layout.js','test/meeting-pilot.test.js','docs/meeting-pilot.md','config/meeting-pilot.example.json');
 required.unshift('src/control-plane/sequence-document.js','test/sequence-document.test.js');
 required.unshift('src/control-plane/remote-login-qr.js','test/remote-login-qr.test.js','docs/remote-login-qr.md','config/remote-login-qr.example.json');

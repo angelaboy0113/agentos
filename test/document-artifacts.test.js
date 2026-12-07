@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile,writeFile,symlink,mkdir} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,writeFile,symlink,mkdir,realpath} from 'node:fs/promises';
 import os from 'node:os';import path from 'node:path';
 import JSZip from 'jszip';import ExcelJS from 'exceljs';
 import {createDocuments,documentInputText,documentFormats} from '../src/shared/document-artifacts.js';
@@ -143,4 +143,41 @@ test('multi-sheet followup reuses a hash-bound delivered CSV attachment and reje
  const dir=await mkdtemp(path.join(os.tmpdir(),'aos-sheet-followup-'));t.after(()=>rm(dir,{recursive:true,force:true}));const f=await verifiedSheetFixture(dir,job,[{id:'old-order',amount:'2.00'}]);
  const input={id:'delivered-input',source:{kind:'delivered-report',projectId:job.projectId,originProfile:job.originProfile,chatId:'chat',sourceEnvironment:'prd',sourceJobId:job.id,sha256:f.sha256,report:f}},follow={...job,id:'JOB-follow-sheets',chatId:'chat',tabularDelivery:true,attachments:[input]},request={format:'xlsx',title:'原表',purpose:'保留原表追加说明',content:JSON.stringify({sheets:[{name:'原数据',sourceReportId:f.id},{name:'说明',role:'notes',evidence:'原字段说明',rows:[['金额','原币种原值']]}]})};
  const [out]=await createDocuments(dir,follow,[request]);assert.ok(await reportFile(dir,follow.id,out));await assert.rejects(createDocuments(dir,{...follow,sourceEnvironment:'sit'},[request]));await assert.rejects(createDocuments(dir,{...follow,originProfile:'another-bot'},[request]));
+});
+
+test('report screenshots stay in the requested section, with task and integrity checks',async t=>{
+ const {createHash}=await import('node:crypto');
+ const {saveReportFigure,reportScreenshotMode}=await import('../src/shared/report-figures.js');
+ const dir=await realpath(await mkdtemp(path.join(os.tmpdir(),'aos-report-figure-')));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const active={...job,originalQuestion:'整理一份操作手册，包含页面截图和流程图'};
+ const id='15da7e11-fc1a-40e3-af39-ffa04825e47b',name=id+'.png';
+ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j19kAAAAASUVORK5CYII=','base64');
+ const source=path.join(dir,'website-evidence',job.id);
+ await mkdir(source,{recursive:true});await writeFile(path.join(source,name),png);
+ const item={name,bytes:png.length,sha256:createHash('sha256').update(png).digest('hex')};
+ assert.equal(reportScreenshotMode(active),true);
+ assert.equal(reportScreenshotMode({...active,originalQuestion:'发一下这个页面的截图'}),false);
+ assert.equal(reportScreenshotMode({...active,currentQuestion:'另外发一张截图'}),false);
+ assert.equal(reportScreenshotMode({...active,prd:{auto:true}}),false);
+ assert.deepEqual(await saveReportFigure(dir,active,item),{delivery:'document',referenceId:id});
+ const req={...request('docx'),content:JSON.stringify({title:'现场手册',sections:[{title:'查看入口',blocks:[
+  {type:'text',text:'进入列表'},
+  {type:'screenshot',ref:id,caption:'图 1 查看入口'},
+  {type:'flow',caption:'图 2 查询流程',steps:[{label:'确认身份',next:'确认后进入列表'},{label:'查看列表',next:'核对结果'}]},
+  {type:'text',text:'核对结果记录'}
+ ]}]})};
+ const [compiled]=await createDocuments(dir,active,[req]);
+ const {content:bytes}=await reportFile(dir,job.id,compiled);
+ const zip=await JSZip.loadAsync(bytes),xml=await zip.file('word/document.xml').async('string');
+ assert.ok(Object.keys(zip.files).some(n=>/^word\/media\/.+\.png$/.test(n)));
+ assert.ok(xml.indexOf('进入列表')<xml.indexOf('<w:drawing>')&&xml.indexOf('<w:drawing>')<xml.indexOf('核对结果记录'));
+ assert.match(xml,/图 1 查看入口/);
+ assert.match(xml,/↓/);
+ const [html]=await createDocuments(dir,active,[{...request('html'),content:'<p>进入列表</p><img src="report-screenshot:'+id+'" alt="入口">'}]);
+ assert.match((await reportFile(dir,job.id,html)).content.toString(),/data:image\/png;base64/);
+ await assert.rejects(createDocuments(dir,{...active,sourceEnvironment:'uat'},[req]),/任务、系统或环境/);
+ await assert.rejects(createDocuments(dir,{...active,id:'JOB-cross'},[req]),/当前任务/);
+ await writeFile(path.join(source,name),Buffer.alloc(png.length));
+ await assert.rejects(createDocuments(dir,active,[req]),/integrity/);
 });
