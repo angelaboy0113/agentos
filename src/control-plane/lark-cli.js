@@ -5,6 +5,7 @@ import { mkdir, copyFile, readFile, readdir, mkdtemp, rm } from 'node:fs/promise
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import {stat} from 'node:fs/promises';
+import {findReportCloudAudience,uploadReportCloud,shareReportCloud} from './report-cloud-delivery.js';
 import { verifyPublicPrdDraft } from './prd-public-draft.js';
 
 export function resolveLarkCliEntry(explicit = '', executable = process.execPath) {
@@ -103,6 +104,31 @@ export class LarkCliFeishuClient {
     } finally {
       await rm(staging,{recursive:true,force:true});
     }
+  }
+
+  reportCloudAudience(options,chatId) {
+    return findReportCloudAudience(this,options,chatId);
+  }
+
+  reportCloudCli(profile) {
+    return (args,options={})=>runLarkCli([...args,'--as','bot','--json'],{
+      cwd:this.cwd,cliEntry:this.cliEntry,profile,timeoutMs:options.timeoutMs,
+    });
+  }
+
+  async uploadReportLink(part,{profile}) {
+    await mkdir(this.cwd,{recursive:true,mode:0o700});
+    return uploadReportCloud(this.reportCloudCli(profile),this.cwd,part);
+  }
+
+  shareReportLink(upload,part,{profile,audience,checkCurrent}) {
+    return shareReportCloud(this.reportCloudCli(profile),upload,part,audience,checkCurrent);
+  }
+
+  async replyReportLink(messageId,text,options) {
+    if(!options.privateRecipient)return this.reply(messageId,text,options);
+    return this.reportCloudCli(options.profile)(['im','+messages-send','--user-id',options.privateRecipient,
+      '--text',text,'--idempotency-key',larkIdempotencyKey(options.idempotencyKey)]);
   }
 
   async cloudRequest(route,params={},options={}){

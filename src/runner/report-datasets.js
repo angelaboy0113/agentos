@@ -11,8 +11,10 @@ import {queryEvidenceIdentity} from '../shared/query-evidence.js';
 import {buildPeriodDataset,verifyPeriodDataset} from '../shared/period-dataset.js';
 import {datasetDependencies,TaskDatasetStore} from './task-dataset-store.js';
 import {randomBytes,randomUUID,createHash} from 'node:crypto';
-import {mkdir,writeFile,rename,rm,readFile,lstat} from 'node:fs/promises';
+import {mkdir,writeFile,rename,rm,lstat} from 'node:fs/promises';
 import path from 'node:path';
+import {streamReportCsv} from '../shared/report-csv-stream.js';
+import {hashFile} from '../shared/file-digest.js';
 import {reportColumns,validateReportHeaders} from '../shared/report-headers.js';
 
 export class ReportInputError extends Error {constructor(message){super(message);this.code='REPORT_INPUT';}}
@@ -391,26 +393,41 @@ export class ReportDatasets {
   };
   if(args.rowOrder!==undefined&&!['key','source'].includes(args.rowOrder))throw new ReportInputError('rowOrder仅支持key或source，source保留完整来源/显式population的行顺序');
   const orderedKeys=args.rowOrder==='source'?[...keys]:[...keys].sort();
-  const rows=orderedKeys.map(key=>args.columns.map(c=>evaluate(c.value,key)));
-  const csv='\uFEFF'+[headers,...rows].map(row=>row.map(csvCell).join(',')).join('\r\n')+'\r\n';const bytes=Buffer.byteLength(csv);
-  const totals=Object.fromEntries(args.columns.flatMap((c,i)=>['add','subtract','min'].includes(c.value.op)||c.total===true?[[c.label,c.value.op==='field'&&c.value.missing==='empty'&&!rows.some(row=>row[i]!=='')?null:format(rows.reduce((n,row)=>n+(c.value.op==='field'&&c.value.missing==='empty'&&row[i]===''?0n:decimal(row[i])),0n))]]:[]));
-  const datasetRef=`dataset-${randomUUID()}`,composed={rows:rows.map(row=>Object.fromEntries(headers.map((h,i)=>[h,row[i]]))),columns:headers,complete:true,numericColumns:args.columns.filter(c=>c.total===true||['add','subtract','min','divide'].includes(c.value.op)||(c.value.op==='field'&&sources.get(c.value.source).numericColumns?.includes(c.value.column))).map(c=>c.label)};
+  const totalsConfig=args.columns.flatMap((c,i)=>['add','subtract','min'].includes(c.value.op)||c.total===true
+   ?[{label:c.label,index:i,empty:c.value.op==='field'&&c.value.missing==='empty',sum:0n,known:false}]:[]);
+  const datasetRef=`dataset-${randomUUID()}`,composed={rows:[],columns:headers,complete:true,numericColumns:args.columns.filter(c=>c.total===true||['add','subtract','min','divide'].includes(c.value.op)||(c.value.op==='field'&&sources.get(c.value.source).numericColumns?.includes(c.value.column))).map(c=>c.label)};
+  const previewRows=[],previewLimit=this.previewRows;
+  function* rows(){
+   for(const key of orderedKeys){
+    const row=args.columns.map(c=>evaluate(c.value,key));
+    for(const total of totalsConfig){
+     const value=row[total.index];
+     if(total.empty&&value==='')continue;
+     total.sum+=decimal(value);total.known=true;
+    }
+    composed.rows.push(Object.fromEntries(headers.map((h,i)=>[h,row[i]])));
+    if(previewRows.length<previewLimit)previewRows.push(row);
+    yield row;
+   }
+  }
   const snapshotIds=[...new Set([...sources.values()].map(d=>d.snapshotId))].sort(),snapshotId=snapshotIds.length===1?snapshotIds[0]:createHash('sha256').update(JSON.stringify(snapshotIds)).digest('hex');
   const readAt=[...sources.values()].map(d=>d.readAt).filter(Boolean).sort()[0]??new Date().toISOString();
-  const dataHash=datasetHash(composed);
   const id=`report-${randomUUID()}`,filename=id+'.csv';await this.check();await mkdir(this.directory,{recursive:true,mode:0o700});
   const temp=path.join(this.directory,filename+'.tmp'),file=path.join(this.directory,filename);
-  try{await writeFile(temp,csv,{mode:0o600,flag:'wx'});await this.check();await rename(temp,file);await this.check();}
+  let fileDigest;
+  try{fileDigest=await streamReportCsv(headers,rows(),{file:temp,check:()=>this.check()});await this.check();await rename(temp,file);await this.check();}
   catch(error){await rm(temp,{force:true});await rm(file,{force:true});throw error;}
+  const totals=Object.fromEntries(totalsConfig.map(total=>[total.label,total.empty&&!total.known?null:format(total.sum)]));
+  const dataHash=datasetHash(composed),rowCount=orderedKeys.length;
   this.files++;
   composed.readThroughAt=[...sources.values()].map(d=>d.readThroughAt??d.readAt).sort().at(-1);
   composed.authorizedDatasetScopes=this.datasetScopes;
-  composed.reportDraft={...(args.population?{population:args.population}:{}),...(args.rowOrder?{rowOrder:args.rowOrder}:{}),keys:orderedKeys,file:{id,filename,bytes,sha256:createHash('sha256').update(csv).digest('hex'),rowCount:rows.length,complete:true},sources:args.sources,columns:args.columns,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId}))};
+  composed.reportDraft={...(args.population?{population:args.population}:{}),...(args.rowOrder?{rowOrder:args.rowOrder}:{}),keys:orderedKeys,file:{id,filename,...fileDigest,rowCount,complete:true},sources:args.sources,columns:args.columns,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId}))};
   if(this.storage){await this.check();await this.storage.save(datasetRef,composed,snapshotId,readAt);await this.check();}
 
   // Persisted derived datasets can be resumed without repeating SQL or resetting their evidence age.
   this.remember(datasetRef,{...composed,snapshotId,readAt});
-  return {datasetRef,dataHash,readAt,snapshotId,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId})),snapshotConsistency:new Set([...sources.values()].map(d=>d.snapshotId)).size>1?'multiple_read_times':'single_transaction',complete:true,truncated:false,rowCount:rows.length,columns:headers,totals,preview:preview(rows,this.previewRows),draftFile:composed.reportDraft.file,finalization:await this.finalizationHints(composed),stage:'CSV草稿已生成，尚不可交付；先用finalize_report核验原要求、完整对象范围及各计算分量合计'};
+  return {datasetRef,dataHash,readAt,snapshotId,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId})),snapshotConsistency:new Set([...sources.values()].map(d=>d.snapshotId)).size>1?'multiple_read_times':'single_transaction',complete:true,truncated:false,rowCount,columns:headers,totals,preview:preview(previewRows,this.previewRows),draftFile:composed.reportDraft.file,finalization:await this.finalizationHints(composed),stage:'CSV草稿已生成，尚不可交付；先用finalize_report核验原要求、完整对象范围及各计算分量合计'};
  }
  async enrich(args){
   await this.check();const base=await this.restore(args.datasetRef);
@@ -476,7 +493,7 @@ export class ReportDatasets {
  }
  async finalize(args){
   const validation={};
-  await this.check();const data=await this.restore(args.datasetRef),draft=data?.reportDraft;
+  await this.check();const data=await this.readDatasetRange(args.datasetRef,0,0),draft=data?.reportDraft;
   if(!draft)throw new ReportInputError('finalize_report需要本任务compose_report产生的草稿引用');
   const text=(v)=>typeof v==='string'&&v.trim().length>=3&&v.length<=1200;
   if(!text(args.requirement)||!text(args.scopeEvidence)||!Array.isArray(args.expectedColumns)||JSON.stringify(args.expectedColumns)!==JSON.stringify(data.columns))throw new ReportInputError('须按原问题登记requirement、scopeEvidence及完全一致的expectedColumns，缺列、额外列或顺序不同应重做草稿');
@@ -491,7 +508,7 @@ export class ReportDatasets {
   const populationVisited=new Set();while(['dataset_summary','dataset_transform','dataset_relation','dimension_extension','random_sample'].includes(populationBase?.derivation?.kind)){const ref=populationBase.derivation.args.datasetRef;if(populationVisited.has(ref))throw new ReportInputError('范围依赖循环');populationVisited.add(ref);populationBase=await this.describeEvidence(ref);}
   if(!population?.complete||population.reportDraft||!(populationBase?.queryHash&&populationBase.queryDefinition||[1,2].includes(populationBase?.inputEvidence?.version)&&populationBase.inputEvidence.kind==='native-cloud-sheet'&&populationBase.inputEvidence.rowKey===args.populationKey&&populationBase.inputEvidence.rowCount===(populationBase.rowCount??populationBase.rows.length))||!population.columns.includes(args.populationKey))throw new ReportInputError('完整对象范围必须来自独立原始查询数据集，不能拿草稿自身当覆盖证明；期间覆盖请从原始对象集合单独period_dataset，sources=[]，populationKey使用其period_key；inspect_dataset的finalization.populationCandidates和populationPlans可定位已有来源及范围，不需重查整套数据');
   const expected=uniqueKeys(population,args.populationKey);
-  if(!Array.isArray(draft.keys)||draft.keys.length!==data.rows.length||new Set(draft.keys).size!==draft.keys.length||draft.keys.some(k=>typeof k!=='string'||!k))throw new ReportInputError('草稿缺少完整内部主键索引；重新生成草稿后核验');
+  if(!Array.isArray(draft.keys)||draft.keys.length!==data.rowCount||new Set(draft.keys).size!==draft.keys.length||draft.keys.some(k=>typeof k!=='string'||!k))throw new ReportInputError('草稿缺少完整内部主键索引；重新生成草稿后核验');
   const actual=new Set(draft.keys),missing=[...expected].filter(k=>!actual.has(k)),extra=[...actual].filter(k=>!expected.has(k));
   if(missing.length||extra.length)throw new ReportInputError(`清单覆盖未通过：应有${expected.size}个对象，实际${actual.size}个；遗漏${missing.length}个、多出${extra.length}个。补齐后重做草稿，不能把单户抽样当完整清单。`);
   const sources=new Map();for(const s of draft.sources){const source=await this.restore(s.datasetRef);if(source)await this.verifyDerived(source,validation);if(!source?.complete)throw new ReportInputError('来源已失效，需要重新取数');sources.set(s.name,source);}
@@ -567,7 +584,7 @@ export class ReportDatasets {
   const timestamps=times.flatMap(d=>[Date.parse(d.readAt),Date.parse(d.readThroughAt??d.readAt)]);
   if(timestamps.some(t=>!Number.isFinite(t))||(this.snapshotWindowMs!==null&&Math.max(...timestamps)-Math.min(...timestamps)>this.snapshotWindowMs))throw new ReportInputError(`取数时点相差超过${this.snapshotWindowMs/60000}分钟（管理员配置窗口）；复用不变规则，集中刷新受影响来源与独立基准后重做草稿，不逐轮盲目刷新。`);
   const info=await lstat(path.join(this.directory,draft.file.filename));
-  if(!info.isFile()||info.isSymbolicLink()||info.size!==draft.file.bytes||createHash('sha256').update(await readFile(path.join(this.directory,draft.file.filename))).digest('hex')!==draft.file.sha256)throw new ReportInputError('草稿文件已变化，不能交付');
+  if(!info.isFile()||info.isSymbolicLink()||info.size!==draft.file.bytes||await hashFile(path.join(this.directory,draft.file.filename))!==draft.file.sha256)throw new ReportInputError('草稿文件已变化，不能交付');
   const receipt={version:1,datasetRef:args.datasetRef,formulas:draft.columns,status:'verified',originalQuestion:this.originalQuestion,verifiedAt:new Date().toISOString(),file:draft.file,requirement:args.requirement,scopeEvidence:args.scopeEvidence,columnRules:args.columnRules,coverage:{populationRef:args.populationRef,populationKey:args.populationKey,rowCount:actual.size},totals,sources:[...sources].map(([name,d])=>({name,dataHash:hash(d),queryHash:d.queryHash,queryDefinition:queryPreview(d.queryDefinition),derivation:d.derivation,readAt:d.readAt,snapshotId:d.snapshotId})),proofs,readWindow:{earliest:new Date(Math.min(...timestamps)).toISOString(),latest:new Date(Math.max(...timestamps)).toISOString(),spreadMs:Math.max(...timestamps)-Math.min(...timestamps),maxSpreadMs:this.snapshotWindowMs},snapshotNote:this.snapshotWindowMs===null?'记录全部来源真实取数起止时间，未设置固定跨来源时间窗口；不代表同一事务，业务定义仍须审阅。':'按管理员配置的取数窗口核验，不代表多轮属于同一事务；业务定义依据由Agent核实，程序不能理解并证明业务语义正确。'};
   const body=JSON.stringify(receipt);
   const file=path.join(this.directory,draft.file.id+'.verification.json'),temp=file+'.tmp';
@@ -580,7 +597,6 @@ export class ReportDatasets {
 const scale=10n**12n;
 function decimal(value){const s=String(value);if(!/^-?\d{1,40}(?:\.\d{1,12})?$/.test(s))throw new ReportInputError('金额必须为最多12位小数的精确十进制值');const negative=s[0]==='-',parts=s.replace(/^-/,'').split('.');return (negative?-1n:1n)*(BigInt(parts[0])*scale+BigInt((parts[1]??'').padEnd(12,'0')));}
 function format(n){const sign=n<0n?'-':'';if(n<0n)n=-n;const frac=String(n%scale).padStart(12,'0').replace(/0+$/,'');return sign+String(n/scale)+(frac?'.'+frac:'');}
-function csvCell(v){let s=String(v??'');if(/^[\s\uFEFF]*[=+@-]/.test(s)&&!/^-[0-9]+(?:\.[0-9]+)?$/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';}
 
 function preview(rows,limit){const out=[];let bytes=0;for(const row of rows.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(row));if(bytes>8000)break;out.push(row);}return out;}
 

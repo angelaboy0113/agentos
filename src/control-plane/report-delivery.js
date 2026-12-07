@@ -1,6 +1,6 @@
 import{deliveryHeld,deliveryFailure,deliveryFingerprint}from'../shared/delivery-retry.js';
 import {inspectReport} from '../shared/report-inspection.js';
-import {prepareReportAttachment,prepareReportParts,reportDisplayStem} from '../shared/report-parts.js';
+import {FEISHU_FILE_PART_BYTES,prepareReportAttachment,prepareReportParts,reportDisplayStem} from '../shared/report-parts.js';
 import {hashFile} from '../shared/file-digest.js';
 import {stateView,questionStateView} from '../shared/state-view.js';
 import {privateRecipient} from './private-cards.js';
@@ -105,7 +105,11 @@ export class ReportDelivery {
     const title=item.title??receipt.file?.title;
     files.push({file,bytes:item.bytes,sha256:item.sha256,name:title?reportDisplayStem('', '',title):null});
    }
-   const prepared=entry.displayStem?await prepareReportAttachment(files,entry.displayStem):await prepareReportParts(files[0].file);
+   const cloud=entry.displayStem&&typeof this.context.feishu.uploadReportLink==='function';
+   const stagedDownload=cloud?entry.cloudUpload?.part:null;
+   const prepared=stagedDownload
+    ?{parts:[stagedDownload],close:async()=>{}}
+    :entry.displayStem?await prepareReportAttachment(files,entry.displayStem,{allowDownload:cloud}):await prepareReportParts(files[0].file);
    try{
     if(!entry.displayStem&&await hashFile(files[0].file)!==entry.item.sha256)throw new Error('文件在分卷时发生变化');
     const ids=[];
@@ -116,9 +120,12 @@ export class ReportDelivery {
      const prior=current.reportDeliveries[key]?.parts?.[index];
      if(prior&&(prior.sha256!==part.sha256||prior.name!==part.name))throw new Error('投递分卷内容发生变化');
      if(prior?.messageId){ids.push(prior.messageId);continue;}
-     if(await hashFile(part.file)!==part.sha256)throw new Error('投递分卷摘要不符');
+     if(part.file&&await hashFile(part.file)!==part.sha256)throw new Error('投递分卷摘要不符');
      const identity=prepared.parts.length===1?key:key+':'+index+':'+part.sha256;
-     const result=await this.context.feishu.replyFile(entry.destination.messageId,part.file,{...entry.destination,privateRecipient:recipient,idempotencyKey:'aos-report-'+createHash('sha256').update(identity).digest('hex').slice(0,32)});
+     const options={...entry.destination,privateRecipient:recipient,idempotencyKey:'aos-report-'+createHash('sha256').update(identity).digest('hex').slice(0,32)};
+     const result=cloud&&part.bytes>FEISHU_FILE_PART_BYTES
+      ?await this.deliverDownload(key,entry,current,part,options)
+      :await this.context.feishu.replyFile(options.messageId,part.file,options);
      const id=messageIdOf(result);if(!id)throw new Error('没有文件消息编号');ids.push(id);
      await this.context.store.transact(state=>{const e=state.reportDeliveries[key];e.parts??=[];e.parts[index]={name:part.name,sha256:part.sha256,bytes:part.bytes,messageId:id,deliveredAt:new Date().toISOString()};});
     }
@@ -127,6 +134,30 @@ export class ReportDelivery {
   }catch(error){
    await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='成品超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}if(error.code==='DELIVERY_WORKBOOK_LAYOUT'){e.workbookLayoutIssue=true;e.error='合并工作簿需要确认工作表布局，已保留全部源表。';}});
   }
+ }
+ async deliverDownload(key,entry,current,part,options){
+  const feishu=this.context.feishu,chatId=current.questions?.[entry.questionId]?.chatId;
+  const audience=await feishu.reportCloudAudience(options,chatId);
+  const checkState=state=>{
+   const existing=state.reportDeliveries?.[key];
+   if(!existing||existing.superseded||deliveryHeld('reportDeliveries',existing)
+    ||deliveryFingerprint('reportDeliveries',existing)!==deliveryFingerprint('reportDeliveries',entry)
+    ||!deliveryEligible(state,entry)||entry.questionId&&state.questions?.[entry.questionId]?.generation!==entry.questionGeneration
+    ||privateRecipient(state,state.jobs.find(j=>j.id===entry.sourceJobId))!==options.privateRecipient)
+    throw Error('投递原任务或接收范围已变化');
+  };
+  const checkCurrent=async()=>checkState(await questionStateView(this.context.store,{id:entry.sourceJobId,questionId:entry.questionId}));
+  let checkpoint=current.reportDeliveries[key].cloudUpload;
+  if(checkpoint&&(checkpoint.sha256!==part.sha256||checkpoint.audience.id!==audience.id||checkpoint.audience.type!==audience.type))
+   throw Error('已上传文件或接收范围发生变化');
+  if(!checkpoint){
+   await checkCurrent();
+   checkpoint={sha256:part.sha256,part:{name:part.name,bytes:part.bytes,sha256:part.sha256},audience,upload:await feishu.uploadReportLink(part,options)};
+   await this.context.store.transact(state=>{checkState(state);state.reportDeliveries[key].cloudUpload=checkpoint;});
+  }
+  const url=await feishu.shareReportLink(checkpoint.upload,part,{...options,audience,checkCurrent});
+  await checkCurrent();
+  return feishu.replyReportLink(options.messageId,'完整文件「'+part.name+'」已核验，可在飞书云空间下载。\n'+url,options);
  }
  async close(){this.closed=true;await Promise.allSettled([...this.workers.values()]);}
 }

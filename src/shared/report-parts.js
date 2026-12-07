@@ -35,18 +35,18 @@ export function reportDisplayStem(question, originalQuestion, title){
  return latest||clean(title)||previous||'业务导出清单';
 }
 
-export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_PART_BYTES}={}){
+export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_PART_BYTES,allowDownload=false}={}){
  if(!files.length||!Number.isSafeInteger(maxBytes)||maxBytes<16)throw new Error('交付文件配置无效');
  if(typeof stem!=='string'||!stem||/[/:\\\x00-\x1f]/.test(stem)||files.some(f=>f.name&&/[/:\\\x00-\x1f]/.test(f.name)))throw new Error('交付文件名称无效');
  const root=await mkdtemp(path.join(path.dirname(files[0].file),'.delivery-'));
  const close=()=>rm(root,{recursive:true,force:true});
  const extension=file=>path.extname(file.file).toLowerCase();
  const workbook=files.length>1&&files.every(file=>['.csv','.xlsx'].includes(extension(file)));
- const bundled=!workbook&&(files.length>1||files[0].bytes>maxBytes);
+ const bundled=!workbook&&(files.length>1||!allowDownload&&files[0].bytes>maxBytes);
  const name=stem+(workbook?'.xlsx':bundled?'.zip':extension(files[0]));
  const target=path.join(root,name);
  try{
-  if(workbook)await combineTables(files,target,maxBytes);
+  if(workbook)await combineTables(files,target,allowDownload?Infinity:maxBytes);
   else if(!bundled)await copyFile(files[0].file,target);
   else{
    const {default:JSZip}=await import('jszip'),zip=new JSZip();
@@ -64,7 +64,7 @@ export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_P
    await pipeline(zip.generateNodeStream({type:'nodebuffer',streamFiles:true,compression:'DEFLATE'}),createWriteStream(target,{flags:'wx',mode:0o600}));
   }
   const bytes=(await stat(target)).size;
-  if(bytes>maxBytes)throw Object.assign(new Error('交付文件超过飞书单附件上限'),{code:'DELIVERY_ATTACHMENT_TOO_LARGE'});
+  if(bytes>maxBytes&&!allowDownload)throw Object.assign(new Error('交付文件超过飞书单附件上限'),{code:'DELIVERY_ATTACHMENT_TOO_LARGE'});
   for(const file of files)if(await hashFile(file.file)!==file.sha256)throw new Error('交付期间原文件摘要发生变化');
   const sha256=await hashFile(target);
   if(!workbook&&!bundled&&sha256!==files[0].sha256)throw new Error('交付副本摘要不符');
