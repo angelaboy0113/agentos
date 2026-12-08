@@ -4,7 +4,7 @@ import { resolveProjectId } from '../shared/project-scope.js';
 import { currentUserQuestion, diagramDocumentRequested, narrativeDocumentRoute } from '../shared/user-request-scope.js';
 import { reportFile } from '../shared/report-files.js';
 import { reportEligible } from '../shared/report-acceptance.js';
-import {createRevisionCopy,insertRevisionSections,sourceRevisionLink,insertNarrativeFigures} from './document-revision.js';
+import {createRevisionCopy,insertRevisionSections,sourceRevisionLink,insertNarrativeFigures,readRevisionBlocks} from './document-revision.js';
 import {readReportFigure} from '../shared/report-figures.js';
 import { stateView } from '../shared/state-view.js';
 
@@ -60,6 +60,36 @@ export function revisedPrdBody(markdown) {
  return {body,matches:actual=>{const found=normalize(actual);return anchors.every(anchor=>found.includes(anchor));}};
 }
 
+export function revisionDiagrams(markdown) {
+ const diagrams=[];
+ const lines=new Set(markdown.split(/\r?\n/).map(line=>line.trim()));
+ const content=markdown.replace(fence,block=>{
+  const marker='本次修订 · 流程图 '+(diagrams.length+1);
+  if(lines.has(marker))throw Error('REVISION_DIAGRAM_MARKER');
+  diagrams.push({marker,xml:sequenceDocumentBody(block).body});
+  return marker;
+ });
+ return {markdown:content,diagrams};
+}
+
+export async function insertRevisionDiagrams({call,token,diagrams,authorize,alreadyGranted}) {
+ const locate=async marker=>{
+  const blocks=await readRevisionBlocks(call,token);
+  const anchors=blocks.flatMap((block,index)=>block.text===marker?[index]:[]);
+  if(anchors.length!==1)throw Error('REVISION_DIAGRAM_MARKER');
+  return {anchor:blocks[anchors[0]],board:blocks[anchors[0]+1]?.tree.data.board};
+ };
+ for(const {marker,xml} of diagrams){
+  const {anchor,board}=await locate(marker);
+  if(board)continue;
+  if(alreadyGranted)throw Error('REVISION_DIAGRAM_READBACK');
+  await authorize();
+  await call(['docs','+update','--doc',token,'--command','block_insert_after','--block-id',anchor.blockId,
+   '--doc-format','xml','--content','-'],{input:xml});
+  if(!(await locate(marker)).board)throw Error('REVISION_DIAGRAM_READBACK');
+ }
+}
+
 export function narrativeDocumentArtifact(job){
  if(job?.prd||job?.taskIntent!=='analysis'||job.status!=='completed'||!job.result?.handoffGate?.passed
     ||!['ready','partial'].includes(job.result.outcome)||!narrativeDocumentRoute(currentUserQuestion(job)))return null;
@@ -77,6 +107,8 @@ export async function publishSequenceDocument({profile, appId, requester, title,
       return marker;
     });
   if(figures.length&&typeof readFigure!=='function')throw Error('NARRATIVE_IMAGE_SOURCE');
+  const {markdown:withDiagrams,diagrams} = revision?revisionDiagrams(markdown):{markdown,diagrams:[]};
+  markdown=withDiagrams;
   const {body,sources=[],matches}=revision&&!sourceRequest?revisedPrdBody(markdown):sourceRequest?{}:sequenceDocumentBody(markdown);
   const origin = new URL(documentOrigin ?? (checkpoint.url && new URL(checkpoint.url).origin));
   if (origin.protocol!=='https:' || origin.username || origin.password || origin.port || origin.pathname!=='/'
@@ -132,6 +164,7 @@ export async function publishSequenceDocument({profile, appId, requester, title,
     await call(['docs','+update','--doc',token,'--command','overwrite','--doc-format',revision?'markdown':'xml','--content','-'],{input:body});
     if (!await verifiedContent()) throw Error('SEQUENCE_DOCUMENT_BOARD_READBACK');
   }
+  if(diagrams.length)await insertRevisionDiagrams({call,token,diagrams,authorize,alreadyGranted});
   if(figures.length)await insertNarrativeFigures({call,token,figures,checkpoint,save,authorize,readFigure,alreadyGranted});
   if (!alreadyGranted) {
     await authorize();

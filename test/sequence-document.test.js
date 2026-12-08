@@ -146,3 +146,33 @@ test('a source revision preserves original native blocks and adds annotations at
  }
  assert.throws(()=>sourceRevisionLink('https://tenant.feishu.cn/docx/original01 https://tenant.feishu.cn/docx/original02','https://tenant.feishu.cn'),/REVISION_SOURCE_LINK/);
 });
+
+test('a revision imports prose without Mermaid source and adds a native board once at its marker',async()=>{
+ const {revisionDiagrams,insertRevisionDiagrams,revisedPrdBody}=await import('../src/control-plane/sequence-document.js');
+ const source=['# 原文修订','## 校验说明','提交前按已确认规则检查授权范围与日期。','```mermaid','flowchart TD','A[提交] --> B[检查]','```'].join('\n');
+ const {markdown,diagrams}=revisionDiagrams(source);
+ assert.equal(revisedPrdBody(markdown).matches('提交前按已确认规则检查授权范围与日期。'),true);
+ assert.equal(markdown.includes('flowchart'),false);
+ const token='native-revision';
+ const caption={block_id:'caption',block_type:2,text:{elements:[{text_run:{content:'本次修订 · 流程图 1'}}]}};
+ const next={block_id:'next',block_type:2,text:{elements:[{text_run:{content:'校验结果说明'}}]}};
+ const current=[caption,next];
+ let writes=0;
+ const call=async(args,options)=>{
+  if(args[1]==='+update'){
+   assert.equal(args[args.indexOf('--block-id')+1],'caption');
+   assert.match(options.input,/<whiteboard type="mermaid">[\s\S]*A\[提交\] --&gt; B\[检查\]/);
+   writes++;
+   current.splice(1,0,{block_id:'new-board',block_type:43,board:{token:'board-token'}});
+   return {};
+  }
+  return {data:{items:[{block_id:token,children:current.map(b=>b.block_id)},...current]}};
+ };
+ const authorize=async()=>{};
+ const delivery={call,token,diagrams,authorize};
+ await assert.rejects(insertRevisionDiagrams({...delivery,alreadyGranted:true}),/REVISION_DIAGRAM_READBACK/);
+ await insertRevisionDiagrams(delivery);
+ await insertRevisionDiagrams({...delivery,alreadyGranted:true});
+ assert.equal(writes,1);
+ assert.deepEqual(current.map(b=>b.block_id),['caption','new-board','next']);
+});
