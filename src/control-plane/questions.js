@@ -91,7 +91,7 @@ export function questionView(state, questionId, projects = {}) {
   const sequence = useJob && q.sequenceDocument?.jobId===job.id
     && q.sequenceDocument.generation===q.generation ? q.sequenceDocument : null;
   const diagramDisplay = useJob && !q.prd && job.taskIntent==='analysis'
-    && (sequence || diagramDocumentRequested(currentUserQuestion(job)));
+    && (sequence && sequence.kind!=='prd_revision' || diagramDocumentRequested(currentUserQuestion(job)));
   const notice=enrollmentNotice(enrollment);
   const displayTurn={...turn,setupStatus:enrollment?.status,setupLoginIssue:enrollment?.loginIssue,setupHasCredentials:Boolean(enrollment?.credentialReceivedAt),setupPending:Boolean(enrollment)||turn.setupPending,...(notice?{response:notice}: {})};
   const shown = useJob ? diagramDisplay && job.result
@@ -118,14 +118,15 @@ export function questionView(state, questionId, projects = {}) {
   const previewLink = preview && preview.revision <= job?.prd?.revision && prdDeliveryLink(preview);
   const currentVisualIssue = job?.result?.handoff?.checks?.some(c=>c.id==='prd-prototype-pending'&&c.status==='failed')
     || job?.result?.documentFailure?.code?.startsWith('IMAGE_');
-  if (sequence?.phase==='delivered') card.body.elements.unshift({tag:'markdown',content:`[打开飞书图解文档（提问者可读）](${sequence.url})`});
+  const onlineRevision=sequence?.kind==='prd_revision';
+  if (sequence?.phase==='delivered') card.body.elements.unshift({tag:'markdown',content:`[${onlineRevision?'打开飞书 PRD 修订稿（提问者可编辑）':'打开飞书图解文档（提问者可读）'}](${sequence.url})`});
   if (sequence?.phase==='pending') {
     if(card.header.template==='green')card.header.template='blue';
-    card.body.elements.unshift({tag:'markdown',content:'正在生成飞书图解文档。'});
+    card.body.elements.unshift({tag:'markdown',content:onlineRevision?'正在生成飞书 PRD 修订稿。':'正在生成飞书图解文档。'});
   }
   if (sequence?.phase==='failed') {
     if(card.header.template==='green')card.header.template='orange';
-    card.body.elements.unshift({tag:'markdown',content:'飞书图解文档尚未完成发布或权限核验，已保留分析结果。'});
+    card.body.elements.unshift({tag:'markdown',content:onlineRevision?'飞书 PRD 修订稿尚未完成发布或权限核验，已保留修订内容。':'飞书图解文档尚未完成发布或权限核验，已保留分析结果。'});
   }
   if (q.prd) {
     const d = q.prd.delivery;

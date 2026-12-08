@@ -29,9 +29,13 @@ export class ReportDelivery {
    const manifest=(current.result?.outcome==='partial'?current.reportPartialDeliverySet:current.reportDeliverySet)?.files;
    const selectedReports=manifest?.length ? manifest.map(m=>eligible.find(({item})=>item.id===m.fileId&&item.verificationHash===m.verificationHash)).filter(Boolean) : eligible.slice(-1);
    if(manifest?.length && selectedReports.length!==manifest.length)return;
-   const selected=[...new Map([...selectedReports,...eligible.filter(x=>x.item.kind==='document')].map(x=>[x.item.id,x])).values()];
+   const online=q?.sequenceDocument;
+   const onlineArtifact=online?.kind==='prd_revision'&&online.jobId===current.id&&online.generation===q.generation
+    ?online.artifactId:null;
+   const selected=[...new Map([...selectedReports,...eligible.filter(x=>x.item.kind==='document')].map(x=>[x.item.id,x])).values()]
+    .filter(({item})=>item.id!==onlineArtifact);
    const messageId=q?.messageId??current.originMessageId??current.replyToMessageId;
-   if(!selected.length||!messageId)return;
+   if(!messageId||!selected.length&&!onlineArtifact)return;
    const scope=entry=>job.questionId?entry.questionId===job.questionId&&entry.questionGeneration===q?.generation:entry.sourceJobId===job.id;
    const entries=Object.entries(state.reportDeliveries).filter(([,entry])=>scope(entry)&&!entry.superseded);
    const selectedItems=selected.map(({source,item})=>({sourceJobId:source.id,item}));

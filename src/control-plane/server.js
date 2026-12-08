@@ -33,7 +33,7 @@ import {WebsiteEvidenceDelivery,savePrdDesignReference} from './website-evidence
 import {BrowserInputError} from '../shared/browser-tool-input.js';
 import {recoverWebsiteToolLogin} from './website-credentials.js';
 import {ReportDelivery} from './report-delivery.js';
-import {SequenceDocumentDelivery} from './sequence-document.js';
+import {SequenceDocumentDelivery,onlinePrdRevisionArtifact} from './sequence-document.js';
 import {validateReportFiles} from '../shared/report-files.js';
 import { TeamKnowledgeService } from './team-knowledge.js';
 import { queryRejection } from '../shared/query-repair.js';
@@ -914,8 +914,14 @@ export async function notifyJobEvent(context, { job, event }) {
   }
   if (job.prd && ['completed','failed'].includes(event.type)) await context.prd?.onCompleted(await context.store.getJob(job.id));
   if(event.type==='completed'&&!job.prd){
-    await context.reports?.enqueue(await context.store.getJob(job.id));
-    await context.sequenceDocuments?.start(job.id);
+    const current=await context.store.getJob(job.id);
+    if(onlinePrdRevisionArtifact(current)) {
+      await context.sequenceDocuments?.start(job.id).catch(()=>console.error('[document-publish] draft verification unavailable'));
+      await context.reports?.enqueue(await context.store.getJob(job.id));
+    } else {
+      await context.reports?.enqueue(current);
+      await context.sequenceDocuments?.start(job.id);
+    }
   }
   if (context.cards?.enabled) {
     if (!['queued', 'started', 'completed', 'failed', 'cancelled', 'cancel_requested', 'progress'].includes(event.type)) return;

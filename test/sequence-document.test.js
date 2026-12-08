@@ -60,3 +60,41 @@ test('online delivery verifies closed access and exact diagram before granting t
     assert(phases[0].creating && !phases[0].token);
   }
 });
+
+test('online PRD revision selects a verified companion draft and respects explicit alternatives',async()=>{
+ const {onlinePrdRevisionRequested}=await import('../src/shared/user-request-scope.js');
+ const {onlinePrdRevisionArtifact}=await import('../src/control-plane/sequence-document.js');
+ const link='https://tenant.feishu.cn/wiki/abc123';
+ const ask='读取我的prd在线文档，按生产逻辑补充修订并单独标注意见 '+link;
+ for(const text of [ask,'补充产品需求文档并给核验意见 '+link])assert(onlinePrdRevisionRequested(text));
+ for(const text of ['帮我解读 PRD '+link,'补充 PRD 后导出 Markdown '+link,'补充 PRD，不要生成飞书文档 '+link,'直接修改原文再完善 PRD '+link,'补充线上 PRD https://example.org/wiki/abc123'])assert(!onlinePrdRevisionRequested(text),text);
+ const file={id:'report-test',kind:'document',format:'md',filename:'report-test.md',complete:true,sha256:'a'.repeat(64),verificationHash:'b'.repeat(64)};
+ const job={status:'completed',taskIntent:'analysis',currentQuestion:ask,result:{outcome:'partial',handoffGate:{passed:true}},reportFiles:[file],reportReviews:{[file.id]:{status:'accepted_partial',verificationHash:file.verificationHash}}};
+ assert.equal(onlinePrdRevisionArtifact(job),file);
+ assert.equal(onlinePrdRevisionArtifact({...job,reportReviews:{}}),null);
+ assert.equal(onlinePrdRevisionArtifact({...job,result:{outcome:'partial',handoffGate:{passed:false}}}),null);
+});
+
+test('PRD content and private edit access are verified before delivery, including on retry',async()=>{
+ const yamlFreeDraft='# 经销商责任田修订稿\n\n## 补充逻辑\n【补充逻辑】此段的流程及权限规则已经核实。\n\n## 核验意见\n【核验意见】第三方附件的剩余证据需要后续核验。';
+ for(const invalid of [false,true]){
+  let written=false, granted=false, created=0;
+  const checkpoint={};
+  const publish=()=>publishSequenceDocument({profile:'knowledge-demo',appId:'cli_demo',requester:'ou_demo',
+   title:'PRD修订稿',markdown:yamlFreeDraft,revision:true,checkpoint,documentOrigin:'https://tenant.feishu.cn',save:async()=>{},
+   cli:async args=>{
+    const action=args[1];
+    if(action==='POST'){created++;return {data:{document:{document_id:'testDoc123'}}};}
+    if(action==='GET')return {data:{content:written?(invalid?'补充逻辑':yamlFreeDraft.replace(/#/g,'')):''}};
+    if(action==='+permission-get-setting')return {data:{permission_public:{link_share_entity:'closed',external_access_entity:'closed'}}};
+    if(action==='+member-list')return {data:{items:[{member_type:'appid',member_id:'cli_demo'},
+     ...(granted?[{member_type:'openid',member_id:'ou_demo',perm:'edit'}]:[])]}};
+    if(action==='+update'){assert(args.includes('markdown'));written=true;return {};}
+    if(action==='+member-add'){assert(written&&args.includes('edit'));granted=true;return {};}
+    throw Error(action);
+   }});
+  if(invalid){await assert.rejects(publish(),/READBACK/);assert(!granted);}
+  else{assert.equal((await publish()).kind,'prd_revision');assert(granted);assert.equal((await publish()).kind,'prd_revision');}
+  assert.equal(created,1);
+ }
+});

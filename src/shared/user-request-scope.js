@@ -24,3 +24,11 @@ export function fieldMappingContract(job){
  return {kind:'field_mapping',runtimeBindingExplicitlyRequested:runtimeRequested,
   policy:'按用户字段清单对照已核实的实际库表/列、接口/当前身份、生成值、计算值或真正未知项。先识别附件是运行界面、空白模板还是字段需求稿；空白模板的字段来源对照不以找到已部署的同名审批流程/模板实例为前提。SQL列及注释证明物理结构，不自动证明业务角色等价。建议映射须明确标注建议/条件，不冒充已实现；计算项没有直接物理列时按图中已给公式和已证实来源说明，不擅自补业务口径。只有用户明确要求运行时绑定/实现核验时才以该项为必需；原图真实未映射字段仍如实保留，不能仅改颜色宣称完成。'};
 }
+
+export function onlinePrdRevisionRequested(text='') {
+ const input=String(text);
+ if(!/https:\/\/[^\s/]+\.(?:feishu\.cn|larksuite\.com)\/(?:docx|wiki)\/[A-Za-z0-9]+/i.test(input))return false;
+ if(!/(?:\bprd\s*(?:在线\s*)?(?:文档|初稿|修订稿|需求)|(?:补充|完善|修订|改写|改版|核验|校验)\s*(?:(?:这份|我的|线上|在线)\s*)?prd\b|产品需求文档|需求说明书)/i.test(input))return false;
+ if(!/补充|完善|修订|改写|改版|批注|核验意见|校验意见|revise|amend/i.test(input))return false;
+ return !/(?:直接|务必|就在).{0,8}(?:编辑|修改|写回).{0,8}原文|(?:直接|就在).{0,6}原(?:文档|文)中.{0,8}(?:编辑|修改|写回)|(?:只|仅)要.{0,6}(?:附件|文字|总结|结论|Markdown)|(?:不要|无需|不需要).{0,7}(?:新建|输出|生成|飞书文档)|(?:输出|导出|发我|给我|做成|保存为).{0,8}(?:\.md\b|Markdown|PDF|Word|DOCX|附件)/i.test(input);
+}

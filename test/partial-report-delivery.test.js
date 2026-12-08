@@ -20,3 +20,20 @@ test('structure-only document cannot replace independently verified statistical 
  const{pendingPartialReportReview}=await import('../src/shared/report-acceptance.js');const{job,result}=fixture();job.tabularDelivery=true;delete job.reportEvidence;job.reportFiles[1].kind='document';delete result.reportInspections[1].calculationAudit;result.reportInspections[1].contentAudit={structure:'passed'};assert.equal(pendingPartialReportReview(job,result).reportReviewRequired,true);
  const other=fixture();other.result.handoffGate.passed=false;assert.equal(pendingPartialReportReview(other.job,other.result),other.result);
 });
+
+test('a PRD revision claimed by the online publisher is not sent as a Markdown attachment',async()=>{
+ const item={...file('one'),format:'md',kind:'document',questionGeneration:2};
+ const job={id:'job',questionId:'question',status:'completed',taskIntent:'analysis',
+  result:{outcome:'partial',handoffGate:{passed:true}},reportFiles:[item],
+  reportReviews:{one:{status:'accepted_partial',verificationHash:item.verificationHash}},
+  reportPartialDeliverySet:{files:[{fileId:item.id,verificationHash:item.verificationHash}]}};
+ const state={jobs:[job],questions:{question:{generation:2,messageId:'original',sequenceDocument:{
+  jobId:job.id,generation:2,kind:'prd_revision',artifactId:item.id,phase:'delivered'
+ }}},reportDeliveries:{}};
+ const service=new ReportDelivery({store:{read:async()=>state,transact:async fn=>fn(state)},feishu:{}});
+ await service.enqueue(job);
+ assert.deepEqual(state.reportDeliveries,{});
+ delete state.questions.question.sequenceDocument;
+ await service.enqueue(job);
+ assert.equal(Object.values(state.reportDeliveries)[0].item.id,item.id);
+});
