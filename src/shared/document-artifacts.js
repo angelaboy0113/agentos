@@ -2,7 +2,7 @@ import {renderWordReport,resolveReportImageLinks} from './word-report.js';
 import {readReportFigure} from './report-figures.js';
 import {producePrdPrototype} from './prd-prototype.js';
 import {htmlImageRequested,creativeImageRequested,generateNativeImage} from './image-generation.js';
-import {currentUserQuestion} from './user-request-scope.js';
+import {currentUserQuestion,narrativeDocumentRoute} from './user-request-scope.js';
 import {mkdir,writeFile,readFile,lstat,realpath,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -171,7 +171,9 @@ export function documentFailureResult(result,error){
 }
 export function enforceDocumentOutput(job,result){
  if(result.outcome!=='ready')return result;
- const required=requestedDocumentFormats(currentUserQuestion(job));if(creativeImageRequested(currentUserQuestion(job))&&!required.includes('png'))required.push('png');const files=[...(job.reportFiles??[]),...(result.exportFiles??[])];
+ const required=requestedDocumentFormats(currentUserQuestion(job));
+ if(!job.prd&&narrativeDocumentRoute(currentUserQuestion(job))&&!required.length)required.push('md');
+ if(creativeImageRequested(currentUserQuestion(job))&&!required.includes('png'))required.push('png');const files=[...(job.reportFiles??[]),...(result.exportFiles??[])];
  const missing=required.filter(format=>!files.some(f=>(f.format??(f.filename?.endsWith('.csv')?'csv':null))===format&&f.complete===true&&/^[a-f0-9]{64}$/.test(f.verificationHash??'')));
  if(!missing.length)return result;
  return {...result,outcome:'partial',reportReviewRequired:true,handoff:{...result.handoff,returnTo:'none',risks:[...(result.handoff?.risks??[]),'用户要求的实际文件尚未生成并核验']},investigation:{...result.investigation,status:'continue',blocker:null,goals:[{id:'original-question',required:true,status:'open',evidence:'用户要求的实际文件尚缺：'+missing.join(',')}],nextStep:'用documentRequests生成缺少的实际文件，复用已有证据，不重查业务。'},finalMessage:result.finalMessage+'\n用户要求的 '+missing.join('/')+' 文件尚未生成并核验，不能声称已完整交付。'};

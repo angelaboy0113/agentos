@@ -63,16 +63,16 @@ test('online delivery verifies closed access and exact diagram before granting t
 
 test('online PRD revision selects a verified companion draft and respects explicit alternatives',async()=>{
  const {onlinePrdRevisionRequested}=await import('../src/shared/user-request-scope.js');
- const {onlinePrdRevisionArtifact}=await import('../src/control-plane/sequence-document.js');
+ const {narrativeDocumentArtifact}=await import('../src/control-plane/sequence-document.js');
  const link='https://tenant.feishu.cn/wiki/abc123';
  const ask='读取我的prd在线文档，按生产逻辑补充修订并单独标注意见 '+link;
  for(const text of [ask,'补充产品需求文档并给核验意见 '+link])assert(onlinePrdRevisionRequested(text));
  for(const text of ['帮我解读 PRD '+link,'补充 PRD 后导出 Markdown '+link,'补充 PRD，不要生成飞书文档 '+link,'直接修改原文再完善 PRD '+link,'补充线上 PRD https://example.org/wiki/abc123'])assert(!onlinePrdRevisionRequested(text),text);
  const file={id:'report-test',kind:'document',format:'md',filename:'report-test.md',complete:true,sha256:'a'.repeat(64),verificationHash:'b'.repeat(64)};
  const job={status:'completed',taskIntent:'analysis',currentQuestion:ask,result:{outcome:'partial',handoffGate:{passed:true}},reportFiles:[file],reportReviews:{[file.id]:{status:'accepted_partial',verificationHash:file.verificationHash}}};
- assert.equal(onlinePrdRevisionArtifact(job),file);
- assert.equal(onlinePrdRevisionArtifact({...job,reportReviews:{}}),null);
- assert.equal(onlinePrdRevisionArtifact({...job,result:{outcome:'partial',handoffGate:{passed:false}}}),null);
+ assert.equal(narrativeDocumentArtifact(job),file);
+ assert.equal(narrativeDocumentArtifact({...job,reportReviews:{}}),null);
+ assert.equal(narrativeDocumentArtifact({...job,result:{outcome:'partial',handoffGate:{passed:false}}}),null);
 });
 
 test('PRD content and private edit access are verified before delivery, including on retry',async()=>{
@@ -94,7 +94,55 @@ test('PRD content and private edit access are verified before delivery, includin
     throw Error(action);
    }});
   if(invalid){await assert.rejects(publish(),/READBACK/);assert(!granted);}
-  else{assert.equal((await publish()).kind,'prd_revision');assert(granted);assert.equal((await publish()).kind,'prd_revision');}
+  else{assert.match((await publish()).url,/testDoc123/);assert(granted);assert.match((await publish()).url,/testDoc123/);}
   assert.equal(created,1);
  }
+});
+
+test('narrative deliverables default to Feishu while explicit formats and simple reading requests keep their route',async()=>{
+ const {narrativeDocumentRoute}=await import('../src/shared/user-request-scope.js');
+ const url='https://tenant.feishu.cn/docx/doc123';
+ assert.equal(narrativeDocumentRoute('请写一份有页面截图的操作手册'),'narrative');
+ assert.equal(narrativeDocumentRoute('请输出一份故障复盘报告'),'narrative');
+ assert.equal(narrativeDocumentRoute('帮我在原文基础上完善这份在线文档 '+url),'source_revision');
+ assert.equal(narrativeDocumentRoute('读取在线 PRD 文档并补充逻辑 '+url),'source_revision');
+ assert.equal(narrativeDocumentRoute('请做一份操作手册并导出Word'),null);
+ assert.equal(narrativeDocumentRoute('先读这份在线文档 '+url),null);
+ assert.equal(narrativeDocumentRoute('先查这个客户并给我一个CSV'),null);
+});
+
+test('a source revision preserves original native blocks and adds annotations at exact anchors',async()=>{
+ const {createRevisionCopy,insertRevisionSections,sourceRevisionLink}=await import('../src/control-plane/document-revision.js');
+ const {revisedPrdBody}=await import('../src/control-plane/sequence-document.js');
+ const body='【原文位置：校验改造】\n【补充逻辑】提交前检查授权范围和有效日期是否重叠。';
+ const original='original01',copyId='revision01';
+ const text=(type,value)=>({[type]:{elements:[{text_run:{content:value}}]},block_type:type==='heading1'?3:2});
+ const base=[text('heading1','校验改造'),text('text','原稿中保留的详细说明'),{block_type:27,image:{token:'image-source',width:120}},
+  {block_type:23,file:{token:'attachment1',name:'原附件.xlsx'}}];
+ for(const allowed of [false,true]){
+  let current=base.map(x=>structuredClone(x)),copies=0,writes=0;
+  const checkpoint={},save=async()=>{},authorize=async()=>{};
+  const call=async(args,o)=>{
+   if(args[1]==='permission.members')return {data:{auth_result:allowed}};
+   if(args[1]==='files'){copies++;assert.equal(args[args.indexOf('--file-token')+1],original);return {data:{file:{type:'docx',token:copyId}}};}
+   if(args[2]?.endsWith('/root_folder/meta'))return {data:{token:'folder01'}};
+   if(args[1]==='+update'){
+    writes++;assert.equal(args[args.indexOf('--doc')+1],copyId);
+    assert.match(o.input,/提交前检查/);
+    current.splice(1,0,text('text',o.input));return {data:{}};
+   }
+   const token=args[2].split('/').at(-2),list=token===original?base:current;
+   const items=list.map((b,i)=>({...b,block_id:token+'_'+i,parent_id:token}));
+   return {data:{items:[{block_id:token,children:items.map(x=>x.block_id)},...items]}};
+  };
+  const request={call,source:sourceRevisionLink('完善原稿 https://tenant.feishu.cn/docx/'+original,'https://tenant.feishu.cn'),title:'完整修订版',markdown:body,checkpoint,authorize,save};
+  if(!allowed){await assert.rejects(createRevisionCopy(request),/REVISION_COPY_PERMISSION/);assert.equal(copies,0);continue;}
+  const copy=await createRevisionCopy(request);
+  await insertRevisionSections({call,copy,markdownBody:revisedPrdBody,authorize,alreadyGranted:false});
+  await insertRevisionSections({call,copy,markdownBody:revisedPrdBody,authorize,alreadyGranted:true});
+  assert.equal(writes,1);assert.equal(copies,1);assert.deepEqual(current.filter((_,i)=>i!==1),base);
+  current.pop();
+  await assert.rejects(insertRevisionSections({call,copy,markdownBody:revisedPrdBody,authorize,alreadyGranted:true}),/REVISION_ORIGINAL_MISSING/);
+ }
+ assert.throws(()=>sourceRevisionLink('https://tenant.feishu.cn/docx/original01 https://tenant.feishu.cn/docx/original02','https://tenant.feishu.cn'),/REVISION_SOURCE_LINK/);
 });

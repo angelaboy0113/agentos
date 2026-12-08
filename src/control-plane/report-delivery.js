@@ -30,7 +30,7 @@ export class ReportDelivery {
    const selectedReports=manifest?.length ? manifest.map(m=>eligible.find(({item})=>item.id===m.fileId&&item.verificationHash===m.verificationHash)).filter(Boolean) : eligible.slice(-1);
    if(manifest?.length && selectedReports.length!==manifest.length)return;
    const online=q?.sequenceDocument;
-   const onlineArtifact=online?.kind==='prd_revision'&&online.jobId===current.id&&online.generation===q.generation
+   const onlineArtifact=['prd_revision','source_revision','narrative'].includes(online?.kind)&&online.jobId===current.id&&online.generation===q.generation
     ?online.artifactId:null;
    const selected=[...new Map([...selectedReports,...eligible.filter(x=>x.item.kind==='document')].map(x=>[x.item.id,x])).values()]
     .filter(({item})=>item.id!==onlineArtifact);

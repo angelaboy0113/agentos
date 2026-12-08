@@ -1,9 +1,11 @@
 import { runLarkCli } from './lark-cli.js';
 import { createHash } from 'node:crypto';
 import { resolveProjectId } from '../shared/project-scope.js';
-import { currentUserQuestion, diagramDocumentRequested, onlinePrdRevisionRequested } from '../shared/user-request-scope.js';
+import { currentUserQuestion, diagramDocumentRequested, narrativeDocumentRoute } from '../shared/user-request-scope.js';
 import { reportFile } from '../shared/report-files.js';
 import { reportEligible } from '../shared/report-acceptance.js';
+import {createRevisionCopy,insertRevisionSections,sourceRevisionLink,insertNarrativeFigures} from './document-revision.js';
+import {readReportFigure} from '../shared/report-figures.js';
 import { stateView } from '../shared/state-view.js';
 
 const tokenPattern = /^[A-Za-z0-9_-]{6,150}$/;
@@ -58,21 +60,37 @@ export function revisedPrdBody(markdown) {
  return {body,matches:actual=>{const found=normalize(actual);return anchors.every(anchor=>found.includes(anchor));}};
 }
 
-export function onlinePrdRevisionArtifact(job){
+export function narrativeDocumentArtifact(job){
  if(job?.prd||job?.taskIntent!=='analysis'||job.status!=='completed'||!job.result?.handoffGate?.passed
-    ||!['ready','partial'].includes(job.result.outcome)||!onlinePrdRevisionRequested(currentUserQuestion(job)))return null;
+    ||!['ready','partial'].includes(job.result.outcome)||!narrativeDocumentRoute(currentUserQuestion(job)))return null;
  return job.reportFiles?.findLast(file=>file.format==='md'&&file.kind==='document'
    &&['accepted','accepted_partial'].includes(job.reportReviews?.[file.id]?.status)&&reportEligible(job,file))??null;
 }
 
-export async function publishSequenceDocument({profile, appId, requester, title, markdown, revision=false, checkpoint, save, documentOrigin, authorize=async()=>{}, cli=runLarkCli, cliEntry}) {
-  const {body,sources=[],matches}=revision?revisedPrdBody(markdown):sequenceDocumentBody(markdown);
+export async function publishSequenceDocument({profile, appId, requester, title, markdown, revision=false, sourceRequest, readFigure, checkpoint, save, documentOrigin, authorize=async()=>{}, cli=runLarkCli, cliEntry}) {
+  const figures=[];
+  if(revision)markdown=markdown.replace(/^!\[([^\n\]]+)\]\(report-screenshot:([a-f0-9-]+)\)[ \t]*$/gim,
+    (_line,caption,ref)=>{
+      if(figures.some(item=>item.ref===ref))throw Error('NARRATIVE_IMAGE_DUPLICATE');
+      const marker='图 '+(figures.length+1)+'　'+caption.trim();
+      figures.push({ref,marker,caption:caption.trim()});
+      return marker;
+    });
+  if(figures.length&&typeof readFigure!=='function')throw Error('NARRATIVE_IMAGE_SOURCE');
+  const {body,sources=[],matches}=revision&&!sourceRequest?revisedPrdBody(markdown):sourceRequest?{}:sequenceDocumentBody(markdown);
   const origin = new URL(documentOrigin ?? (checkpoint.url && new URL(checkpoint.url).origin));
   if (origin.protocol!=='https:' || origin.username || origin.password || origin.port || origin.pathname!=='/'
     || !/(?:^|\.)(?:feishu\.cn|larksuite\.com)$/.test(origin.hostname) || origin.search || origin.hash) throw Error('SEQUENCE_DOCUMENT_ORIGIN');
   if (!/^ou_[A-Za-z0-9]+$/.test(requester??'')||!/^cli_[A-Za-z0-9]+$/.test(appId??'')) throw Error('SEQUENCE_DOCUMENT_AUDIENCE');
   const call = (args, options={}) => cli([...args,'--as','bot','--json'],{profile,cliEntry,timeoutMs:90000,...options});
   const drive = (method, token, args=[]) => call(['drive',method,'--type','docx','--token',token,...args]);
+  let copy;
+  if(sourceRequest){
+    const source=sourceRevisionLink(sourceRequest,origin.origin);
+    copy=await createRevisionCopy({call,source,title,markdown,checkpoint,authorize,save});
+    Object.assign(checkpoint,{token:copy.token,url:new URL('/docx/'+copy.token,origin).href});
+    await save(checkpoint);
+  }
   if (!checkpoint.token) {
     if (checkpoint.creating) throw Error('SEQUENCE_DOCUMENT_CREATE_UNVERIFIED');
     checkpoint.creating = true;
@@ -106,18 +124,21 @@ export async function publishSequenceDocument({profile, appId, requester, title,
     const boards = [...content.matchAll(/<whiteboard\b[^>]*\btoken="[^"]+"[^>]*>([\s\S]*?)<\/whiteboard>/gi)];
     return boards.length===sources.length && boards.every((board,index)=>unescape(board[1].trim())===sources[index]);
   };
-  if (!await verifiedContent()) {
+  if(copy){
+    await insertRevisionSections({call,copy,markdownBody:revisedPrdBody,authorize,alreadyGranted});
+  }else if (!await verifiedContent()) {
     if (alreadyGranted) throw Error('SEQUENCE_DOCUMENT_BOARD_READBACK');
     await authorize();
     await call(['docs','+update','--doc',token,'--command','overwrite','--doc-format',revision?'markdown':'xml','--content','-'],{input:body});
     if (!await verifiedContent()) throw Error('SEQUENCE_DOCUMENT_BOARD_READBACK');
   }
+  if(figures.length)await insertNarrativeFigures({call,token,figures,checkpoint,save,authorize,readFigure,alreadyGranted});
   if (!alreadyGranted) {
     await authorize();
     await drive('+member-add',token,['--member-id',requester,'--member-type','openid','--perm',revision?'edit':'view','--yes']);
     if (!await verifyAudience()) throw Error('SEQUENCE_DOCUMENT_ACL');
   }
-  return revision?{url,kind:'prd_revision'}:{url,boards:sources.length};
+  return revision?{url}:{url,boards:sources.length};
 }
 
 export class SequenceDocumentDelivery {
@@ -131,7 +152,7 @@ export class SequenceDocumentDelivery {
   eligible(state, jobId) {
     const job = state.jobs.find(item => item.id===jobId);
     const q = state.questions?.[job?.questionId];
-    const artifact=onlinePrdRevisionArtifact(job);
+    const artifact=narrativeDocumentArtifact(job);
     if (!q || q.withdrawnAt || q.closedAt || q.archivedAt || q.prd || job.prd || job.status!=='completed'
       || job.taskIntent!=='analysis' || !job.result?.handoffGate?.passed
       || !(artifact || job.result.outcome==='ready'&&diagramDocumentRequested(currentUserQuestion(job)))
@@ -162,7 +183,8 @@ export class SequenceDocumentDelivery {
     if (!selected) return;
     const {job,q,app,artifact} = selected;
     const markdown=artifact?(await reportFile(this.context.config.dataDir,job.id,artifact)).content.toString('utf8'):job.result.finalMessage;
-    const marker=artifact?{kind:'prd_revision',artifactId:artifact.id}:{};
+    const mode=artifact?narrativeDocumentRoute(currentUserQuestion(job)):null;
+    const marker=artifact?{kind:mode,artifactId:artifact.id}:{};
     if (typeof markdown!=='string') return;
     const binding = createHash('sha256').update(markdown).digest('hex');
     const old = q.sequenceDocument;
@@ -178,12 +200,14 @@ export class SequenceDocumentDelivery {
       await save('pending',checkpoint);
       await this.publishQuestion(this.context,q.id).catch(()=>{});
       const result = await publishSequenceDocument({profile:q.profile,appId:app.appId,requester:q.senderId,
-        title:String(artifact?.title??q.title).replace(/[\r\n]/g,' ').slice(0,100),markdown,revision:Boolean(artifact),checkpoint,
+        title:String(artifact?.title??q.title).replace(/[\r\n]/g,' ').slice(0,100),markdown,revision:Boolean(artifact),sourceRequest:mode==='source_revision'?currentUserQuestion(job):undefined,checkpoint,
         documentOrigin:this.documentOrigin,cliEntry:this.context.config.feishu.cliEntry,
+        readFigure:ref=>readReportFigure(this.context.config.dataDir,job,ref),
         authorize:()=>save('pending',checkpoint),save:value=>save('pending',value)});
       await save('delivered',checkpoint,result);
-    } catch {
-      await save('failed',checkpoint).catch(()=>{});
+    } catch(error) {
+      const diagnostic=['REVISION_COPY_PERMISSION','REVISION_ANCHORS','REVISION_ORIGINAL_MISSING','REVISION_SOURCE_CHANGED','REVISION_SOURCE_LINK'].includes(error.code)?{diagnostic:error.code}:{};
+      await save('failed',checkpoint,diagnostic).catch(()=>{});
     }
     await this.publishQuestion(this.context,q.id);
   }

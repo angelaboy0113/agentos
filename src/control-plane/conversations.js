@@ -4,7 +4,7 @@ import {requesterMentionText} from './requester-mention.js';
 import {publicStickerPolicy} from './success-stickers.js';
 import {bindReattachedReports,deliveredReportInputs,boundReportInput} from '../shared/report-followup.js';
 import {requestedDocumentFormats} from '../shared/document-artifacts.js';
-import {diagramDocumentRequested} from '../shared/user-request-scope.js';
+import {diagramDocumentRequested,narrativeDocumentRoute} from '../shared/user-request-scope.js';
 import {addressCard,addressText} from './reply-addressing.js';
 import {readBusinessDefinitions,recordBusinessDefinitions} from '../shared/business-definitions.js';
 import {sourceEnvironmentForTier,explicitSourceEnvironment,sourceEnvironmentConflict,confirmedSourceEnvironment} from '../shared/source-environments.js';
@@ -615,7 +615,7 @@ export class ConversationService {
         const project = projects.projects[projectId];
         const selected = decision.sourceEnvironment || explicitSourceEnvironment(project, turn.content);
         documentOnly = decision.requiresSourceInspection === false && !environmentAccess && !selected
-          && (requestedDocumentFormats(turn.content).length > 0 || Boolean(this.context.sequenceDocuments && diagramDocumentRequested(turn.content)));
+          && (requestedDocumentFormats(turn.content).length > 0 || Boolean(this.context.sequenceDocuments && (diagramDocumentRequested(turn.content)||narrativeDocumentRoute(turn.content))));
         try {
           if (documentOnly) {
             // Files whose scope was checked above carry the environment of the
