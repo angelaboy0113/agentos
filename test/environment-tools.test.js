@@ -2,6 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { databaseEndpoints } from '../src/runner/config-endpoints.js';
 import { aggregateStatement, collectValuesStatement, createEnvironmentTools, groupCountStatement, linkedAggregateStatement, selectStatement, QueryInputError } from '../src/runner/environment-tools.js';
+
+test('large bound sets remain a correctable input and database-local filters keep join membership in SQL',()=>{
+ const tables=new Map([['detail',['id','code']],['catalog',['code','deleted']]]);
+ const q={tables:['detail','catalog'],maxRows:5};
+ const args={table:'detail',columns:['id']};
+ const values=Array.from({length:133723},(_,index)=>String(index));
+ const sets=new Map([['set-1',{values,truncated:false}]]);
+ assert.throws(()=>selectStatement({...args,filters:[{column:'code',op:'in_set',value:'set-1'}]},tables,q,sets),
+  error=>error instanceof QueryInputError&&error.code==='VALUE_SET_TOO_LARGE');
+ const condition={column:'code',op:'in_query',value:{table:'catalog',column:'code',filters:[{column:'deleted',op:'=',value:0}]}};
+ const statement=selectStatement({...args,filters:[condition]},tables,q,sets);
+ assert.match(statement.sql,/IN \(SELECT `s`\.`code` FROM `catalog` `s` WHERE `s`\.`deleted` = \?\)/);
+ assert.deepEqual(statement.params,[0]);
+ assert.throws(()=>selectStatement({...args,filters:[condition]},tables,{...q,tables:['detail']},sets),/查询表超出范围/);
+ assert.throws(()=>selectStatement({...args,filters:[{...condition,value:{...condition.value,filters:[condition]}}]},tables,q,sets),QueryInputError);
+});
 import { validateToolQuery } from '../src/shared/environment-tool-policy.js';
 import { planQuery } from '../src/shared/environment-access.js';
 import { fitToolResult, investigateEnvironment } from '../src/runner/environment-investigator.js';

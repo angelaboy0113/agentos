@@ -60,7 +60,15 @@ function checkedColumn(tables, table, column, q) {
   if (!known.includes(column)) throw new QueryInputError('SCHEMA_FIELDS', '字段未在已读取结构中；重新读取目标表schema或继续分页，仅使用返回的字段。');
   return column;
 }
-function filterClause(filters=[], tables, table, q, valueSets = new Map(), alias = '', maxFilters = 8) {
+const maxPreparedBindings = 65_535;
+function checkPreparedBindings(count) {
+  if(count>maxPreparedBindings)throw new QueryInputError('VALUE_SET_TOO_LARGE',
+    'MySQL 单条预编译语句的绑定参数超限。请用 in_query 在同一个已授权数据库读取筛选值，或按报表源码使用 linked_group_dataset 做库内关联。跨库完整值集需保留全部值并改用持久数据集关联，不能截取样本或减少范围。');
+}
+const inQueryTables=args=>(Array.isArray(args?.filters)?args.filters:[])
+  .filter(filter=>filter?.op==='in_query').map(filter=>filter.value?.table);
+
+function filterClause(filters=[], tables, table, q, valueSets = new Map(), alias = '', maxFilters = 8, subquery = false) {
   const known = tableColumns(tables, table, q);
   if (!Array.isArray(filters)) throw new QueryInputError('QUERY_INPUT', 'filters必须为数组；空数组表示当前已授权表的完整范围，不能编造无意义条件。');
   if(!filters.length)return {where:'1=1',params:[]};
@@ -76,21 +84,35 @@ function filterClause(filters=[], tables, table, q, valueSets = new Map(), alias
       if (typeof f.value !== 'string' || !f.value) throw new QueryInputError('QUERY_INPUT', 'contains需要非空字符串。');
       params.push(f.value); return `LOCATE(?, ${prefix}\`${f.column}\`) > 0`;
     }
+    if (f.op === 'in_query'&&!subquery) {
+      const source=f.value;
+      if(!source||typeof source!=='object'||Array.isArray(source)||Object.keys(source).some(key=>!['table','column','filters'].includes(key))||!Array.isArray(source.filters))throw new QueryInputError('QUERY_INPUT','in_query 需要同一授权库内的 table、column 和明确的 filters 数组。');
+      checkedColumn(tables,source.table,source.column,q);
+      const {where,params:bindings}=filterClause(source.filters,tables,source.table,q,valueSets,'s',8,true);
+      checkPreparedBindings(params.length+bindings.length);
+      for(const value of bindings)params.push(value);
+      return `${prefix}\`${f.column}\` IN (SELECT \`s\`.\`${source.column}\` FROM \`${source.table}\` \`s\` WHERE ${where})`;
+    }
     if (f.op === 'in_set') {
       const set = valueSets.get(f.value);
       if (!set || set.truncated || !set.values.length) throw new QueryInputError('VALUE_SET', 'in_set必须引用本轮collect_values返回的完整非空setRef。');
-      params.push(...set.values); return `${prefix}\`${f.column}\` IN (${set.values.map(() => '?').join(', ')})`;
+      checkPreparedBindings(params.length+set.values.length);
+      for(const value of set.values)params.push(value);
+      return `${prefix}\`${f.column}\` IN (${set.values.map(() => '?').join(', ')})`;
     }
     if (f.op === 'in') {
       if (!Array.isArray(f.value) || !f.value.length
         || f.value.some(v => !['string','number'].includes(typeof v) || (typeof v === 'number' && !Number.isFinite(v)))) {
         throw new QueryInputError('QUERY_INPUT', 'in需要非空字符串或有限数字列表。');
       }
-      params.push(...f.value); return `${prefix}\`${f.column}\` IN (${f.value.map(() => '?').join(', ')})`;
+      checkPreparedBindings(params.length+f.value.length);
+      for(const value of f.value)params.push(value);
+      return `${prefix}\`${f.column}\` IN (${f.value.map(() => '?').join(', ')})`;
     }
     if (!['=','>','>=','<','<='].includes(f.op) || !['string','number'].includes(typeof f.value) || (typeof f.value === 'number' && !Number.isFinite(f.value))) throw new QueryInputError('QUERY_INPUT', '筛选仅支持=、>、>=、<、<=、contains、in、is_null、is_not_null；标量value为字符串或有限数字。');
     params.push(f.value); return `${prefix}\`${f.column}\` ${f.op} ?`;
   }).join(' AND ');
+  checkPreparedBindings(params.length);
   return { where, params };
 }
 export function selectStatement(args, tables, q, valueSets=new Map()) {
@@ -180,6 +202,7 @@ export function linkedAggregateStatement(args,tables,types,q,valueSets=new Map()
   }
   if(filters.some(f=>!f||![left,right].includes(f.table)))throw new QueryInputError('QUERY_INPUT','每个关联筛选必须指定leftTable或rightTable。');
   if(!clauses.length)clauses.push('1=1');
+  checkPreparedBindings(onParams.length+whereParams.length);
   return {sql:`SELECT ${metrics.map(x=>`${x.expression} AS \`${x.name}\``).join(', ')} FROM \`${left}\` \`l\` ${joinType==='left'?'LEFT JOIN':'JOIN'} \`${right}\` \`r\` ON \`l\`.\`${leftJoin}\` = \`r\`.\`${rightJoin}\`${onClauses.length?' AND '+onClauses.join(' AND '):''} WHERE ${clauses.join(' AND ')}`,params:[...onParams,...whereParams],columns:metrics.map(x=>x.name)};
 }
 
@@ -243,6 +266,7 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
   const readCache = new Map(); let readCacheBytes = 0;
   // Only one live MySQL readonly transaction. Never import results from another task or snapshot.
   async function read(connection, statement, parameters) {
+    checkPreparedBindings(parameters.length);
     const key=JSON.stringify([statement.sql,parameters]);
     if(readCache.has(key))return structuredClone(readCache.get(key));
     const value=await connection.execute(statement,parameters);
@@ -291,7 +315,7 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
     { tool: 'aggregate', args: {table:'schema返回的表',aggregates:[{op:'sum|avg|min|max|count|count_distinct',column:'count可省略，其余使用schema字段',as:'结果名'}],filters:'与select相同；可用本轮setRef作为in_set'},description:'在一个基础表内执行最多6项受控汇总；sum/avg仅允许schema确认的数值字段，不接受SQL表达式' },
     { tool: 'collect_values', args: {table:'schema返回的表',columns:['合并收集值的实际字段的非空列表'],filters:'与select相同'},description:'从一个表的多列完整收集去重值，返回本轮setRef和少量样本；后续aggregate或linked_aggregate可用in_set引用完整集合，适合组织层级等中间集合' },
     { tool: 'linked_aggregate', args: {leftTable:'左表',rightTable:'右表',join:{leftColumn:'左表关联字段',rightColumn:'右表关联字段'},aggregates:[{op:'sum|avg|min|max|count|count_distinct',table:'左表或右表',column:'字段',as:'结果名'}],filters:[{table:'左表或右表',column:'字段',op:'=|>|>=|<|<=|contains|in|in_set',value:'值或setRef'}]},description:'仅允许两个已读取基础表按一个等值字段关联并做受控汇总；所有表、列、数值类型和筛选均由程序校验，不接受任意SQL' },
-    { tool: 'select', filterOperators:['=','>','>=','<','<=','contains','in','in_set','is_null','is_not_null'], args: { table: 'schema返回的表', columns: ['字段'], filters: [{ column: '字段', op: '=|>|>=|<|<=|contains|in', value: '标量；in使用数组' }] }, description: `按明确条件读取最多${q.maxRows}行；columns使用实际已读取字段，filters为明确条件数组，空数组表示已授权表完整范围；contains执行参数化子串匹配，in使用参数化绑定值；仅基础表，不允许任意SQL、联表或写入` }
+    { tool: 'select', filterOperators:['=','>','>=','<','<=','contains','in','in_set','in_query','is_null','is_not_null'], args: { table: 'schema返回的表', columns: ['字段'], filters: [{ column: '字段', op: '=|>|>=|<|<=|contains|in|in_query', value: '标量；in使用数组；in_query使用{table,column,filters}' }] }, description: `按明确条件读取最多${q.maxRows}行；columns使用实际已读取字段，空filters表示已授权表完整范围。in_query在同一已授权数据库的两个schema已读取基础表间做存在性筛选，重复匹配不会新增明细行；若源码要求保留内连接的行数和金额，使用linked_group_dataset。禁止任意SQL或写入。` }
   ];
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows){
     spec.push({tool:'collect_dataset_values',args:{datasetRef:'complete task dataset',columns:['existing cohort key'],nulls:'exclude/error'},description:'Collect ALL unique keys from a saved complete authorized dataset without re-querying or sampling. Returns an in_set setRef valid in this worker; recreate locally after reconnect. Use for full cross-source populations; never infer zero activity from an empty set.'},{tool:'enrich_dataset',args:{datasetRef:'完整主对象数据集',keyColumn:'主对象唯一编码列',lookups:[{name:'area',datasetRef:'完整维度数据集',sourceColumn:'主对象已有列或上一步输出列',targetColumn:'维度唯一键',fields:[{column:'维度列',as:'新的输出列名'}],missing:'empty或error，必须明确',fallbackKey:'可选，源码已证实的默认配置关联键，须在同一完整维度数据中实际存在'}]},description:'同一任务内按实际关联键左连接维度，按实际依赖逐步关联；可以沿显式parent键多级查名称。不执行SQL，不接受路径/表达式，不丢主对象。专属配置缺失且源码明确规定沿用通用配置时，可传fallbackKey（实际存在的默认行键），把生效值写入每行并标记沿用默认配置；不能猜默认键或常量。重复维度键拒绝猜选；missing=empty保留未匹配并写入name_status，返回未匹配数量及joinDiagnostic实际关联列/值预览；先修正编码列与名称列对应，不反复重查已有完整字典。保留原取数时间，仍需最终核验。'}, {tool:'inspect_dataset',args:{offset:'Optional 0-based row offset',limit:'Optional 1..100 rows, default20; continue nextOffset',columns:['Optional actual columns for narrow row preview'],datasetRef:'任务内数据集引用'},description:'查看已有数据集实际SQL、筛选参数、取数时间，或草稿列公式、来源与finalization核验候选；候选仅验证结构/来源独立性，业务筛选仍须核实；列表预览截断时使用。结果limited仍为true时不能猜测未展示条件。'}, {tool:'finalize_report',args:{datasetRef:'compose_report草稿引用',requirement:'原问题的交付要求，不缩减范围',expectedColumns:['按用户要求的完整列标题，顺序一致'],scopeEvidence:'完整对象范围的源码/文档依据及期间条件',populationRef:'独立原始范围数据集',populationKey:'业务主键',columnRules:[{label:'逐列标题',definition:'业务定义和公式',evidence:'源码或文档位置及实际规则'}],checks:[{source:'s1',column:'amount',referenceRef:'不同原始查询的完整分量合计基准集',referenceColumn:'amount',referenceKey:'可选基准对象键；默认同名source主键，列名不同时须显式指定',evidence:'与该分量同期间/状态/费用范围的独立汇总依据'}]},description:'草稿最终核验：missing=empty的原始金额保留为空，仅核对已知金额并登记缺失数；不能当0或参与加减。列顺序完全一致、完整业务对象集合相等、计算/total的所有来源分量与不同原始查询的基准集精确合计一致、取数窗口按管理员的exportSnapshotWindowMs配置（默认不以跨轮时长拒绝），返回实际起止时间；不等于同一事务。不能以草稿或同一查询自证；业务依据仍须源码核实。只有此工具返回exportFile，compose_report只产出draftFile。'}, {tool:'compare_datasets',args:{leftRef:'左数据集引用',rightRef:'右数据集引用',leftKey:'左主键列',rightKey:'右主键列'},description:'在任务内精确比较两个完整数据集的业务主键；返回各自数量、匹配数、左右缺失数量和有限缺失行预览，不重新查询数据库。不接受任意文件路径。'}, {tool:'list_datasets',args:{kind:'Optional query/derived/report_draft/sample',columns:['Optional required columns; filters catalog before pagination'],offset:'可选非负整数，默认0',limit:'可选1至20，默认20；按nextOffset继续'},description:'列出当前任务在同项目同环境、经当前只读策略授权的各业务库已完整读取并持久保存的数据集、字段、取数时间和摘要。新一轮先查看已有成果，compose_report可直接引用这些datasetRef，不要重复查询已取得的金额。跨轮引用需核对取数时点；不能把旧数据当实时状态。'}, {tool:'group_dataset',args:{table:'已读取结构的表',groupColumns:['对象主键等分组字段'],rowKey:'可选，生成分组组合行键的输出列名，如row_key',aggregates:[{op:'sum',column:'数值字段',as:'amount'}],filters:'与aggregate相同'},description:`按实际分组字段汇总并由程序连续分页取完，${q.exportMaxRows==='all'?'不预设总行数，直到实际分页结束':'最多'+q.exportMaxRows+'组'}；返回datasetRef、完整性和少量预览。不是前${q.maxRows}行样本；可用于客户、项目、仓库、组织等完整对象报表。`},
@@ -299,7 +323,7 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
     {tool:'deployment_evidence',args:{recordOffset:'可选非负整数，按nextOffset续读',limit:'展示页1至20条，默认10；没有总条数限制',datasetRef:'complete scoped release dataset',application:'verified application identifier',columns:{system:'system column',environment:'environment column',application:'application column',deployedAt:'actual deployment time column',status:'release status column',commit:'commit column or build',build:'build column'},successValues:['verified success status'],evidence:'release source and field evidence',offset:'optional explicit Z or +08:00',timezoneEvidence:'timezone interpretation evidence',timestampUnit:'seconds or milliseconds for numeric timestamps'},description:'Read already-authorized complete release records: bind trusted task system/environment, application, successful status, commit/build and actual deployment time. No network request, new integration or permission is created. Git commit, branch and file times never prove deployment. Use existing authorized readers first; report missing release endpoint/access explicitly.'},
     {tool:'summarize_dataset',args:{datasetRef:'complete task dataset',groupColumns:['actual grouping column'],rowKey:'group_key',aggregates:[{op:'count/count_distinct/sum/weighted_sum/collect_text',column:'actual column except count',weightColumn:'weighted_sum actual exact weight/count column',as:'result',nulls:'error/empty/zero for sum; error/exclude/preserve for collect_text',distinct:'collect_text: explicit boolean',order:'collect_text: source/asc',format:'collect_text: join/json',separator:'join only: explicit nonempty separator'}]},description:'Group an existing complete dataset without SQL. collect_text归并一对多文本（角色、项目成员、标签等），必须明确distinct、order、format、nulls；join指定separator，保留null用json；数值金额列拒绝。未匹配仅null时结果为null，不删除主对象。先从完整主对象左关联真实明细，再按主键与稳定属性归并，或将归并结果enrich回主表；最终一份主表含原要求全部字段，不让用户手工拼两表。重复真实关系不能静默丢弃，distinct只影响显示值，null/重复审计保留。 weighted_sum computes exact SUM(column * weightColumn), including grouped amount/count baselines; preserves explicit null policy and never uses floating point. Exact decimal sum, count rows or non-null distinct values; preserves read times and replayable recipe. Use after cross-source lookup/filter. Never silently drop duplicates. compose_report supports constant decimal operands inside formulas and divide with two args, precision and explicit zeroDenominator; also supports percentage with two args, precision 0..12 and explicit zeroDenominator=empty/zero/error; finalization still checks independent numeric inputs.'},
     {tool:'indexes',args:{table:'已读取结构的实际表'},description:'读取真实索引元数据，超时后先核对可用索引。'},
-    {tool:'explain_query',args:{tool:'select/aggregate/group_dataset',arguments:'对应工具的结构化参数对象'},description:'EXPLAIN固定受控只读语句，不接收SQL；查询超时先看计划、调整筛选及分页，不把超时当无数据。'},
+    {tool:'explain_query',args:{tool:'select/aggregate/group_dataset/linked_group_dataset',arguments:'对应工具的结构化参数对象'},description:'EXPLAIN固定受控只读语句，不接收SQL；查询超时先看计划、调整筛选及分页，不把超时当无数据。'},
     {tool:'extend_dimension',args:{datasetRef:'完整非数值主对象来源',keyColumn:'实际唯一文本键',members:[{existing_key:'显式分组键',existing_label:'原要求的展示标签'}],scopeEvidence:'原需求或源码明确要求的分组依据'},description:'在完整主对象维度末尾补充明确的展示分组（例如无发生额仍需单列的未归类）；members仅已有字段的文本标签/null，不追加数量或金额、不写数据库。原行/顺序保持，键碰撞和未知字段报错，缺省值保留null。配方可保存恢复/刷新并核验。以其作为compose_report的population，数量/金额仍左关联完整业务来源、独立核验；不能把新增标签冒充数据库记录或独立金额基准。'},
     {tool:'relate_dataset',args:{datasetRef:'完整主来源',keyColumns:['主来源真实唯一行键，可复合'],rowKey:'可选新组合键列，默认relation_key',scopeEvidence:'原问题或源码明确的关联/空配置/未匹配依据',project:[{column:'可选最终实际字段',as:'输出别名',labels:{'已核实枚举码':'已核实名称'},unmapped:'有labels时明确keep/error；null保持null，不得映射金额'}],joins:[{datasetRef:'完整右来源',leftKeys:['左已有列'],rightKeys:['右匹配列'],rightRowKey:['右来源真实唯一行键，可复合'],relationship:'lookup=唯一右维度；expand=显式一对多',selectFirstBy:[{column:'仅lookup可选，按明确规则选择首条；并列首位报错',type:'text/decimal',direction:'asc/desc'}],fields:[{column:'右字段',as:'新列名，不覆盖已有列'}],empty:'keep/drop/error，须明确',unmatched:'keep/drop/error，须明确',split:{delimiters:[',','，'],whitespace:true,trim:true,duplicates:'set或preserve；仅在源码明确文本列表时提供'}}]},description:'复用已完整保存的数据，按显式键分批关联多个来源，可保留一对多行并拆分配置文本匹配右表；不重新查库、不接受代码/正则/文件路径。lookup右键重复报错，expand保留每条实际右记录，rightRowKey确保实际粒度。split只拆分首个左键；复合关联的其余键仍须精确相同，如门店或月份。支持字面分隔符和空白，不猜编码；set为成员匹配不重复商品、按右来源顺序，preserve保留重复token。空配置与非空未匹配分别按empty/unmatched处理并审计，不补零；必须依据源码决定，不能默认空配置等于全部商品。返回稳定relation_key、匹配/空值/排除数量；compose_report按该行键，不按重复主对象号。配方随数据持久化、恢复验证重算、refresh集中重放；仍须逐列/范围/金额及实际文件核验，不冒充独立金额基准。'},
     {tool:'transform_dataset',args:{datasetRef:'本任务完整来源',keyColumn:'唯一稳定主键',keepColumns:['可选；输出需要的原列和派生列，JSON展开时避免重复携带大原文'],conversions:[{column:'原字段',as:'新文本字段',type:'string',normalization:'none保留文本前导零；integer_decimal明确按整数值统一'}],json:{column:'JSON文本列',path:[],records:'array或object',empty:'keep/drop/error',invalid:'error或keep，keep须statusAs且保留原始行不可补零',statusAs:'独立解析状态列',rowKey:'独立输出键',fields:[{path:['实际字段'],as:'输出列',missing:'null/error',presenceAs:'可选存在性列'}]},scopeEvidence:'源码或原问题范围依据',filters:[{column:'实际列',op:'eq/ne/in/not_in/is_null/is_not_null/gt/gte/lt/lte',type:'date=ISO timestamp with timezone; civil_day=calendar day, civil_month=calendar month; decimal/string' ,nulls:'范围比较默认error，可明确exclude真实null；格式错误不排除',value:'单值',values:['in/not_in使用数组']}],hierarchy:{parentColumn:'父键',rootIds:['实际根ID'],includeRoots:false,nodeFilters:[],pathColumns:[{column:'名称列',as:'完整路径'}],separator:' / '}},description:'无需SQL转换权限，在已有完整数据集上精确筛选及遍历任意深度后代，不重复取数。hierarchy可省略仅筛选。json按显式路径展开已保存JSON字符串，数字原始文本精确保留，错误格式/重复键报错；空集合和缺失字段须明确规则，不运行表达式。派生后可再次transform按新列筛选。conversions显式创建新文本列、保留原字段；不隐式转换关联键，转换后重复仍须核验。filters最终选输出；nodeFilters控制可见节点及其后代是否可达，不跳过无效父节点。根可多个但不能相互包含，路径从指定根开始。保留原始字段、null、文本编码及取数时点；重复主键/循环/缺根报错，范围外断链计数不冒充全局完整。派生配方可恢复、重放、刷新并在定稿重算；不允许模型提供代码或任意文件路径。完整范围仍需源码及原始数据依据，不能自称独立金额核验。'},
@@ -430,17 +454,20 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
         if(tool==='finalize_report')return registerReport(await datasets.finalize(args));
         if(tool==='refresh_report')return registerReport(await datasets.refresh(args,{
          begin:async()=>{if(mongo){mongo.close();return;}const c=await mysql();await adapters.authorize?.();await c.rollback();readCache.clear();readCacheBytes=0;await c.query('START TRANSACTION READ ONLY');},
-         reload:async(recipe,source)=>{if(source.scope&&source.scope!==createHash('sha256').update(JSON.stringify(e)).digest('hex')){if(!adapters.reloadDataset)throw new ReportInputError('跨来源刷新需要当前授权路由，不能在错误数据库重放');return adapters.reloadDataset(recipe,source);}if(recipe.tool==='mongo_dataset'){if(!mongo)throw new ReportInputError('Mongo来源必须由其授权入口刷新');return mongo.reload(recipe.args);}for(const table of [recipe.args.table,recipe.args.leftTable,recipe.args.rightTable].filter(Boolean)){let cursor;do{const page=await run('schema',{table,...(cursor!==undefined?{cursor}:{})});cursor=page.nextCursor;}while(cursor!==null&&cursor!==undefined);}return run(recipe.tool,structuredClone(recipe.args));}
+         reload:async(recipe,source)=>{if(source.scope&&source.scope!==createHash('sha256').update(JSON.stringify(e)).digest('hex')){if(!adapters.reloadDataset)throw new ReportInputError('跨来源刷新需要当前授权路由，不能在错误数据库重放');return adapters.reloadDataset(recipe,source);}if(recipe.tool==='mongo_dataset'){if(!mongo)throw new ReportInputError('Mongo来源必须由其授权入口刷新');return mongo.reload(recipe.args);}for(const table of [recipe.args.table,recipe.args.leftTable,recipe.args.rightTable,...inQueryTables(recipe.args)].filter(Boolean)){let cursor;do{const page=await run('schema',{table,...(cursor!==undefined?{cursor}:{})});cursor=page.nextCursor;}while(cursor!==null&&cursor!==undefined);}return run(recipe.tool,structuredClone(recipe.args));}
         }));
         if(mongo)return mongo.run(tool,args);
         if(tool==='indexes'){tableColumns(tables,args.table,q);const c=await mysql();const [rows]=await c.execute({sql:'SHOW INDEX FROM `'+args.table+'`',timeout:q.timeoutMs},[]);return {rows,stage:'只读索引元数据；用于选择查询条件，不证明业务结果'};}
         if(tool==='explain_query'){
-          const builders={select:a=>selectStatement(a,tables,q,valueSets),aggregate:a=>aggregateStatement(a,tables,columnTypes,q,valueSets),group_dataset:a=>groupedDatasetStatement(a,tables,columnTypes,q,valueSets,primaryKeys)};
-          if(!builders[args.tool])throw new QueryInputError('QUERY_INPUT','执行计划仅支持select/aggregate/group_dataset的固定参数');
-          const statement=builders[args.tool](args.arguments),c=await mysql();const [rows]=await c.execute({sql:'EXPLAIN '+statement.sql,timeout:q.timeoutMs},statement.params);return {rows,stage:'只读执行计划；不是业务数据，不执行ANALYZE或模型SQL'};
+          const grouped=a=>groupedDatasetStatement(a,tables,columnTypes,q,valueSets,primaryKeys);
+          const builders={select:a=>selectStatement(a,tables,q,valueSets),aggregate:a=>aggregateStatement(a,tables,columnTypes,q,valueSets),group_dataset:grouped,linked_group_dataset:grouped};
+          if(!Object.hasOwn(builders,args.tool)||!args.arguments||typeof args.arguments!=='object'||Array.isArray(args.arguments))throw new QueryInputError('QUERY_INPUT','执行计划需要 select/aggregate/group_dataset/linked_group_dataset 和对应的结构化 arguments 对象。');
+          const statement=builders[args.tool](args.arguments);
+          checkPreparedBindings(statement.params.length);
+          const c=await mysql();const [rows]=await c.execute({sql:'EXPLAIN '+statement.sql,timeout:q.timeoutMs},statement.params);return {rows,stage:'只读执行计划；不是业务数据，不执行ANALYZE或模型SQL'};
         }
         const c = await mysql();
-        if(tool==='group_dataset'||tool==='linked_group_dataset'){for(const name of [args.table,args.leftTable,args.rightTable].filter(Boolean))if(tableEngines.get(name)!=='innodb')throw new QueryInputError('SNAPSHOT_REQUIRED','完整分页要求已读取schema且目标表使用InnoDB；未知或非事务引擎不能声称一致快照。');const statement=groupedDatasetStatement(args,tables,columnTypes,q,valueSets,primaryKeys);return datasets.collect({...statement,recipe:{tool,args:structuredClone(args)}},(s,p)=>c.execute({...s,timeout:q.timeoutMs},p));}
+        if(tool==='group_dataset'||tool==='linked_group_dataset'){for(const name of [args.table,args.leftTable,args.rightTable,...inQueryTables(args)].filter(Boolean))if(tableEngines.get(name)!=='innodb')throw new QueryInputError('SNAPSHOT_REQUIRED','完整分页要求已读取schema且所有参与表使用InnoDB；未知或非事务引擎不能声称一致快照。');const statement=groupedDatasetStatement(args,tables,columnTypes,q,valueSets,primaryKeys);return datasets.collect({...statement,recipe:{tool,args:structuredClone(args)}},(s,p)=>{checkPreparedBindings(p.length);return c.execute({...s,timeout:q.timeoutMs},p);});}
         if (tool === 'connection') return { stage: '数据库连接、账号策略和只读事务已验证' };
         if(tool==='database_clock'){
           if(Object.keys(args).length)throw new QueryInputError('QUERY_INPUT','database_clock不接受参数或SQL');
