@@ -47,6 +47,8 @@ export function revisionBody(markdown) {
 }
 
 const plain = /[\[\]<>*_`~\\]/;
+export const prdRevisionColorNotice = '浅黄色底纹表示助手本次新增或修改的内容。';
+export const prdRevisionBackground = 3;
 const highlight = text => '<span background-color="light-yellow">' +
   text.replaceAll('&', '&amp;') + '</span>';
 

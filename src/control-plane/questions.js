@@ -1,5 +1,5 @@
 import { needsPrdAnswer, prdDelivered, prdFormVersion } from '../shared/prd-workspace.js';
-import { prdDeliveryLink, previousPrdDelivery } from '../shared/prd-revision.js';
+import { prdDeliveryLink, previousPrdDelivery, prdRevisionColorNotice } from '../shared/prd-revision.js';
 import {isPendingEnrollment} from '../shared/enrollment-lifecycle.js';
 import {addressCard} from './reply-addressing.js';
 import { addQuestionProgress, enrollmentNotice } from './enrollment-cards.js';
@@ -121,7 +121,8 @@ export function questionView(state, questionId, projects = {}) {
   const onlineRevision=['prd_revision','source_revision'].includes(sequence?.kind);
   const narrative=onlineRevision||sequence?.kind==='narrative';
   const documentName=onlineRevision?'飞书完整修订稿':narrative?'飞书文档':'飞书图解文档';
-  if (sequence?.phase==='delivered') card.body.elements.unshift({tag:'markdown',content:`[打开${documentName}（提问者${narrative?'可编辑':'可读'}）](${sequence.url})`});
+  if (sequence?.phase==='delivered') card.body.elements.unshift({tag:'markdown',content:`[打开${documentName}（提问者${narrative?'可编辑':'可读'}）](${sequence.url})`+
+    (sequence.revisionHighlighted?'\n独立修订稿。'+prdRevisionColorNotice:'')});
   if (sequence?.phase==='pending') {
     if(card.header.template==='green')card.header.template='blue';
     card.body.elements.unshift({tag:'markdown',content:'正在生成'+documentName+'。'});
@@ -148,7 +149,8 @@ export function questionView(state, questionId, projects = {}) {
       elements.unshift({tag:'markdown',content:`[打开飞书 PRD · ${label}](${previewLink})\n原型仍在核验，完成后会在本卡补交。`});
       if (card.header.template==='red' && (currentVisualIssue || preview.revision===job.prd.revision)) card.header.template='orange';
     }
-    if (elements && currentLink) elements.push({tag:'markdown',content:`[打开飞书 PRD 评审稿 · v0.${d.revision}](${currentLink})`});
+    if (elements && currentLink) elements.push({tag:'markdown',content:`[打开飞书 PRD 评审稿 · v0.${d.revision}](${currentLink})`+
+      (d.inlineHighlights?'\n'+prdRevisionColorNotice:'')});
     if (elements && previous) elements.push({tag:'markdown',content:`[对照上一版 · v0.${previous.revision}](${prdDeliveryLink(previous)})`});
     if (elements && prdAnswerVersion) {
       const prompt = prdClarification && !q.prd.intake ? job?.result?.investigation?.blocker?.needed : null;

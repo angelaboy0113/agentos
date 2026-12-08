@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {CodexAppServer} from '../shared/codex-app-server.js';
 import {codexEnvironment,conversationServerArgs,loadCodexRuntimeSettings,resolveCodexBinary} from '../shared/codex-runtime.js';
-import {currentUserQuestion,narrativeDocumentRoute} from '../shared/user-request-scope.js';
+import {currentUserQuestion,onlinePrdRevisionRequested} from '../shared/user-request-scope.js';
 
 export const prdEditorialStandard=[
  '面向开发、测试和业务评审。先写能执行的规则，再用图和表帮助理解；按需求复杂度决定展开程度。',
@@ -27,8 +27,7 @@ export const prdCandidateDigest=hash;
 
 export function editorialCandidate(job,result){
  if(job.taskIntent!=='analysis'||!['ready','partial'].includes(result?.outcome))return null;
- if(!job.prd?.independentReview&&narrativeDocumentRoute(currentUserQuestion(job))!=='source_revision')return null;
- if(!job.prd?.independentReview&&!/(?:\bprd\b|产品需求文档|需求方案说明书)/i.test(currentUserQuestion(job)))return null;
+ if(!job.prd?.independentReview&&!onlinePrdRevisionRequested(currentUserQuestion(job)))return null;
  const body=result.documentRequests?.find(r=>r.format==='md')?.content;
  return typeof body==='string'&&body.trim()?body:null;
 }

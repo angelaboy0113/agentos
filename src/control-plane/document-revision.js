@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {prdRevisionBackground,prdRevisionColorNotice} from '../shared/prd-revision.js';
 
 const id=/^[A-Za-z0-9_-]{6,150}$/;
 const error=code=>Object.assign(Error(code),{code});
@@ -40,7 +41,7 @@ async function sourceToken(call,source){
  if(node?.obj_type!=='docx'||!id.test(node.obj_token))throw error('REVISION_SOURCE_LINK');
  return node.obj_token;
 }
-export async function readRevisionBlocks(call,token){
+export async function readRevisionBlocks(call,token,{includeText=false}={}){
  let cursor='',revision;
  const items=[],seen=new Set();
  do{
@@ -55,14 +56,22 @@ export async function readRevisionBlocks(call,token){
  }while(cursor);
  const byId=new Map(items.map(block=>[block.block_id,block]));
  const root=byId.get(token), visited=new Set();
- function node(blockId){
+ function node(blockId,textBlocks){
   const block=byId.get(blockId);
   if(!block||visited.has(blockId))throw error('REVISION_BLOCKS');
   visited.add(blockId);
-  return {data:comparable(block),children:(block.children??[]).map(node)};
+  if(textBlocks){
+   const elements=Object.values(block).find(value=>Array.isArray(value?.elements))?.elements;
+   if(elements?.some(element=>element.text_run?.content?.trim()))textBlocks.push({blockId,elements});
+  }
+  return {data:comparable(block),children:(block.children??[]).map(child=>node(child,textBlocks))};
  }
  if(!Array.isArray(root?.children))throw error('REVISION_BLOCKS');
- const tops=root.children.map(blockId=>({blockId,text:textOf(byId.get(blockId)),image:Boolean(byId.get(blockId)?.image?.token),tree:node(blockId)}));
+ const tops=root.children.map(blockId=>{
+  const textBlocks=includeText?[]:null;
+  return {blockId,text:textOf(byId.get(blockId)),image:Boolean(byId.get(blockId)?.image?.token),
+   tree:node(blockId,textBlocks),...(textBlocks?{textBlocks}:{})};
+ });
  if(visited.size!==items.length-1)throw error('REVISION_BLOCKS');
  return tops;
 }
@@ -127,6 +136,43 @@ export async function insertRevisionSections({call,copy,markdownBody,authorize,a
   if(!revision.matches(checked.slice(found[target.index]+1,found[target.index+1]??checked.length).map(item=>treeText(item.tree)).join('\n')))
    throw error('REVISION_INSERT_READBACK');
  }
+}
+
+const revisionLegend='修订标注｜'+prdRevisionColorNotice;
+export async function colorRevisionAdditions({call,copy,sourceToken,authorize,alreadyGranted}){
+ if(!sourceToken||copy.token===sourceToken)throw error('REVISION_COPY_RECEIPT');
+ const read=async()=>{
+  const blocks=await readRevisionBlocks(call,copy.token,{includeText:true});
+  const positions=verifyRevisionBlocks(copy.original,blocks);
+  const additions=copy.targets.flatMap(({index})=>blocks.slice(positions[index]+1,positions[index+1]??blocks.length));
+  const text=additions.flatMap(block=>block.textBlocks);
+  if(!text.length)throw error('REVISION_HIGHLIGHT_READBACK');
+  const pending=text.flatMap(({blockId,elements})=>{
+   const needsColor=element=>element.text_run?.content?.trim()&&element.text_run.text_element_style?.background_color!==prdRevisionBackground;
+   if(!elements.some(needsColor))return [];
+   return [{block_id:blockId,update_text_elements:{elements:elements.map(element=>needsColor(element)?{
+    ...element,text_run:{...element.text_run,text_element_style:{...element.text_run.text_element_style,background_color:prdRevisionBackground}}
+   }:element)}}];
+  });
+  return {pending,hasLegend:blocks.slice(0,positions[0]).some(block=>block.text===revisionLegend)};
+ };
+ const path='/open-apis/docx/v1/documents/'+copy.token+'/blocks';
+ const initial=await read();
+ if(alreadyGranted&&(initial.pending.length||!initial.hasLegend))throw error('REVISION_HIGHLIGHT_READBACK');
+ for(let offset=0;offset<initial.pending.length;offset+=50){
+  await authorize();
+  await call(['api','PATCH',path+'/batch_update','--data','-'],{
+   input:JSON.stringify({requests:initial.pending.slice(offset,offset+50)})
+  });
+ }
+ if(!initial.hasLegend){
+  await authorize();
+  await call(['api','POST',path+'/'+copy.token+'/children','--data','-'],{
+   input:JSON.stringify({index:0,children:[{block_type:2,text:{elements:[{text_run:{content:revisionLegend}}]}}]})
+  });
+ }
+ const verified=await read();
+ if(verified.pending.length||!verified.hasLegend)throw error('REVISION_HIGHLIGHT_READBACK');
 }
 
 export async function insertNarrativeFigures({call,token,figures,checkpoint,save,authorize,readFigure,alreadyGranted}){

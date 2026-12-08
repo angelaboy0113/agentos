@@ -7,6 +7,7 @@ import { resolveProjectId } from '../shared/project-scope.js';
 import { confirmedSourceEnvironment, selectSourceEnvironment, sourceEnvironmentConflict, sourceEnvironmentForTier } from '../shared/source-environments.js';
 import { prdStart, requestsPrd, prdExport, prdDelivered, prdFormVersion } from '../shared/prd-workspace.js';
 import { previousPrdDelivery } from '../shared/prd-revision.js';
+import { narrativeDocumentRoute } from '../shared/user-request-scope.js';
 import { requestsPrivateCard } from './private-cards.js';
 import { publishQuestion, questionJob } from './questions.js';
 import { stateView } from '../shared/state-view.js';
@@ -48,7 +49,7 @@ export class PrdWorkspace {
     const lineage = [event.root_id, event.reply_to, event.message_id].filter(Boolean);
     const possible = await stateView(this.context.store, state => Object.values(state.questions ?? {}).some(q =>
       q.prd && q.profile === event.agent_profile && q.chatId === event.chat_id && lineage.includes(q.threadRootId)));
-    const starts = !form && addressed && requestsPrd(content);
+    const starts = !form && addressed && requestsPrd(content) && narrativeDocumentRoute(content)!=='source_revision';
     if (!possible && !starts) return null;
     const { canonical, plainText, links: draftLinks } = normalizePrdDraftLinks(content);
     if (receptionSensitive(plainText)) return { ignored: true, reason: 'prd_sensitive_group_input' };

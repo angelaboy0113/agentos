@@ -28,18 +28,20 @@ export function fieldMappingContract(job){
 export function onlinePrdRevisionRequested(text='') {
  const input=String(text);
  if(!/https:\/\/[^\s/]+\.(?:feishu\.cn|larksuite\.com)\/(?:docx|wiki)\/[A-Za-z0-9]+/i.test(input))return false;
- if(!/(?:\bprd\s*(?:在线\s*)?(?:文档|初稿|修订稿|需求)|(?:补充|完善|修订|改写|改版|核验|校验)\s*(?:(?:这份|我的|线上|在线)\s*)?prd\b|产品需求文档|需求说明书)/i.test(input))return false;
- if(!/补充|完善|修订|改写|改版|批注|核验意见|校验意见|revise|amend/i.test(input))return false;
- return !/(?:直接|务必|就在).{0,8}(?:编辑|修改|写回).{0,8}原文|(?:直接|就在).{0,6}原(?:文档|文)中.{0,8}(?:编辑|修改|写回)|(?:只|仅)要.{0,6}(?:附件|文字|总结|结论|Markdown)|(?:不要|无需|不需要).{0,7}(?:新建|输出|生成|飞书文档)|(?:输出|导出|发我|给我|做成|保存为).{0,8}(?:\.md\b|Markdown|PDF|Word|DOCX|附件)/i.test(input);
+ if(!/\bprd\b|产品需求文档|需求(?:方案)?说明书/i.test(input))return false;
+ const explicitlyBasedOnSource=/(?:基于[^。！？；\n]{0,32}(?:原文档?|原稿|文档|PRD)|在[^。！？；\n]{0,32}(?:原文档?|原稿|文档|PRD)(?:基础)?上)\s*(?:继续)?\s*(?:开发|设计|编写|做)/i;
+ if(!/补充|完善|修订|编辑|修改|更新|写回|改写|改版|批注|核验意见|校验意见|revise|amend/i.test(input)&&!explicitlyBasedOnSource.test(input))return false;
+ return !/(?:只|仅)要.{0,6}(?:附件|文字|总结|结论|Markdown)|(?:不要|无需|不需要).{0,7}(?:新建|输出|生成|飞书文档)|(?:输出|导出|发我|给我|做成|保存为).{0,8}(?:\.md\b|Markdown|PDF|Word|DOCX|附件)/i.test(input);
 }
 
 export function narrativeDocumentRoute(text=''){
  const input=String(text);
+ if(onlinePrdRevisionRequested(input))return 'source_revision';
  const excluded=/(?:只|仅)要.{0,6}(?:附件|文字|总结|结论)|(?:不要|无需|不需要).{0,7}(?:新建|输出|生成|飞书文档)|(?:输出|导出|发我|给我|做成|保存为|制作|写).{0,8}(?:\.md\b|Markdown|PDF|Word|DOCX|Excel|CSV|PPT|附件)/i;
  if(excluded.test(input)||/(?:直接|务必|就在).{0,8}(?:编辑|修改|写回).{0,8}原文|(?:直接|就在).{0,6}原(?:文档|文)中.{0,8}(?:编辑|修改|写回)/i.test(input))return null;
  const source=/https:\/\/[^\s/]+\.(?:feishu\.cn|larksuite\.com)\/(?:docx|wiki)\/[A-Za-z0-9]+/i;
  const edit=/(?:补充|完善|修订|改写|改版|批注|核验意见|校验意见|revise|amend)/i;
- if(onlinePrdRevisionRequested(input)||source.test(input)&&edit.test(input)
+ if(source.test(input)&&edit.test(input)
    &&/(?:原文|原稿|(?:在线|这份|我的|该|飞书)文档|(?:完善|修订|改写|改版)(?:这份|该|此|原)?文档)/i.test(input))return 'source_revision';
  if(/(?:出|写|制作|生成|给|交付|整理|做|编制|输出).{0,10}(?:报告|操作手册|使用手册|操作指南|操作说明|说明书|复盘文档|飞书文档)/i.test(input)
    &&!/\b(?:xlsx|csv|pptx)\b|幻灯片|电子表格/i.test(input))return 'narrative';

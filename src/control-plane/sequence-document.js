@@ -4,7 +4,7 @@ import { resolveProjectId } from '../shared/project-scope.js';
 import { currentUserQuestion, diagramDocumentRequested, narrativeDocumentRoute } from '../shared/user-request-scope.js';
 import { reportFile } from '../shared/report-files.js';
 import { reportEligible } from '../shared/report-acceptance.js';
-import {createRevisionCopy,insertRevisionSections,sourceRevisionLink,insertNarrativeFigures,readRevisionBlocks} from './document-revision.js';
+import {colorRevisionAdditions,createRevisionCopy,insertRevisionSections,sourceRevisionLink,insertNarrativeFigures,readRevisionBlocks} from './document-revision.js';
 import {readReportFigure} from '../shared/report-figures.js';
 import { stateView } from '../shared/state-view.js';
 
@@ -166,12 +166,13 @@ export async function publishSequenceDocument({profile, appId, requester, title,
   }
   if(diagrams.length)await insertRevisionDiagrams({call,token,diagrams,authorize,alreadyGranted});
   if(figures.length)await insertNarrativeFigures({call,token,figures,checkpoint,save,authorize,readFigure,alreadyGranted});
+  if(copy)await colorRevisionAdditions({call,copy,sourceToken:checkpoint.sourceToken,authorize,alreadyGranted});
   if (!alreadyGranted) {
     await authorize();
     await drive('+member-add',token,['--member-id',requester,'--member-type','openid','--perm',revision?'edit':'view','--yes']);
     if (!await verifyAudience()) throw Error('SEQUENCE_DOCUMENT_ACL');
   }
-  return revision?{url}:{url,boards:sources.length};
+  return revision?{url,...(copy?{revisionHighlighted:true}:{})}:{url,boards:sources.length};
 }
 
 export class SequenceDocumentDelivery {
