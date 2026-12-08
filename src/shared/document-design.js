@@ -2,7 +2,7 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {currentUserQuestion} from './user-request-scope.js';
+import {currentUserQuestion,narrativeDocumentRoute} from './user-request-scope.js';
 import {reportScreenshotMode} from './report-figures.js';
 
 const root=fileURLToPath(new URL('../../config/design-skills/',import.meta.url));
@@ -20,7 +20,7 @@ export function documentDesignKinds(job){
   if(/(?:不要|无需|不需要|不用).{0,5}(?:HTML?|H5|网页)/i.test(clause)){excluded.add('html');continue;}
   if(/\bhtml?\b|\bh5\b|前端设计|(?:生成|设计|制作|输出|做成|导出|创建|美化).{0,12}(?:网页|落地页)/i.test(clause))selected.add('html');
  }
- if(reportScreenshotMode(job)||/\b(?:docx|word|pdf)\b|fd\s*skill/i.test(question)&&/生成|制作|编写|设计|美化|优化|调整|改版|输出|导出|重排|redesign/i.test(question))selected.add('report');
+ if(job.prd?.auto||narrativeDocumentRoute(question)==='source_revision'||reportScreenshotMode(job)||/\b(?:docx|word|pdf)\b|fd\s*skill/i.test(question)&&/生成|制作|编写|设计|美化|优化|调整|改版|输出|导出|重排|redesign/i.test(question))selected.add('report');
  if(/(?:不要|无需|不用|不做).{0,8}(?:报告|手册|Word|PDF)|只要文字|只发截图/i.test(question))excluded.add('report');
  // A file-edit followup can omit its format. Reuse only inputs already bound
  // by the input pipeline to this task, never ambient files from other jobs.

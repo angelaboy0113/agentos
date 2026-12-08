@@ -292,6 +292,14 @@ export class PrdCloudDelivery {
       const [{ content }, ...images] = await Promise.all(files.map((f, i) =>
         reportFile(dir, job.id, f, { includeContent: i === 0, includeReceipt: i > 0 })));
       const raw = content.toString('utf8');
+      if(!preview&&job.prd.independentReview){
+        const digest=createHash('sha256').update(raw).digest('hex');
+        const receipt=job.result?.prdEditorialReview;
+        if(receipt?.status!=='pass'||receipt.digest!==digest){
+          await save('artifacts_missing',{notice:'稿件已保留，发布前需要独立审阅当前正文。'});
+          return;
+        }
+      }
       const flowchartIssue = prdFlowchartIssue(job, raw);
       const issue = (job.prd.businessFinal && prdFinalContentIssue(raw, job.prd.fixedFinalSections))
         || !preview && flowchartIssue;

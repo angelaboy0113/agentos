@@ -713,6 +713,8 @@ test('PRD final body starts with a prose summary and excludes QA and development
   }
 });
 
+const editorialResult=(result,file)=>({...result,prdEditorialReview:{status:'pass',digest:file.sha256,findings:[]}});
+
 test('PRD without UI changes retains its prototype section and shares without an image', async t => {
   const calls = [];
   const { workspace, store, send, dataDir } = await fixture(t, async (args, options) => {
@@ -741,6 +743,10 @@ test('PRD without UI changes retains its prototype section and shares without an
   assert.equal((await store.read()).questions[questionId].prd.delivery.phase,'artifacts_missing');
   assert(!calls.includes('+create'));
   await store.transact(s => { s.jobs[0].result = alignedPrdResult; });
+  await workspace.publisher.deliver(questionId);
+  assert.match((await store.read()).questions[questionId].prd.delivery.notice,/独立审阅/);
+  assert(!calls.includes('+create'));
+  await store.transact(s=>{s.jobs[0].result=editorialResult(alignedPrdResult,document);});
   await workspace.publisher.deliver(questionId);
   const delivery = (await store.read()).questions[questionId].prd.delivery;
   assert.equal(delivery.phase, 'delivered', delivery.notice);
@@ -836,7 +842,7 @@ test('cross-system PRD delivers styled cloud review draft as the owner with nati
   await store.transact(s => {
     const j = s.jobs[0];
     j.status = 'completed';
-    j.result = alignedPrdResult;
+    j.result = editorialResult(alignedPrdResult,files[0]);
     j.reportFiles = files;
     j.reportReviews = Object.fromEntries(files.map(f => [f.id, { status: 'accepted', verificationHash: f.verificationHash }]));
     s.questions[questionId].prd.delivery = { revision: exportJob.prd.revision, phase: 'artifacts_missing',
@@ -866,7 +872,7 @@ test('cross-system PRD delivers styled cloud review draft as the owner with nati
     saveArtifact(dataDir,next,'report-99999999-9999-9999-9999-999999999992','png',png,secondScreenshot),
   ]);
   await store.transact(s=>{
-    const j=s.jobs[0];j.status='completed';j.result=alignedPrdResult;
+    const j=s.jobs[0];j.status='completed';j.result=editorialResult(alignedPrdResult,revised[0]);
     j.reportFiles.push(...revised);
     for(const f of revised)j.reportReviews[f.id]={status:'accepted',verificationHash:f.verificationHash};
   });
@@ -893,7 +899,7 @@ test('missing owner authorization never creates a document or expands sharing', 
     saveArtifact(dataDir, j, 'report-33333333-3333-3333-3333-333333333333', 'md', Buffer.from(md)),
     saveArtifact(dataDir, j, 'report-44444444-4444-4444-4444-444444444444', 'png', png, screenshot),
   ]);
-  await store.transact(s => { Object.assign(s.jobs[0], { status: 'completed', result: alignedPrdResult, reportFiles: files }); });
+  await store.transact(s => { Object.assign(s.jobs[0], { status: 'completed', result: editorialResult(alignedPrdResult,files[0]), reportFiles: files }); });
   await workspace.publisher.deliver(questionId);
   assert.equal((await store.read()).questions[questionId].prd.delivery.phase, 'authorization_required');
 });
@@ -914,7 +920,7 @@ test('an ungranted document scope leaves a retryable draft before any create req
     saveArtifact(dataDir, job, 'report-55555555-5555-5555-5555-555555555555', 'md', Buffer.from(md)),
     saveArtifact(dataDir, job, 'report-66666666-6666-6666-6666-666666666666', 'png', png, screenshot),
   ]);
-  await store.transact(s => { Object.assign(s.jobs[0], { status: 'completed', result: alignedPrdResult, reportFiles: files }); });
+  await store.transact(s => { Object.assign(s.jobs[0], { status: 'completed', result: editorialResult(alignedPrdResult,files[0]), reportFiles: files }); });
   await workspace.publisher.deliver(questionId);
   assert.deepEqual(calls, ['api', 'auth']);
   assert.equal((await store.read()).questions[questionId].prd.delivery.phase, 'authorization_required');
@@ -959,7 +965,7 @@ test('the requester submits the revision-bound PRD card and processing resumes w
   const [job] = (await store.read()).jobs;
   assert.equal(job.id,first.id);
   assert.equal(job.analysisContinuation.threadId,'same-native-thread');
-  assert.deepEqual(job.prd,{revision:2,exportRevision:2,auto:true,businessFinal:true,reviewBasis:true,processDesign:true,decisionReview:true,fixedFinalSections:true,inlinePrototypes:true,nativePrototypeEdits:true,nativeUiCapture:true});
+  assert.deepEqual(job.prd,{revision:2,exportRevision:2,auto:true,businessFinal:true,independentReview:true,reviewBasis:true,processDesign:true,decisionReview:true,fixedFinalSections:true,inlinePrototypes:true,nativePrototypeEdits:true,nativeUiCapture:true});
   assert.equal(job.currentQuestion,'不展示金额。');
 });
 
@@ -986,7 +992,7 @@ test('Feishu delivery does not accept a prototype made without the current scree
     saveArtifact(dataDir,job,'report-77777777-7777-7777-7777-777777777777','md',Buffer.from(md)),
     saveArtifact(dataDir,job,'report-88888888-8888-8888-8888-888888888888','png',png),
   ]);
-  await store.transact(s=>Object.assign(s.jobs[0],{status:'completed',result:alignedPrdResult,reportFiles:files}));
+  await store.transact(s=>Object.assign(s.jobs[0],{status:'completed',result:editorialResult(alignedPrdResult,files[0]),reportFiles:files}));
   await workspace.publisher.deliver(questionId);
   assert.match((await store.read()).questions[questionId].prd.delivery.notice,/真实目标页面截图/);
 });
@@ -1275,14 +1281,14 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
   const markdown=await saveArtifact(dataDir,{...job,prd:{...job.prd,revision:1}},'report-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2','md',
     Buffer.from(md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n### 菜单\n\n[[PROTOTYPE:menu]]\n\n### 列表\n\n[[PROTOTYPE:list]]')));
   const files=[markdown,...figures];
-  await store.transact(s=>Object.assign(s.jobs[0],{status:'completed',result:alignedPrdResult,reportFiles:files,
+  await store.transact(s=>Object.assign(s.jobs[0],{status:'completed',result:editorialResult(alignedPrdResult,files[0]),reportFiles:files,
     reportReviews:Object.fromEntries(files.map(f=>[f.id,{status:'accepted',verificationHash:f.verificationHash}]))}));
   await workspace.publisher.deliver(questionId);
   const pending=(await store.read()).questions[questionId].prd.delivery;
   assert.equal(pending.phase,'artifacts_missing');
   assert.equal(blocks.length,0);
   await store.transact(s=>{
-    s.jobs[0].result={...alignedPrdResult,handoffGate:{passed:true},
+    s.jobs[0].result={...editorialResult(alignedPrdResult,markdown),handoffGate:{passed:true},
       reportAssessment:{decision:'deliver',coverage:'complete',issues:[],
         deliverables:[{fileId:markdown.id,evidence:'This revision reviewed the unchanged business text'}]},
       reportInspections:[{status:'verified',contentAudit:{structure:'passed'},
@@ -1334,7 +1340,7 @@ test('PRD text revision can rebind a failed pre-creation record to a reviewed un
   const next = {...prior,prd:{...prior.prd,revision:2,exportRevision:2}};
   const body = md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n[[PROTOTYPE:order]]');
   const markdown = await saveArtifact(dataDir,next,'report-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa8','md',Buffer.from(body));
-  const result = {...alignedPrdResult,handoffGate:{passed:true},
+  const result = {...editorialResult(alignedPrdResult,markdown),handoffGate:{passed:true},
     reportAssessment:{decision:'deliver',coverage:'complete',issues:[],deliverables:[{fileId:image.id,evidence:'图已复核'}]},
     reportInspections:[{status:'verified',contentAudit:{structure:'passed'},
       binding:{sourceJobId:prior.id,fileId:image.id,sha256:image.sha256,verificationHash:image.verificationHash}}]};

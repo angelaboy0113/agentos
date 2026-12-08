@@ -7,6 +7,7 @@ import {readPrdDesignReference} from '../shared/image-generation.js';
 import {artifactPermissionArgs,artifactPolicy} from '../shared/artifact-workspace.js';
 import {failureDiagnostic} from '../shared/failure-diagnostic.js';
 import {continuousReviewDecision} from '../shared/investigation-review.js';
+import {editorialCandidate,editorialFindingSignature,prdCandidateDigest,reviewPrdCandidate} from './prd-editorial-review.js';
 import {prdFlowchartIssue,prdReviewBasisMissing} from '../shared/prd-workspace.js';
 import {ToolResultStore} from './tool-result-store.js';
 import {InvestigationDirectTools,investigationDynamicTools} from './investigation-direct-tools.js';
@@ -107,7 +108,8 @@ export async function runNativeInvestigation(options,adapters={}) {
   const journalDirectory=await store.root();
   let journal,threadId,turnId,active=false,toolCalls=0,toolQueue=Promise.resolve(),progressTimer,modelTurns=0,hostContinuations=0,checkedLogFallback=false;const began=Date.now();
   const pendingTools=new Set(),deferredTools=new Set(),deferredResults=[],prdReviewAttempts=new Set();
-  let completedRead, recoveredPrematureBlock=false;
+  let completedRead, editorialReview, recoveredPrematureBlock=false;
+  const reviewedDrafts=new Map(),sentEditorialFeedback=new Set();
   const onToolCall=async params=>{
     if(!active||params.threadId!==threadId||!turnId||params.turnId!==turnId||params.namespace!==null||!investigationDynamicTools.some(x=>x.name===params.tool)&&params.tool!=='agentos_read_result')throw failure('NATIVE_TOOL_SCOPE');
     const run=()=>journal.call(params.callId,{tool:params.tool,arguments:params.arguments},async()=>{
@@ -218,6 +220,38 @@ export async function runNativeInvestigation(options,adapters={}) {
         active=true;
         continue;
       }
+      const editorialBody=continuation||reviewKey?null:editorialCandidate(job,result);
+      editorialReview=undefined;
+      if(editorialBody){
+        const digest=prdCandidateDigest(editorialBody);
+        try{
+          if(!reviewedDrafts.has(digest)){
+            await emit({type:'progress',phase:'prd_independent_review',message:'独立审阅正在核对规则、影响点和可验证结果'});
+            const evidence=direct.sourceReceipts;
+            reviewedDrafts.set(digest,await (adapters.reviewPrd??reviewPrdCandidate)({job,body:editorialBody,result,evidence,config,runtime}));
+          }
+          editorialReview=reviewedDrafts.get(digest);
+        }catch{
+          editorialReview={status:'unavailable',digest,findings:[]};
+        }
+        if(editorialReview.status!=='pass'){
+          const key=editorialFindingSignature(editorialReview);
+          if(editorialReview.status!=='unavailable'&&!sentEditorialFeedback.has(key)){
+            sentEditorialFeedback.add(key);
+            hostContinuations++;
+            const feedback=JSON.stringify(editorialReview.findings);
+            input=[{type:'text',text:'独立审阅提出以下具体问题。带着原需求与已核实证据，在对应章节修改并保持原稿与原有素材。已有结论要细化为可执行的规则。无法从原话和证据确定的业务决定标明选项和影响，通过原卡的澄清流程处理，不补造。审阅发现：'+feedback}];
+            active=true;
+            continue;
+          }
+          const reason=editorialReview.status==='unavailable'?'独立审阅暂不可用，已保留草稿。':'独立审阅仍有需要处理的具体问题，已保留草稿。';
+          result={...result,outcome:'partial',summary:reason,finalMessage:reason+'\n'+result.finalMessage,reportAssessment:null,
+            investigation:{...result.investigation,status:'wait',blocker:{kind:'unavailable',needed:'接续独立审阅后再发布评审稿。',evidence:reason},
+              goals:(result.investigation?.goals??[]).map(goal=>goal.required?{...goal,status:'open'}:goal)},
+            handoff:{...result.handoff,checks:(result.handoff?.checks??[]).map(check=>check.id==='original-question'?{...check,status:'not_run',evidence:reason}:check),
+              risks:[...(result.handoff?.risks??[]),reason],returnTo:'none'}};
+        }
+      }
       if(continuation)observation=await journal.call('host-continuation-'+turnId,continuation,()=>direct.call(continuation.name,continuation.args));
       else if(!result.documentRequests?.length&&continuousReviewDecision(direct.job,result.outcome==='needs_clarification'&&result.investigation?.status==='continue'&&!result.investigation?.blocker&&!result.browserLoginRequired&&result.investigation?.nextStep?.trim()?{...result,outcome:'partial'}:result).continue){
         // A normal work-in-progress result belongs to this live thread. Sending
@@ -242,7 +276,7 @@ export async function runNativeInvestigation(options,adapters={}) {
     }
     if(direct.channel){await direct.call('agentos_environment_close',{summary:'外层结束前保存已有证据；本来源尚未声明完成。',complete:false});result={...result,outcome:'partial',summary:'已有取证已保存，仍需完成原问题核验'};}
     if(direct.waiting)result=preserveEnvironmentWait(result,direct.waiting);
-    return {...result,threadId,executionEngine:nativeInvestigationEngine,model:runtime.model,reasoningEffort:runtime.reasoningEffort,artifactPolicy,hostCurrentJob:direct.job,sourceHistory:direct.lastSourceHistory??null,sourceEvidenceReceipts:direct.sourceReceipts,nativeTiming:{totalMs:Date.now()-began,toolCalls,modelSessions:1,modelTurns,hostContinuations,environmentModelSessions:0}};
+    return {...result,hostPrdEditorialReview:editorialReview,threadId,executionEngine:nativeInvestigationEngine,model:runtime.model,reasoningEffort:runtime.reasoningEffort,artifactPolicy,hostCurrentJob:direct.job,sourceHistory:direct.lastSourceHistory??null,sourceEvidenceReceipts:direct.sourceReceipts,nativeTiming:{totalMs:Date.now()-began,toolCalls,modelSessions:1,modelTurns,hostContinuations,environmentModelSessions:0}};
   } catch(error) {if(threadId)error.threadId=threadId;throw error;}
   finally {active=false;clearInterval(progressTimer);app.off('notification',observe);try{await direct.close();}finally{await app.close();}}
 }
