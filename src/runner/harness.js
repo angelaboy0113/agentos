@@ -33,6 +33,9 @@ export async function loadHarness(job, directory = CONFIG) {
     !entry || !sha(entry.fromFingerprint) || !sha(entry.toContentHash) || entry.scope !== 'guidance-only'
     || typeof entry.review !== 'string' || !entry.review.trim())) throw new Error('Invalid reviewed Harness transition');
   const previous = (job.context ?? []).map((entry) => entry.result?.harness).filter(Boolean);
+  if (job.executorRecovery?.reviewPending && job.analysisContinuation?.harnessFingerprint) {
+    previous.push({ fingerprint: job.analysisContinuation.harnessFingerprint });
+  }
   const mismatched = [...new Set(previous.map(entry => entry.fingerprint).filter(value => value !== fingerprint))];
   if (mismatched.some(value => !reviewedGuidanceTransitions.some(entry => entry.fromFingerprint === value
     && entry.toContentHash === contentFingerprint))) throw new Error('Harness版本在任务链中发生变化；请先由管理员复核，不自动沿用旧批准。');

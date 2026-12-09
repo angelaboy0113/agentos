@@ -7,7 +7,9 @@ test('keyset pagination is inferred only from verified unique primary keys and f
  const s=groupedDatasetStatement(args,tables,types,q,new Map(),keys);assert.deepEqual(s.cursor.columns,['ORDER_ID','ID']);assert.match(s.sql,/ORDER BY `r`.`ORDER_ID`, `r`.`ID`$/);assert.doesNotMatch(s.sql,/GROUP BY/);assert.match(s.sql,/1 AS `records`/);
  assert.equal(groupedDatasetStatement({...args,join:{...args.join,type:'left'}},tables,types,q,new Map(),keys).cursor,undefined);
  assert.equal(groupedDatasetStatement(args,tables,types,q,new Map(),new Map([['items',['ID','ORDER_ID']]])).cursor,undefined);
- const mixed={...args,groupColumns:[{table:'items',column:'ID'},{table:'orders',column:'SUBMIT_TIME'}]};assert.equal(groupedDatasetStatement(mixed,tables,types,q,new Map(),keys).cursor,undefined);
+ const mixed={...args,groupColumns:[{table:'items',column:'ID'},{table:'orders',column:'SUBMIT_TIME'}]};
+ const mixedStatement=groupedDatasetStatement(mixed,tables,types,q,new Map(),keys);
+ assert.deepEqual(mixedStatement.cursor.columns,['ID']);assert.doesNotMatch(mixedStatement.sql,/GROUP BY/);
 });
 test('keyset exports bind composite cursor parameters, advance without OFFSET and retain exact scope and coverage',async t=>{
  const dir=await mkdtemp(path.join(os.tmpdir(),'keyset-export-'));t.after(()=>rm(dir,{recursive:true,force:true}));

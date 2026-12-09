@@ -59,6 +59,30 @@ test('bulk export is explicit, bounded configuration, never a model override of 
  const e={kind:'mysql'},q={mode:'investigate',parameters:[{name:'purpose',type:'string'}],tables:['*']};assert.equal(validateToolQuery(e,{...q,exportMaxRows:10000,exportTimeoutMs:30000}),true);assert.equal(validateToolQuery(e,{...q,exportMaxRows:1000000}),true);assert.equal(validateToolQuery(e,{...q,exportMaxRows:'all'}),true);
  for(const extra of [{exportMaxRows:Number.MAX_SAFE_INTEGER+1},{exportMaxRows:0}])assert.throws(()=>validateToolQuery(e,{...q,...extra}));
 });
+test('inner joins to a primary key page mixed projections in driving row order without grouping',()=>{
+ const tables=new Map([['orders',['id','number']],['items',['itemId','orderId','amount']]]);
+ const types=new Map([['items',new Map([['itemId','bigint']])]]);
+ const keys=new Map([['orders',['id']],['items',['itemId']]]);
+ const q={tables:['*']};
+ const input={leftTable:'orders',rightTable:'items',join:{leftColumn:'id',rightColumn:'orderId'},
+  groupColumns:[{table:'orders',column:'number'},{table:'items',column:'itemId'},{table:'items',column:'amount'}],
+  aggregates:[{op:'count',table:'items',as:'records'}],filters:[]};
+ const build=(args,primary=keys)=>groupedDatasetStatement(args,tables,types,q,new Map(),primary);
+ const plain=build(input);
+ assert.deepEqual(plain.cursor,{columns:['itemId'],expressions:['`r`.`itemId`'],exactIntegers:[true]});
+ assert.match(plain.sql,/1 AS `records` FROM `items` `r` STRAIGHT_JOIN `orders` `l` .* ORDER BY `r`.`itemId`$/);
+ assert.doesNotMatch(plain.sql,/GROUP BY/);
+ const filtered=build({...input,filters:[{table:'orders',column:'number',op:'=',value:'S1'}]});
+ assert.doesNotMatch(filtered.sql,/STRAIGHT_JOIN|GROUP BY/);
+ assert.deepEqual(filtered.params,['S1']);
+ const ambiguous=build(input,new Map([['items',['itemId']]]));
+ assert.equal(ambiguous.cursor,undefined);
+ assert.match(ambiguous.sql,/GROUP BY/);
+ const nullable=build({...input,aggregates:[{op:'count',table:'items',column:'amount',as:'records'}]});
+ assert.match(nullable.sql,/COUNT\(`r`\.`amount`\).*GROUP BY/);
+ const left=build({...input,join:{...input.join,type:'left'}});
+ assert.match(left.sql,/LEFT JOIN .* GROUP BY/);
+});
 test('runtime tools page grouped datasets in an InnoDB readonly snapshot and propagate authorisation before every page',async t=>{
  const root=await mkdtemp(path.join(os.tmpdir(),'agentos-report-runtime-'));t.after(()=>rm(root,{recursive:true,force:true}));
  const calls=[];let checks=0;

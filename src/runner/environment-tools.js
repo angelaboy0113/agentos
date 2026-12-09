@@ -222,6 +222,33 @@ export function groupedDatasetStatement(args,tables,types,q,valueSets=new Map(),
  if(base.columns.some(c=>groupNames.includes(c))||new Set(base.columns).size!==base.columns.length)throw new QueryInputError('QUERY_INPUT','分组字段与指标别名不能重复');
  if(args.rowKey!==undefined&&(!ident(args.rowKey)||['__proto__','constructor','prototype'].includes(args.rowKey)||secretName.test(args.rowKey)||[...groupNames,...base.columns].includes(args.rowKey)))throw new QueryInputError('QUERY_INPUT','rowKey必须是不与输出列重名的非敏感普通字段名。');
  let cursor;
+ const primaryKey=table=>primaryKeys.get(table)?.length===1?primaryKeys.get(table)[0]:null;
+ // An inner join on the opposite table's primary key cannot multiply rows.
+ // A projected primary key on the driving side then uniquely identifies every result.
+ const mixedProjection=linked&&groups.some(g=>g.table===args.leftTable)&&groups.some(g=>g.table===args.rightTable);
+ const singletonOwner=mixedProjection&&(args.join?.type??'inner')==='inner'&&args.aggregates.every(a=>a.op==='count')
+  ? [[args.rightTable,args.leftTable,args.join.leftColumn],[args.leftTable,args.rightTable,args.join.rightColumn]]
+    .find(([driver,lookup,lookupColumn])=>primaryKey(lookup)===lookupColumn&&groups.some(g=>g.table===driver&&g.column===primaryKey(driver))
+     &&args.aggregates.every(a=>a.column==null||a.table===driver&&a.column===primaryKey(driver)))?.[0]
+  : null;
+ if(singletonOwner){
+  const key=primaryKey(singletonOwner),type=types.get(singletonOwner)?.get(key);
+  if(!numericTypes.has(type)||integerTypes.has(type)){
+   const alias=singletonOwner===args.leftTable?'`l`':'`r`';
+   const order=alias+'.`'+key+'`';
+   const projected=base.sql.replace(/^SELECT .*? FROM /,`SELECT ${quoted.join(', ')}, ${base.columns.map(name=>'1 AS `'+name+'`').join(', ')} FROM `);
+   // Keep optimizer freedom for filtered joins. An unfiltered scan can drive from
+   // the ordered primary key, with one lookup per row and no repeating filesort.
+   const from=`FROM \`${args.leftTable}\` \`l\` JOIN \`${args.rightTable}\` \`r\``;
+   const orderedFrom=singletonOwner===args.leftTable
+    ? `FROM \`${args.leftTable}\` \`l\` STRAIGHT_JOIN \`${args.rightTable}\` \`r\``
+    : `FROM \`${args.rightTable}\` \`r\` STRAIGHT_JOIN \`${args.leftTable}\` \`l\``;
+   const sql=args.filters?.length?projected:projected.replace(from,orderedFrom);
+   return {...base,sql:sql+` ORDER BY ${order}`,cursor:{columns:[key],expressions:[order],...(integerTypes.has(type)?{exactIntegers:[true]}:{})},batchSize:500,
+    columns:[...groupNames,...base.columns],jsonColumns:groups.filter(g=>types.get(g.table)?.get(g.column)==='json').map(g=>g.column),
+    ...(args.rowKey?{rowKey:{column:args.rowKey,fields:groupNames}}:{}),numericColumns:base.columns};
+  }
+ }
  const owner=linked?groups[0]?.table:args.table,pk=primaryKeys.get(owner);
  if(pk?.length===1&&groupNames.includes(pk[0])&&(!linked||groups.every(g=>g.table===owner))){
   const alias=linked?(owner===args.leftTable?'`l`.':'`r`.'):'';

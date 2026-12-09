@@ -100,7 +100,7 @@ export async function executeJob(job, config, emit, adapters = {}) {
   let generated,nativeState;
   const nativeRun=async options=>{
     if(nativeState?.threadId)options={...options,job:{...options.job,analysisContinuation:{questionId:job.questionId,workspace,threadId:nativeState.threadId,executionEngine:'native-tools-v1',artifactPolicy}}};
-    const result=await (adapters.runNative??runNativeInvestigation)(options);
+    const result=await (adapters.runNative??runNativeInvestigation)({...options,harnessFingerprint:harness.metadata.fingerprint});
     nativeState={job:result.hostCurrentJob,threadId:result.threadId,sourceHistory:result.sourceHistory,receipts:[...(nativeState?.receipts??[]),...(result.sourceEvidenceReceipts??[])],timing:result.nativeTiming,editorialReview:result.hostPrdEditorialReview};
     return result;
   };

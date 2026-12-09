@@ -5,6 +5,7 @@ import {publishQuestion} from './questions.js';
 import {loadHarness} from '../runner/harness.js';
 import {verifySnapshot} from '../runner/source-snapshot.js';
 import {recoverLocalExecutions} from '../runner/local-executions.js';
+import {nativeInvestigationEngine} from '../runner/investigation-entry.js';
 import { loadConversationSettings } from './conversation-settings.js';
 import { randomBytes } from 'node:crypto';
 import { createControlPlane } from './server.js';
@@ -27,8 +28,14 @@ async function main() {
     const profile=job.originProfile??job.agentProfile,agent=Object.values(agents.agents).find(a=>a.profile===profile),project=projects.projects[job.projectId];
     if(!agent?.systemAssistant||!project||projects.retiredChatIds?.includes(job.chatId)||agent.allowedChatIds&&!agent.allowedChatIds.includes(job.chatId)||(projects.chatProfileProjectMap?.[job.chatId]?.[profile]??projects.chatProjectMap?.[job.chatId])!==job.projectId)return false;
     if(job.taskIntent!=='analysis'||!job.continuousInvestigation||job.stage!=='developer'||!job.analysisSourceSnapshot||job.analysisSourceSnapshot.environment!==job.sourceEnvironment)return false;
-    if(!(job.context??[]).some(e=>e.result?.harness?.fingerprint))return false;
-    await loadHarness(job);await verifySnapshot(project,job.analysisSourceSnapshot);return true;
+    const continuation=job.analysisContinuation;
+    const nativeCheckpoint=continuation?.executionEngine===nativeInvestigationEngine
+      && continuation.questionId===job.questionId&&continuation.workspace===job.analysisSourceSnapshot.workspace
+      && typeof continuation.threadId==='string'&&continuation.threadId.length>0
+      && /^[a-f0-9]{64}$/.test(continuation.harnessFingerprint??'');
+    if(!nativeCheckpoint&&!(job.context??[]).some(e=>e.result?.harness?.fingerprint))return false;
+    await loadHarness(nativeCheckpoint?{...job,executorRecovery:{reviewPending:true}}:job);
+    await verifySnapshot(project,job.analysisSourceSnapshot);return true;
   }});
   await new Promise((resolve) => server.listen(config.port, config.host, resolve));
   console.log(`[control-plane] listening on http://${config.host}:${config.port}`);

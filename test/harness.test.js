@@ -27,6 +27,12 @@ test('standard manifest and all roles load fail-closed and pin mission fingerpri
     assert.match((await loadHarness({ stage, taskIntent: 'implementation' })).instruction, /交付|交接/);
   }
 });
+test('confirmed executor exit checks the native checkpoint fingerprint before resuming', async () => {
+  const { metadata } = await loadHarness(job);
+  const recovery = { ...job, context: [], executorRecovery: { reviewPending: true } };
+  await loadHarness({ ...recovery, analysisContinuation: { harnessFingerprint: metadata.fingerprint } });
+  await assert.rejects(loadHarness({ ...recovery, analysisContinuation: { harnessFingerprint: 'f'.repeat(64) } }), /版本/);
+});
 test('artifacts get actual content hashes; missing and traversal paths block', async (t) => {
   const root = await fixture(t), r = result();
   r.handoff.artifacts = [{ kind: 'spec', path: 'spec.md' }];

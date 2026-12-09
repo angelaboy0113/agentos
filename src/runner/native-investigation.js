@@ -152,7 +152,7 @@ export async function runNativeInvestigation(options,adapters={}) {
     const thread=await app.request(resume?'thread/resume':'thread/start',resume?{...params,threadId:checkpoint.threadId,excludeTurns:true}:{...params,ephemeral:false,dynamicTools:[...investigationDynamicTools,{type:'function',name:'agentos_read_result',description:'分页读取本题已持久化的大工具结果或sourceHistory.artifact返回的source-metadata/证据路径；offset从0开始，limit最多24000字符，不重新查询。',inputSchema:{type:'object',additionalProperties:false,required:['resultRef','offset','limit'],properties:{resultRef:{type:'string'},offset:{type:'integer'},limit:{type:'integer',minimum:1,maximum:24000}}}}]});
     threadId=thread.thread.id;direct.threadId=threadId;
     journal=new InvestigationCallJournal({directory:journalDirectory,binding:hash(JSON.stringify([job.id,job.questionId,workspace,job.originProfile??job.agentProfile,job.senderId,threadId]))});
-    await emit({type:'progress',phase:'native_investigation_started',sourceContinuation:{questionId:job.questionId,workspace,threadId,artifactPolicy,executionEngine:nativeInvestigationEngine},message:'同一调查会话已接通授权工具，直接取证并继续分析'});
+    await emit({type:'progress',phase:'native_investigation_started',sourceContinuation:{questionId:job.questionId,workspace,threadId,artifactPolicy,executionEngine:nativeInvestigationEngine,...(options.harnessFingerprint?{harnessFingerprint:options.harnessFingerprint}:{})},message:'同一调查会话已接通授权工具，直接取证并继续分析'});
     active=true;
     progressTimer=setInterval(()=>emit({type:'progress',phase:'codex_working',elapsedSeconds:Math.round((Date.now()-began)/1000),executionEngine:nativeInvestigationEngine}).catch(()=>{}),10000);progressTimer.unref();
     const sheetInputs=await direct.taskSheetInputs?.()??[];
