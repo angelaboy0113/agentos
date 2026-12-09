@@ -2,7 +2,7 @@ import { writeFile, rm, readFile, chmod } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { Document, Packer, Paragraph, HeadingLevel } from 'docx';
-import { runLarkCli } from './lark-cli.js';
+import { larkIdempotencyKey, runLarkCli } from './lark-cli.js';
 import { meetingMinutesLayout } from './meeting-minutes-layout.js';
 
 export const meetingError = code => Object.assign(new Error(code), { meetingCode: code });
@@ -13,6 +13,23 @@ const digest = buffer => createHash('sha256').update(buffer).digest('hex');
 function screenshotFilename(session,id) {
   if (!/^mtg-[a-f0-9]{16}$/.test(session.id) || !/^[a-f0-9]{16}$/.test(id)) throw meetingError('meeting_screenshot_unverified');
   return session.id+'-'+id+'.jpg';
+}
+
+// The create API has no client idempotency key. Only a definite rejection
+// permits another POST. Timeouts and unreadable replies can hide a created doc.
+function meetingDocumentCreateError(error) {
+  const match = /^lark-cli exited \d+: (\{[\s\S]*\})\s*$/.exec(error?.message ?? '');
+  let failure;
+  try { failure = JSON.parse(match?.[1]).error; } catch {}
+  const code = Number.isInteger(failure?.code) ? failure.code : undefined;
+  const logId = /^[A-Za-z0-9]{12,80}$/.test(failure?.log_id ?? '') ? failure.log_id : undefined;
+  const rejected = code !== undefined && (
+    failure.type === 'authorization' || failure.type === 'rate_limit'
+    || ['invalid_parameters','rate_limit','rate_limited','too_many_requests','app_scope_not_applied'].includes(failure.subtype)
+    || code === 99991400
+  );
+  return Object.assign(meetingError(rejected ? 'document_creation_rejected' : 'document_creation_unverified'),
+    {rejected, diagnostic:{code,logId}});
 }
 
 export function createMeetingTransport(context, settings, run = runLarkCli) {
@@ -165,7 +182,7 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
     },
     async direct(session, message, key, recipient = session.senderId) {
       const sent = await context.feishu.sendCheckinMessage({profile, receiveId:recipient,
-        receiveIdType:'open_id', type:'text', content:{text:message}, uuid:session.id+'-'+key});
+        receiveIdType:'open_id', type:'text', content:{text:message}, uuid:larkIdempotencyKey(session.id+'-'+key)});
       const id = sent?.data?.message_id ?? sent?.message_id;
       if (!id) throw meetingError('meeting_dm_unverified');
       return id;
@@ -222,10 +239,24 @@ export function createMeetingTransport(context, settings, run = runLarkCli) {
         state.creating = true;
         if (styled) state.layoutVersion = 2;
         await save();
-        const result = await api('POST', '/open-apis/docx/v1/documents', null, {title});
+        let result;
+        try {
+          result = await api('POST', '/open-apis/docx/v1/documents', null, {title});
+        } catch (error) {
+          const failure = meetingDocumentCreateError(error);
+          state.createFailure = {reason:failure.meetingCode, ...failure.diagnostic};
+          if (failure.rejected) delete state.creating;
+          await save();
+          throw failure;
+        }
         const token = result?.document?.document_id;
-        if (!/^[A-Za-z0-9]+$/.test(token ?? '')) throw meetingError('document_creation_unverified');
+        if (!/^[A-Za-z0-9]+$/.test(token ?? '')) {
+          state.createFailure = {reason:'document_creation_unverified'};
+          await save();
+          throw meetingError('document_creation_unverified');
+        }
         state.token = token;
+        delete state.creating;
         await save();
       }
       const {token} = state;

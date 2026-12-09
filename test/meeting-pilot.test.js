@@ -45,24 +45,27 @@ test('private meeting distribution deduplicates real attendees, and alerts only 
     {...participant,id:'ou_bot',user_type:0}, {...participant,id:'ou_nogrant'},
   ]};
   const sent=[];
+  let permissionRestored = false;
   const {pilot}=await fixture(t,{
     details:async()=>details,
     shareMinutes:async (_,token,recipients)=>{
       assert.equal(token,'known');
       assert.deepEqual(recipients,['ou_host','ou_nogrant']);
-      return new Set(['ou_host']);
+      return new Set(permissionRestored ? ['ou_host','ou_nogrant'] : ['ou_host']);
     },
     direct:async (session,body,key,recipient=session.senderId)=>{sent.push({body,key,recipient});return 'om_verified';},
   });
   const session={id:'mtg-0123456789abcdef',meetingId,number,endedAt:baseTime+60000,senderId:sender,privateDoc:{token:'known'}};
   assert.throws(()=>meetingDistributionAudience({...details,status:2},session),{meetingCode:'meeting_attendance_unverified'});
+  await assert.rejects(pilot.distributeMinutes(session),{meetingCode:'meeting_attendee_delivery_pending'});
+  permissionRestored = true;
   await pilot.distributeMinutes(session);
   await pilot.distributeMinutes(session);
-  assert.deepEqual(sent.map(x=>x.recipient),['ou_host',sender,'ou_host']);
+  assert.deepEqual(sent.map(x=>x.recipient),['ou_host',sender,'ou_host','ou_nogrant']);
   assert.match(sent[0].body,/\/docx\/known/);
   assert.match(sent[1].body,/1 位内部/);
   assert.match(sent[2].body,/1 位外部/);
-  assert.deepEqual(session.attendeeDelivery.sent,{ou_host:'om_verified'});
+  assert.deepEqual(session.attendeeDelivery.sent,{ou_host:'om_verified',ou_nogrant:'om_verified'});
 });
 
 test('meeting layout surfaces decisions, actions and pending items, with evidence beside the relevant topic', () => {
@@ -301,20 +304,25 @@ test('a new member joins once, resumes recorded pages on restart and publishes o
   assert.ok(!replies.some(args => /仅私聊|售达方|docx/.test(args[1])));
 });
 
-test('host AI summary wait survives retries and document failure sends Word privately', async t => {
+test('host AI summary wait survives native document retry without sending Word', async t => {
   let attempts = 0;
   let calls = 0;
   const replies = [];
   const files = [];
+  const delivered = [];
+  let creates = 0;
   const {pilot,clock} = await fixture(t,{
     lookup:async () => inMeeting, details:async () => inMeeting,
     join:async () => { if (++attempts === 1) throw meetingError('waiting_ai_summary'); },
     reply:async (id,text) => replies.push(text),
     events:async () => ++calls === 1 ? null : {meeting:{id:meetingId,status:'ended',end_time:String((baseTime+62_000)/1000)},
       events:[speech('abc','结束前',baseTime+61_000)],has_more:false},
-    document:async () => { throw meetingError('document_acl_unverified'); },
+    document:async () => {
+      if (++creates === 1) throw meetingError('document_creation_rejected');
+      return settings.documentOrigin+'/docx/recovered';
+    },
     sendFile:async (session,title) => files.push([session.senderId,title]),
-    direct:async () => {},
+    direct:async (_,message) => delivered.push(message),
   }, {summarizeMeeting:async () => ({...empty(),decisions:output.decisions})});
   await pilot.handle(event,{agent,content:'记录会议 https://vc.feishu.cn/j/123456789'});
   await Promise.all(pilot.inFlight.values());
@@ -328,8 +336,19 @@ test('host AI summary wait survives retries and document failure sends Word priv
   await step(pilot);
   assert.equal(attempts,2);
   assert.equal(replies.filter(text => text.includes('AI 总结')).length,1);
-  assert.deepEqual(files.map(f => f[0]),[sender]);
-  assert.equal([...pilot.sessions.values()][0].phase,'complete');
+  const session = [...pilot.sessions.values()][0];
+  assert.equal(session.phase,'delivering');
+  assert.equal(session.minutesDeliveryRetry.reason,'document_creation_rejected');
+  assert.ok(Object.keys(session.sentences).length);
+  assert.equal(creates,1);
+  assert.deepEqual(files,[]);
+  clock(baseTime+150_000);
+  await step(pilot);
+  assert.equal(creates,2);
+  assert.equal(session.phase,'complete');
+  assert.equal(session.minutesDeliveryRetry,undefined);
+  assert.deepEqual(files,[]);
+  assert.match(delivered[0],/docx\/recovered/);
 });
 
 test('Feishu adapter checks a current internal participant before join and rejects foreign document access', async () => {
@@ -374,6 +393,31 @@ test('Feishu adapter checks a current internal participant before join and rejec
   members = [];
   assert.equal(await transport.document(session,'标题',sections,audience,state,async () => {}),settings.documentOrigin+'/docx/token');
   assert.equal(requests.filter(r => r[0] === 'api' && r[1] === 'POST').length,1);
+});
+
+test('document creation retries explicit rejection and retains an ambiguous checkpoint', async () => {
+  const rejection = new Error('lark-cli exited 1: '+JSON.stringify({error:{
+    type:'api',subtype:'rate_limit',code:99991400,log_id:'20261209000012345678',
+  }}));
+  const section = [{head:'结论',lines:['保留原文']}];
+  const audience={type:'openid',id:sender,perm:'view'};
+  const session={appId:agent.appId};
+  const state={};
+  let posts=0;
+  const t=createMeetingTransport({config:{feishu:{}}},settings,async args=>{
+    assert.equal(args[1],'POST');
+    if(++posts===1)throw rejection;
+    throw new Error('lark-cli request timed out');
+  });
+  const create=()=>t.document(session,'测试',section,audience,state,async()=>{},{styled:true});
+  await assert.rejects(create(),{meetingCode:'document_creation_rejected'});
+  assert.equal(state.creating,undefined);
+  assert.equal(state.createFailure.code,99991400);
+  assert.equal(state.createFailure.logId,'20261209000012345678');
+  await assert.rejects(create(),{meetingCode:'document_creation_unverified'});
+  assert.equal(state.creating,true);
+  await assert.rejects(create(),{meetingCode:'document_creation_unverified'});
+  assert.equal(posts,2);
 });
 
 test('an empty unbound event window is retried with a later upper bound', async t => {

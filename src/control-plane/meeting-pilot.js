@@ -344,8 +344,14 @@ export class MeetingPilot {
       || (item.nextAt ?? 0) > this.now() || (!activeStates.has(item.phase) && (item.noticeRetryAt ?? 0) > this.now())) return;
     const pending = this.advance(item).catch(async error => {
       if (this.closed) return;
-      item.nextAt = this.now()+60_000;
       item.lastError = error.meetingCode ?? 'upstream_unavailable';
+      const delivery = item.phase === 'delivering';
+      if (delivery) {
+        const attempts = (item.minutesDeliveryRetry?.attempts ?? 0)+1;
+        item.minutesDeliveryRetry = {attempts, reason:item.lastError};
+      }
+      const delay = delivery ? Math.min(15*60_000, 60_000*2**Math.min(4,item.minutesDeliveryRetry.attempts-1)) : 60_000;
+      item.nextAt = this.now()+delay;
       await this.save(item);
     }).catch(() => console.error('[meeting] checkpoint unavailable')).finally(() => this.inFlight.delete(item.id));
     this.inFlight.set(item.id,pending);
@@ -540,17 +546,9 @@ export class MeetingPilot {
     const sections = sectionsFor(item);
     item.privateDoc ??= {};
     if (!item.minutesSent) {
-      let link;
-      if (!item.minutesFileMode) {
-        try {
-          link = await this.transport.document(item,title,sections,{type:'openid',id:item.senderId,perm:'view'},item.privateDoc,() => this.save(item),{styled:true});
-        } catch {
-          item.minutesFileMode = true;
-          await this.save(item);
-        }
-      }
-      if (item.minutesFileMode) await this.transport.sendFile(item,title,sections,this.directory);
-      else await this.transport.direct(item,'会议纪要已整理：'+link,'memo');
+      const link = await this.transport.document(item,title,sections,{type:'openid',id:item.senderId,perm:'view'},item.privateDoc,() => this.save(item),{styled:true});
+      await this.transport.direct(item,'会议纪要已整理：'+link,'memo');
+      delete item.minutesFileMode;
       item.minutesSent = true;
       await this.save(item);
     }
@@ -573,6 +571,7 @@ export class MeetingPilot {
     await this.discardScreenshots(item);
     delete item.extracts;
     delete item.sentences;
+    delete item.minutesDeliveryRetry;
     item.phase = 'complete';
   }
 
@@ -596,14 +595,21 @@ export class MeetingPilot {
       await this.save(item);
     }
     const missed = recipients.filter(id=>!delivery.sent[id]);
-    if (missed.length) {
-      await this.transport.direct(item,'会议纪要还有 '+missed.length+' 位内部参会同事暂未送达。', 'attendee-fail');
+    if (missed.length && !delivery.missedNotice) {
+      await this.transport.direct(item,'会议纪要还有 '+missed.length+' 位内部参会同事暂未送达，助手会继续尝试。', 'attendee-fail');
+      delivery.missedNotice = true;
+      await this.save(item);
     }
-    if (external && host) {
-      await this.transport.direct(item,'本场有 '+external+' 位外部参会者，系统未向他们发送纪要。请你确认纪要内容和对外分享范围后，再按会议要求另行分享。','external-review',host);
-    } else if (external) {
-      await this.transport.direct(item,'本场有外部参会者，暂无法核验主持人的内部身份。请联系会议主持人确认可分享内容。','external-review');
+    if (external && !delivery.externalNotified) {
+      if (host) {
+        await this.transport.direct(item,'本场有 '+external+' 位外部参会者，系统未向他们发送纪要。请你确认纪要内容和对外分享范围后，再按会议要求另行分享。','external-review',host);
+      } else {
+        await this.transport.direct(item,'本场有外部参会者，暂无法核验主持人的内部身份。请联系会议主持人确认可分享内容。','external-review');
+      }
+      delivery.externalNotified = true;
+      await this.save(item);
     }
+    if (missed.length) throw meetingError('meeting_attendee_delivery_pending');
     delivery.complete = true;
     await this.save(item);
   }
