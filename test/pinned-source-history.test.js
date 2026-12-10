@@ -19,6 +19,44 @@ async function fixture(t,id='system-a',environment='qa-custom'){
  const project={id,repoPath:source,analysisSourceMode:'isolated',analysisSnapshotRoot:path.join(base,'cache'),analysisEnvironments:{[environment]:{repositories:[{path:'service',branch:'business'}]}}};
  return {base,origin,writer,source,repo,project,environment,commit};
 }
+test('snapshot reuse and history accept only untracked Finder metadata and preserve the evidence', async t => {
+ const f = await fixture(t);
+ const report = await syncSnapshot(f.project, f.environment);
+ const cwd = path.join(report.workspace, 'service');
+ const nested = path.join(cwd, '资料 with space');
+ const file = path.join(cwd, '.DS_Store');
+ const metadata = Buffer.from([0, 0, 0, 1, 0x42, 0x75, 0x64, 0x31]);
+ await mkdir(nested);
+ await writeFile(file, metadata);
+ await writeFile(path.join(nested, '.DS_Store'), metadata);
+
+ assert.equal((await syncSnapshot(f.project, f.environment)).workspace, report.workspace);
+ assert.equal((await prepareSnapshotHistory(f.project, report)).repositories[0].status, 'complete');
+ assert.deepEqual(await verifySnapshot(f.project, report), report);
+ assert.deepEqual(await readFile(file), metadata);
+ assert.equal(await git(cwd, 'rev-parse', 'HEAD'), report.repositories[0].commit);
+
+ const rejected = () => assert.rejects(verifySnapshot(f.project, report), /源码快照存在本地修改/);
+ await writeFile(path.join(nested, 'actual source.txt'), 'untracked source');
+ await rejected();
+ await rm(path.join(nested, 'actual source.txt'));
+ await writeFile(file, 'not Finder metadata');
+ await rejected();
+ await writeFile(file, metadata);
+ const outside = path.join(f.base, 'outside');
+ await writeFile(outside, metadata);
+ await rm(file);
+ await symlink(outside, file);
+ await rejected();
+ await rm(file);
+ await link(outside, file);
+ await rejected();
+ await rm(file);
+ await writeFile(file, metadata);
+ await git(cwd, 'add', '--', '.DS_Store');
+ await rejected();
+});
+
 test('a changed bundle reuses unchanged repositories independently while remote rollback/update remains authoritative',async t=>{
  const f=await fixture(t);await git(f.writer,'branch','stable');await git(f.writer,'push','origin','stable');
  await git(f.base,'clone','--no-local','--depth=1','--branch','stable',f.origin,path.join(f.source,'stable'));
@@ -123,4 +161,13 @@ test('slow history fetch permits final snapshot reads while protecting lifecycle
  try{await Promise.race([verifySnapshot(f.project,report).then(()=>readDone=true),new Promise((_,reject)=>setTimeout(()=>reject(Error('Final read blocked behind remote history')),3000))]);assert.equal(readDone,true);assert.equal(lifecycle,false);}
  finally{release();await history;await writer;}
  assert.equal(fetches,1);assert.equal(lifecycle,true);await verifySnapshot(f.project,report);
+});
+
+test('snapshot verification still rejects tracked changes even with valid Finder metadata', async t => {
+ const f = await fixture(t);
+ const report = await syncSnapshot(f.project, f.environment);
+ const cwd = path.join(report.workspace, 'service');
+ await writeFile(path.join(cwd, '.DS_Store'), Buffer.from('0000000142756431', 'hex'));
+ await writeFile(path.join(cwd, 'rule.txt'), 'different rule');
+ await assert.rejects(verifySnapshot(f.project, report), /源码快照存在本地修改/);
 });

@@ -3,7 +3,8 @@ import {parallelRead,prepareRepositoryLayers} from '../shared/parallel-read.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {verifyIndependentGit} from '../shared/git-metadata.js';
 import {withSnapshotLock} from '../shared/snapshot-lock.js';
-import { mkdir, mkdtemp, realpath, writeFile, readFile, readdir, lstat, rename, rm } from 'node:fs/promises';
+import {constants} from 'node:fs';
+import { mkdir, mkdtemp, realpath, writeFile, readFile, readdir, lstat, rename, rm, open } from 'node:fs/promises';
 import path from 'node:path';
 import { git, repositories } from './source-sync.js';
 import {snapshotFailure, sourceGitError} from '../shared/source-git-diagnostic.js';
@@ -211,6 +212,32 @@ export async function syncSnapshot(project, environment, {onProgress} = {}) {
   return Object.defineProperty({...report,remoteCheckedAt},'preparationMetrics',{value:{cacheReused:Boolean(existing),remoteCheckCoalesced:Boolean(coalesced),lockWaitMs,remoteCheckMs,verifyMs,totalMs:Date.now()-preparationStarted,reusedRepositories:existing?repos.length:report.preparation?.reusedRepositories??0,fetchRepositories:existing?0:repos.length-(report.preparation?.reusedRepositories??0)},enumerable:false});
  });
 }
+async function isUntrackedFinderMetadata(cwd, entry) {
+  if (!entry.startsWith('?? ')) return false;
+  const name = entry.slice(3);
+  if (path.basename(name) !== '.DS_Store') return false;
+  const file = path.resolve(cwd, name);
+  if (!within(cwd, file)) return false;
+
+  try {
+    const info = await lstat(file);
+    if (!info.isFile() || info.nlink !== 1 || await realpath(file) !== file) return false;
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== info.dev || opened.ino !== info.ino) return false;
+      const header = Buffer.alloc(8);
+      const {bytesRead} = await handle.read(header, 0, header.length, 0);
+      return bytesRead === header.length && header.readUInt32BE(0) === 1 && header.toString('latin1', 4) === 'Bud1';
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // Any file we cannot safely verify remains an unexplained modification.
+    return false;
+  }
+}
+
 async function verifySnapshotUnlocked(project, report) {
   const { id, sourceRoot, snapshotRoot, repos } = await settings(project, report.environment,{sourceOptional:true});
   if((await lstat(report.workspace)).isSymbolicLink())throw new Error('源码缓存工作区不能是符号链接');
@@ -230,7 +257,10 @@ async function verifySnapshotUnlocked(project, report) {
     if (!proof || await git(cwd, ['rev-parse', '--show-toplevel']) !== cwd || await git(cwd, ['rev-parse', 'HEAD']) !== proof.commit) throw new Error('源码已不同于本次分析快照');
     // Independently cloned child repositories are verified below, not untracked dirt in their parent.
     const children = repos.filter(x => x.path !== repo.path && within(cwd, path.resolve(workspace, x.path))).map(x => `:(exclude)${path.relative(cwd, path.resolve(workspace, x.path))}`);
-    if (await git(cwd, ['status', '--porcelain', '--untracked-files=all', '--', '.', ...children])) throw new Error('源码快照存在本地修改，请重新分析');
+    const status = await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.', ...children]);
+    for (const entry of status.split('\0').filter(Boolean)) {
+      if (!await isUntrackedFinderMetadata(cwd, entry)) throw new Error('源码快照存在本地修改，请重新分析');
+    }
   }
   return report;
 }
