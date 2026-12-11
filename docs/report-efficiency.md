@@ -312,3 +312,9 @@ Accepted native host tools remain owned by their original job/thread/turn even i
 transform_dataset 对持久保存的非层级数据逐块读取、校验、转换及写入。源范围、全部分块和逻辑摘要通过后，输出才发布完整清单。原配方继续保留所有原列；新配方可显式给出 keepColumns，按需保留主键、关联字段、证据字段和派生列。展开长 JSON 时优先保留必要列，原始 JSON 留在源数据集，避免每条派生行重复写入。若要保留无效 JSON，投影须同时保留原文与解析状态。已保存的长字段或旧版展开结果可以同样筛选，不需重复业务取数。
 
 验收逐行对照实际输出并检查来源。全局树遍历和同时持有多份源数据的运算仍有各自的内存成本；先按用途生成窄表，再关联或汇总可降低负载。
+
+## 已保存数据的分月工作簿
+
+维护者可以从原任务完整数据集运行 `node scripts/export-saved-monthly-workbooks.mjs <dataDir> <jobId> <planName.json>`。计划放在原任务的 `working` 目录中，指定原数据集范围 `scope`、预算月 `months`、模板分表 `sheets`，以及独立核对的 `expected`。每个分表声明 `name`、`datasetRef`、`dataHash`、`periodColumn` 和有序的 `columns`。列映射声明 `field`、`label`，金额列另标记 `amount: true`。独立基准按月份和分表记录 `rows`、`evidence` 和 `amounts`，金额列的基准包含精确十进制文本 `sum` 和空单元格数量 `blanks`。
+
+入口不连接生产数据源。每次打开一个月份的写入器，流式读取原数据块并校验数据摘要，逐行写入工作簿。工作簿与独立基准对账后才写入该月检查点。重跑须使用原计划，已通过的月份按文件摘要复核后跳过，未提交的月份重新执行。若源数据不足以确定金额，需先补齐既有核验基准或确认新的汇总口径，不能用工作簿自己汇总的结果替代独立基准。
