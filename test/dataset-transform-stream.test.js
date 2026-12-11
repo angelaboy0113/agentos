@@ -71,3 +71,31 @@ test('bad final digest unwinds previously written output chunks and leaves the o
  await writeFile(file,original);
  assert.equal((await ds.transform({...args,datasetRef:ref})).rowCount,5);
 });
+
+test('scalar array expansion streams dates in source order and distinguishes null elements from empty arrays',async t=>{
+ const source={...data,rows:[
+  {id:'001',payload:'["2026-10-03","2026-10-01","2026-10-03"]',amount:'1.10'},
+  {id:'002',payload:'[null,9007199254740993,"00007"]',amount:'2.00'},
+  {id:'003',payload:'[]',amount:null}
+ ]};
+ const {store,ref,ds}=await fixture(t,source);
+ const recipe={datasetRef:ref,keyColumn:'id',scopeEvidence:'complete synthetic cohort',
+  json:{column:'payload',records:'scalar_array',empty:'keep',rowKey:'derived_key',
+   fields:[{path:[],as:'value',missing:'null',presenceAs:'presence'}]}};
+ const expanded=await ds.transform(recipe);
+ const {data:output}=await store.get(expanded.datasetRef);
+ assert.deepEqual(output.rows.map(row=>[row.id,row.value,row.presence]),[
+  ['001','2026-10-03','present'],['001','2026-10-01','present'],['001','2026-10-03','present'],
+  ['002',null,'present'],['002','9007199254740993','present'],['002','00007','present'],['003',null,'missing']
+ ]);
+ const summary=await ds.summarize({datasetRef:expanded.datasetRef,groupColumns:['id'],
+  aggregates:[{op:'collect_text',column:'value',as:'display',format:'join',separator:'；',
+   nulls:'exclude',distinct:false,order:'source'}]});
+ const {data:grouped}=await store.get(summary.datasetRef);
+ assert.deepEqual(grouped.rows.map(row=>row.display),['2026-10-03；2026-10-01；2026-10-03','9007199254740993；00007',null]);
+ await assert.rejects(ds.transform({...recipe,json:{...recipe.json,records:'array'}}),/必须为对象/);
+ const opened=await ds.openTransformRows(expanded.datasetRef);
+ await verifyPeriodDataset(opened.data,()=>assert.fail('must not materialize a transform ancestor'),{
+  openRows:datasetRef=>ds.openTransformRows(datasetRef),rowStream:opened.rows
+ });
+});

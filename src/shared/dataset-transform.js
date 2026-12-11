@@ -82,16 +82,33 @@ function prepareTransform(args,base) {
  };
  if(args.json){
   const j=args.json;column(j.column);
+  const scalarArray=j.records==='scalar_array';
   const pathValid=p=>Array.isArray(p)&&p.every(k=>typeof k==='string'&&k.length>0&&!['__proto__','prototype','constructor'].includes(k)||Number.isSafeInteger(k)&&k>=0);
-  if(Object.keys(j).some(k=>!['column','path','records','empty','fields','rowKey','invalid','statusAs'].includes(k))||!pathValid(j.path??[])||!['array','object'].includes(j.records)||!['keep','drop','error'].includes(j.empty)||!Array.isArray(j.fields)||!j.fields.length||typeof j.rowKey!=='string'||columns.includes(j.rowKey)||!j.rowKey||['__proto__','constructor','prototype'].includes(j.rowKey))bad('JSON整理需要实际列、path、records=array/object、empty规则、fields和独立rowKey');
+  if(Object.keys(j).some(k=>!['column','path','records','empty','fields','rowKey','invalid','statusAs'].includes(k))||!pathValid(j.path??[])||!['array','object','scalar_array'].includes(j.records)||!['keep','drop','error'].includes(j.empty)||!Array.isArray(j.fields)||!j.fields.length||typeof j.rowKey!=='string'||columns.includes(j.rowKey)||!j.rowKey||['__proto__','constructor','prototype'].includes(j.rowKey))bad('JSON整理需要实际列、path、records=array/object/scalar_array、empty规则、fields和独立rowKey');
   if(!['error','keep',undefined].includes(j.invalid)||j.invalid==='keep'&&!j.statusAs)bad('保留无效JSON须显式invalid=keep及独立statusAs，不能补成有效空值');
-  const names=new Set([...columns,j.rowKey]);if(j.statusAs){if(typeof j.statusAs!=='string'||!j.statusAs||names.has(j.statusAs)||['__proto__','constructor','prototype'].includes(j.statusAs))bad('JSON解析状态列无效');names.add(j.statusAs);}for(const f of j.fields){if(Object.keys(f).some(k=>!['path','as','missing','presenceAs'].includes(k))||!pathValid(f.path)||!['null','error'].includes(f.missing)||typeof f.as!=='string'||!f.as||names.has(f.as)||['__proto__','constructor','prototype'].includes(f.as))bad('JSON字段须显式path、唯一as、missing=null/error');names.add(f.as);if(f.presenceAs){if(typeof f.presenceAs!=='string'||names.has(f.presenceAs)||['__proto__','constructor','prototype'].includes(f.presenceAs))bad('JSON存在性列无效');names.add(f.presenceAs);}}
+  const names=new Set([...columns,j.rowKey]);if(j.statusAs){if(typeof j.statusAs!=='string'||!j.statusAs||names.has(j.statusAs)||['__proto__','constructor','prototype'].includes(j.statusAs))bad('JSON解析状态列无效');names.add(j.statusAs);}for(const f of j.fields){if(Object.keys(f).some(k=>!['path','as','missing','presenceAs'].includes(k))||!pathValid(f.path)||scalarArray&&f.path.length!==0||!['null','error'].includes(f.missing)||typeof f.as!=='string'||!f.as||names.has(f.as)||['__proto__','constructor','prototype'].includes(f.as))bad('JSON字段须显式path、唯一as、missing=null/error');names.add(f.as);if(f.presenceAs){if(typeof f.presenceAs!=='string'||names.has(f.presenceAs)||['__proto__','constructor','prototype'].includes(f.presenceAs))bad('JSON存在性列无效');names.add(f.presenceAs);}}
   const lookup=(obj,path)=>{let v=obj;for(const k of path){if(v===null||typeof v!=='object'||!Object.hasOwn(v,k))return {found:false,value:null};v=v[k];}return {found:true,value:v};};
   columns.splice(0,columns.length,...names);
   jsonRows=function*(row){
-   const raw=row[j.column];let records,status='parsed',invalid=false;if(raw===null||raw==='')records=[];else{let parsed;try{parsed=parseExactJson(raw);}catch(error){if(j.invalid!=='keep'||!error.jsonReason)throw error;invalid=true;invalidRows++;if(error.jsonReason==='duplicate_key')duplicateKeyRows++;status=error.jsonReason==='duplicate_key'?'duplicate_json_key':'invalid_json';records=[null];}if(!invalid){const selected=lookup(parsed,j.path??[]);if(!selected.found)bad('JSON记录路径不存在，不可当成空集合');records=j.records==='array'?selected.value:[selected.value];if(!Array.isArray(records))bad('JSON记录不是声明的数组');}}
+   const raw=row[j.column];let records,status='parsed',invalid=false;if(raw===null||raw==='')records=[];else{let parsed;try{parsed=parseExactJson(raw);}catch(error){if(j.invalid!=='keep'||!error.jsonReason)throw error;invalid=true;invalidRows++;if(error.jsonReason==='duplicate_key')duplicateKeyRows++;status=error.jsonReason==='duplicate_key'?'duplicate_json_key':'invalid_json';records=[null];}if(!invalid){const selected=lookup(parsed,j.path??[]);if(!selected.found)bad('JSON记录路径不存在，不可当成空集合');records=j.records==='object'?[selected.value]:selected.value;if(!Array.isArray(records))bad('JSON记录不是声明的数组');}}
    const emptyRecord=!records.length;if(emptyRecord){emptyRows++;if(j.empty==='error')bad('JSON记录为空，须明确保留或排除');if(j.empty==='keep')records=[null];status='empty';}
-   for(const [index,record]of records.entries()){if(!emptyRecord&&!invalid&&(record===null||typeof record!=='object'||Array.isArray(record)))bad('JSON每条记录必须为对象');const out={...row,[j.rowKey]:datasetHash([row[args.keyColumn],index])};if(j.statusAs)out[j.statusAs]=status;for(const f of j.fields){const x=record===null?{found:false,value:null}:lookup(record,f.path);if(!x.found&&!invalid&&f.missing==='error')bad('JSON字段路径缺失，不能补成真实null');if(x.value!==null&&typeof x.value==='object')bad('JSON字段不是标量；显式选择嵌套字段，不把对象转占位文字');out[f.as]=x.value;if(f.presenceAs)out[f.presenceAs]=x.found?'present':'missing';}yield out;}
+   for(const [index,record] of records.entries()){
+    const missingRecord=emptyRecord||invalid;
+    if(!missingRecord){
+     if(scalarArray&&record!==null&&typeof record==='object')bad('JSON标量数组不能包含对象或嵌套数组');
+     if(!scalarArray&&(record===null||typeof record!=='object'||Array.isArray(record)))bad('JSON每条记录必须为对象；标量数组应声明records=scalar_array');
+    }
+    const out={...row,[j.rowKey]:datasetHash([row[args.keyColumn],index])};
+    if(j.statusAs)out[j.statusAs]=status;
+    for(const field of j.fields){
+     const cell=missingRecord?{found:false,value:null}:lookup(record,field.path);
+     if(!cell.found&&!invalid&&field.missing==='error')bad('JSON字段路径缺失，不能补成真实null');
+     if(cell.value!==null&&typeof cell.value==='object')bad('JSON字段不是标量；显式选择嵌套字段，不把对象转占位文字');
+     out[field.as]=cell.value;
+     if(field.presenceAs)out[field.presenceAs]=cell.found?'present':'missing';
+    }
+    yield out;
+   }
 
   };
  }
@@ -120,7 +137,7 @@ function prepareTransform(args,base) {
  }
  function finish(rows){
   const audit={inputCount,...hierarchyAudit,...(args.json?{jsonInputRows:inputCount,jsonEmptyRows:emptyRows,jsonInvalidRows:invalidRows,jsonDuplicateKeyRows:duplicateKeyRows,jsonOutputRows:outputCount,numericValues:'original_json_lexemes_as_text'}:{}),outputCount};
-  const version=keep?'tree-filter-project-v4':args.json?'tree-filter-json-v3':conversions.length?'tree-filter-text-v2':'tree-filter-v1';
+  const version=args.json?.records==='scalar_array'?'tree-filter-scalar-array-v5':keep?'tree-filter-project-v4':args.json?'tree-filter-json-v3':conversions.length?'tree-filter-text-v2':'tree-filter-v1';
   return {rows,columns:outputColumns,numericColumns:(base.numericColumns??[]).filter(c=>!keep||keep.includes(c)),
    complete:true,readAt:base.readAt,readThroughAt:base.readThroughAt??base.readAt,snapshotId:base.snapshotId,
    derivation:{kind:'dataset_transform',version,args:structuredClone(args),audit}};
@@ -128,7 +145,7 @@ function prepareTransform(args,base) {
  return {count,mapRow,hierarchyRows,finish};
 }
 
-export const transformVersions=['tree-filter-v1','tree-filter-text-v2','tree-filter-json-v3','tree-filter-project-v4'];
+export const transformVersions=['tree-filter-v1','tree-filter-text-v2','tree-filter-json-v3','tree-filter-project-v4','tree-filter-scalar-array-v5'];
 
 export function transformDataset(args,base){
  const transform=prepareTransform(args,base),rows=[];
