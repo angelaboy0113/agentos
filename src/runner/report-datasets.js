@@ -372,6 +372,7 @@ export class ReportDatasets {
   if(keys.size>this.maxRows)throw new ReportInputError('合并后超过报表行数上限；未生成文件');
   const headers=args.columns.map(c=>c?.label);if(headers.some(x=>typeof x!=='string'||!x.trim()||x.length>80)||new Set(headers).size!==headers.length)throw new ReportInputError('列标题应唯一且不超过80字符');
   const expandWindow=async e=>{
+   if(e?.op==='concat')return e;
    if(e?.op==='field'){
     const source=sources.get(e.source);const w=source&&await this.windowField(source,e.column);
     if(w){if(!source.columns.includes(w.count)||!source.columns.includes(w.denominator))throw new ReportInputError('窗口占比需要原始去重数量和分母分量参与核验；使用包含这两列的窗口来源，不只复制百分比文本');return {op:'percentage',args:[{...e,column:w.count},{...e,column:w.denominator}],precision:w.precision,zeroDenominator:w.zeroDenominator};}
@@ -379,15 +380,33 @@ export class ReportDatasets {
    return Array.isArray(e?.args)?{...e,args:await Promise.all(e.args.map(expandWindow))}:e;
   };
   args={...args,columns:await Promise.all(args.columns.map(async c=>({...c,value:await expandWindow(c.value)})))};
-  const validate=(e,depth=0)=>{if(!e||typeof e!=='object')throw new ReportInputError('报表列计算过于复杂');
-   if(e.op==='constant'){if(!depth)throw new ReportInputError('常量只允许作为计算参数');decimal(e.value);return;}
+  const validate=(e,depth=0,text=false)=>{if(!e||typeof e!=='object')throw new ReportInputError('报表列计算过于复杂');
+   if(e.op==='constant'){
+    if(!depth)throw new ReportInputError('常量只允许作为计算参数');
+    if(text){if(typeof e.value!=='string'||e.value.length>32767)throw new ReportInputError('拼接常量必须是文本且不超过32767字符');}
+    else decimal(e.value);
+    return;
+   }
    if(e.op==='key')return;
-   if(e.op==='field'){const s=sources.get(e.source);if(!s?.columns.includes(e.column)||e.missing!==undefined&&!['zero','empty'].includes(e.missing))throw new ReportInputError('报表字段引用无效');return;}
+   if(e.op==='field'){const s=sources.get(e.source);if(!s?.columns.includes(e.column)||e.missing!==undefined&&!['zero','empty',...(text?['null']:[])].includes(e.missing))throw new ReportInputError('报表字段引用无效');return;}
+   if(e.op==='concat'){
+    if(depth||!Array.isArray(e.args)||e.args.length<2||e.args.length>32||e.args.some(part=>!['key','field','constant'].includes(part?.op)))throw new ReportInputError('concat仅支持作为文本列使用，需提供2至32个字段、主键或文本常量');
+    e.args.forEach(part=>validate(part,1,true));
+    return;
+   }
    if(!['add','subtract','min','percentage','divide'].includes(e.op)||!Array.isArray(e.args)||e.args.length<2)throw new ReportInputError('仅支持key、field、add、subtract、min固定计算，不接受表达式');e.args.forEach(x=>validate(x,depth+1));};
-  args.columns.forEach(c=>{validate(c.value);if(c.value.op==='percentage')percentage('0','1',c.value);if(c.value.op==='divide')divide('0','1',c.value);});
+  args.columns.forEach(c=>{validate(c.value);if(c.value.op==='concat'&&c.total===true)throw new ReportInputError('文本拼接列不能标记total');if(c.value.op==='percentage')percentage('0','1',c.value);if(c.value.op==='divide')divide('0','1',c.value);});
   const evaluate=(e,key)=>{
    if(e.op==='key')return key;
-   if(e.op==='field'){const row=sources.get(e.source).map.get(key);const v=row?.[e.column];if(v===undefined||v===null){if(e.missing==='zero')return '0';if(e.missing==='empty')return '';throw new ReportInputError('报表有缺失值；必须明确缺失值的业务处理规则');}return v;}
+   if(e.op==='field'){const row=sources.get(e.source).map.get(key);const v=row?.[e.column];if(v===undefined||v===null){if(e.missing==='zero')return '0';if(e.missing==='empty')return '';if(e.missing==='null')return null;throw new ReportInputError('报表有缺失值；必须明确缺失值的业务处理规则');}return v;}
+   if(e.op==='concat'){
+    const parts=e.args.map(part=>evaluate(part,key));
+    if(parts.includes(null))return null;
+    if(parts.some(value=>!['string','number','boolean'].includes(typeof value)))throw new ReportInputError('文本拼接仅支持标量字段；请先提取具体字段');
+    const value=parts.join('');
+    if(value.length>32767)throw new ReportInputError('拼接结果超过32767字符，未截断或生成文件');
+    return value;
+   }
    if(e.op==='constant')return String(e.value);if(e.op==='divide'){if(e.args.length!==2)throw new Error('divide requires two operands');return divide(evaluate(e.args[0],key),evaluate(e.args[1],key),e);}if(e.op==='percentage'){if(e.args.length!==2)throw new ReportInputError('percentage requires two operands');return percentage(evaluate(e.args[0],key),evaluate(e.args[1],key),e);}
    const values=e.args.map(x=>decimal(evaluate(x,key)));let v=values[0];for(const n of values.slice(1))v=e.op==='add'?v+n:e.op==='subtract'?v-n:v<n?v:n;return format(v);
   };
@@ -513,7 +532,7 @@ export class ReportDatasets {
   if(missing.length||extra.length)throw new ReportInputError(`清单覆盖未通过：应有${expected.size}个对象，实际${actual.size}个；遗漏${missing.length}个、多出${extra.length}个。补齐后重做草稿，不能把单户抽样当完整清单。`);
   const sources=new Map();for(const s of draft.sources){const source=await this.restore(s.datasetRef);if(source)await this.verifyDerived(source,validation);if(!source?.complete)throw new ReportInputError('来源已失效，需要重新取数');sources.set(s.name,source);}
   const required=new Set();
-  const leaves=(e,numeric)=>{if(e.op==='field'&&numeric)required.add(e.source+':'+e.column);for(const child of e.args??[])leaves(child,true);};
+  const leaves=(e,numeric)=>{if(e.op==='concat')return;if(e.op==='field'&&numeric)required.add(e.source+':'+e.column);for(const child of e.args??[])leaves(child,true);};
   for(const c of draft.columns)leaves(c.value,data.numericColumns?.includes(c.label)||c.total===true);
   if(!Array.isArray(args.checks))throw new ReportInputError('checks必须为分量合计核验数组');
   const totals=[],proofs=[],checkErrors=[],seenChecks=new Set();const times=[population,data,...sources.values()];
@@ -558,7 +577,7 @@ export class ReportDatasets {
     if(index.size!==expected.size||[...expected].some(k=>!index.has(k)))throw new ReportInputError('期间独立基准覆盖不完整');
    }
 
-   const uses=[];const findUses=e=>{if(e.op==='field'&&e.source===c.source&&e.column===c.column)uses.push(e);for(const child of e.args??[])findUses(child);};draft.columns.forEach(col=>findUses(col.value));
+   const uses=[];const findUses=e=>{if(e.op==='concat')return;if(e.op==='field'&&e.source===c.source&&e.column===c.column)uses.push(e);for(const child of e.args??[])findUses(child);};draft.columns.forEach(col=>findUses(col.value));
    const missingPolicy=uses.length&&uses.every(e=>e.missing==='zero')?'zero':uses.length&&uses.every(e=>e.missing==='empty')?'empty':'error';
    const sum=(d,col,filter=()=>true,policy='error')=>{
     let value=0n,known=0,missing=0;
@@ -604,4 +623,4 @@ const hash=datasetHash;
 function uniqueKeys(data,column){const keys=new Set();for(const row of data.rows){const key=row[column];if(typeof key!=='string'||!key||keys.has(key))throw new ReportInputError('覆盖核验主键必须为非空唯一字符串；同一对象多月份/分类不是唯一维度，不要丢弃重复行；一对多请用linked_group_dataset按实际明细粒度分组，保留无明细主对象用join.type=left');keys.add(key);}return keys;}
 function queryPreview(definition){return definition?{sql:definition.sql.slice(0,200),params:definition.params.slice(0,3).map(v=>v.slice(0,80)),limited:definition.sql.length>200||definition.params.length>3||definition.params.some(v=>v.length>80)}:undefined;}
 
-function requiredChecks(data){const required=new Map();const walk=(e,numeric)=>{if(e.op==='field'&&numeric)required.set(e.source+':'+e.column,{source:e.source,column:e.column});for(const c of e.args??[])walk(c,true);};for(const c of data.reportDraft.columns)walk(c.value,data.numericColumns?.includes(c.label)||c.total===true);return [...required.values()];}
+function requiredChecks(data){const required=new Map();const walk=(e,numeric)=>{if(e.op==='concat')return;if(e.op==='field'&&numeric)required.set(e.source+':'+e.column,{source:e.source,column:e.column});for(const c of e.args??[])walk(c,true);};for(const c of data.reportDraft.columns)walk(c.value,data.numericColumns?.includes(c.label)||c.total===true);return [...required.values()];}

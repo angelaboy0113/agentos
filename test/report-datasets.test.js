@@ -30,6 +30,27 @@ test('decimal union joins calculate financial balances exactly and preserve othe
  await assert.rejects(d.compose({...compose(a.datasetRef),columns:[{label:'x',value:{op:'eval',args:['process.env']}}]}),/仅支持/);
  await assert.rejects(d.compose({...compose(a.datasetRef),columns:[{label:'x',value:field('s2')}]}),/引用无效/);
 });
+test('compose and finalize text intervals without numeric proofs or CSV formula execution', async t=>{
+ const directory=await mkdtemp(path.join(os.tmpdir(),'agentos-report-text-'));
+ t.after(()=>rm(directory,{recursive:true,force:true}));
+ const engine=new ReportDatasets({maxRows:10,directory});
+ const source=await engine.collect({...statement,columns:['dealer','start','end']},pages([
+  {dealer:'1',start:'2026-10-01',end:'2026-10-02'},
+  {dealer:'2',start:'=protected',end:'10'},
+  {dealer:'3',start:'2026-10-01',end:null}
+ ]));
+ const concat={op:'concat',args:[field('s1','start','null'),{op:'constant',value:' ~ '},field('s1','end','null')]};
+ const input={sources:[{name:'s1',datasetRef:source.datasetRef,keyColumn:'dealer'}],columns:[{label:'日期区间',value:concat}]};
+ const draft=await engine.compose(input);
+ assert.deepEqual(draft.preview,[['2026-10-01 ~ 2026-10-02'],['=protected ~ 10'],[null]]);
+ assert.deepEqual(draft.finalization.requiredChecks,[]);
+ assert.deepEqual(draft.totals,{});
+ const final=await engine.finalize({datasetRef:draft.datasetRef,requirement:'按编号导出日期区间',expectedColumns:draft.columns,scopeEvidence:'完整原始对象范围',populationRef:source.datasetRef,populationKey:'dealer',columnRules:[{label:'日期区间',definition:'两端原样拼接，任一为空则整格空',evidence:'导出日期区间规则'}],checks:[]});
+ const csv=await readFile(path.join(directory,final.exportFile.filename),'utf8');
+ assert.match(csv,/'=protected ~ 10/);
+ await assert.rejects(engine.compose({...input,columns:[{...input.columns[0],total:true}]}),/不能标记total/);
+ await assert.rejects(engine.compose({...input,columns:[{label:'日期',value:{op:'concat',args:[{op:'eval',value:'x'},field('s1','start')]}}]}),/concat仅支持/);
+});
 test('duplicates, missing values, foreign refs and revoked authorization cannot silently export',async t=>{
  const root=await mkdtemp(path.join(os.tmpdir(),'agentos-report-'));t.after(()=>rm(root,{recursive:true,force:true}));
  let allowed=true;const d=new ReportDatasets({maxRows:1000,directory:root,authorize:async()=>{if(!allowed)throw new Error('expired');}});
