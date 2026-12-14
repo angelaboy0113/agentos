@@ -664,6 +664,13 @@ export class JsonStore {
         delete job.websiteRetry;
         if(!event.result?.modelCapacityWaiting){delete job.modelCheckpoint;delete job.modelRecovery;}
         job.result = event.result ?? null;
+        if(job.result?.prdDesignReview){
+          const current=state.questions?.[job.questionId];
+          if(current?.prd&&job.prd?.revision===job.result.prdDesignReview.revision
+              &&(job.questionGeneration??current.generation)===current.generation){
+            job.result.prdDesignReview.generation=current.generation;
+          }else delete job.result.prdDesignReview;
+        }
         job.status = event.result?.outcome === 'blocked' ? 'blocked' : needsClarification(job, event.result)
           ? 'awaiting_clarification'
           : nextStage(job.workflow, job.stage) ? 'awaiting_approval' : 'completed';

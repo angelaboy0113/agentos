@@ -114,7 +114,9 @@ async function encodeNative(dataDir,job,request){
 // Resolve task-local Markdown before the independent review. Keep this exact
 // snapshot for validation and rendering, even if the working copy changes.
 export async function resolvePrdMarkdown(dataDir,job,result){
- if(job.taskIntent!=='analysis'||!['ready','partial'].includes(result.outcome)
+ const reviewWait=result.outcome==='needs_clarification'&&job.prd?.auto&&result.handoff?.checks?.some(
+   c=>c.id==='prd-design-review'&&c.status==='passed'&&c.required===false);
+ if(job.taskIntent!=='analysis'||(!reviewWait&&!['ready','partial'].includes(result.outcome))
     ||!result.documentRequests?.some(r=>r.format==='md'&&typeof r.content!=='string'))return result;
  if(!job.prd&&!onlinePrdRevisionRequested(currentUserQuestion(job)))return result;
  const documentRequests=[];

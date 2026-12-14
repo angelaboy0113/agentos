@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { runLarkCli } from './lark-cli.js';
 import { reportFile } from '../shared/report-files.js';
+import {setTimeout as delay} from 'node:timers/promises';
+import {currentDesignReview,reviewFigureKeys} from '../shared/prd-design-review.js';
 import {draftKind} from '../shared/prd-design-inputs.js';
 import { readPrdDesignReference } from '../shared/image-generation.js';
 import { previousPrdDelivery, prdHighlightChanges, readPrdRevisionBaseline } from '../shared/prd-revision.js';
@@ -50,9 +52,29 @@ async function documentChildren(call, doc) {
   return items;
 }
 
+// Retry only transient reads. Replaying a create, insert, move, or ACL mutation
+// after a timeout can duplicate a document or put an image on the wrong page.
+export async function prdCloudCall(call,args,options,wait=delay){
+  const read=args[0]==='api'&&args[1]==='GET'||args[0]==='docs'&&args[1]==='+fetch'
+    ||args[0]==='drive'&&args[1]==='+member-list';
+  for(let i=0;;i++){
+    try{return await call(args,options);}
+    catch(error){
+      if(!read||i>=2||authError(error)
+        ||!/(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|timed? out|timeout|socket hang up|\b(?:429|502|503|504|524)\b)/i.test(String(error?.code)+' '+error?.message))throw error;
+      await wait(500*2**i);
+    }
+  }
+}
+
 async function insertInlineImages(call, cwd, doc, figures) {
   let blocks = await documentChildren(call, doc);
-  for (const { key, caption, artifact: { file } } of figures) {
+  // Feishu str_replace matches substrings. Resolve "form-history" before
+  // "form", while preserving the document's order at the actual anchors.
+  const collide=figures.some(({key})=>figures.some(f=>f.key!==key&&f.key.startsWith(key)));
+  const queue=collide?figures.toSorted((a,b)=>b.key.length-a.key.length):figures;
+  const positions=new Map();
+  for (const { key, caption, artifact: { file } } of queue) {
     const anchors = blocks.filter(block => paragraph(block) === marker(key));
     if (anchors.length !== 1 || !validToken.test(anchors[0].block_id)) throw Error('PRD_IMAGE_ANCHOR');
     const anchor = anchors[0].block_id;
@@ -81,6 +103,13 @@ async function insertInlineImages(call, cwd, doc, figures) {
       || blocks.some(b => paragraph(b) === marker(key))) {
       throw Error('PRD_IMAGE_POSITION');
     }
+    positions.set(key,{blockId:blocks[index].block_id,token:images[0].image.token});
+  }
+  let previous=-1;
+  for(const {key,caption} of figures){
+    const {blockId,token}=positions.get(key),index=blocks.findIndex(b=>b.block_id===blockId);
+    if(index<=previous||paragraph(blocks[index])!==caption||blocks[index+1]?.image?.token!==token)throw Error('PRD_IMAGE_POSITION');
+    previous=index;
   }
 }
 
@@ -191,7 +220,7 @@ export class PrdCloudDelivery {
 
   wake(questionId) {
     if (this.workers.has(questionId) || this.closed) return;
-    const task = this.deliver(questionId).then(() => this.deliver(questionId, true)).catch(() => console.error('[prd-doc] delivery deferred'));
+    const task = this.deliver(questionId).then(() => this.deliver(questionId, 'design')).then(() => this.deliver(questionId, true)).catch(() => console.error('[prd-doc] delivery deferred'));
     this.workers.set(questionId, task);
     task.finally(() => this.workers.delete(questionId)).catch(() => {});
   }
@@ -208,7 +237,13 @@ export class PrdCloudDelivery {
       for (const q of Object.values(state.questions ?? {})) {
         if (!q.prd || q.withdrawnAt) continue;
         const job = questionJob(state,q.id);
-        if (job?.prdBodyCheckpoint && job.prdBodyCheckpoint.generation === q.generation && job.prdBodyCheckpoint.revision === job.prd?.revision
+        const design=currentDesignReview(q,job);
+        if(design){
+          const saved=q.prd.designDelivery;
+          if(saved?.revision!==design.revision || ['pending','created','body_verified','image_verified','shared','authorization_required'].includes(saved.phase)
+            ||recheckArtifacts&&saved.phase==='artifacts_missing')ready.push(q.id);
+        }
+        if (job?.prdBodyCheckpoint && !(design&&q.prd.designDelivery?.revision===design.revision&&q.prd.designDelivery.sentAt) && job.prdBodyCheckpoint.generation === q.generation && job.prdBodyCheckpoint.revision === job.prd?.revision
           && !(q.prd.delivery?.revision === job.prd.revision && q.prd.delivery.sentAt)
           && (q.prd.previewDelivery?.revision !== job.prd.revision
             || ['pending','created','body_verified','image_verified','shared','authorization_required'].includes(q.prd.previewDelivery.phase)
@@ -241,35 +276,39 @@ export class PrdCloudDelivery {
     await Promise.allSettled(this.workers.values());
   }
 
-  async deliver(id, preview = false) {
-    const deliveryKey = preview ? 'previewDelivery' : 'delivery';
+  async deliver(id, mode = false) {
+    const illustrated=mode==='design',preview=mode===true,final=!preview&&!illustrated;
+    const deliveryKey = illustrated ? 'designDelivery' : preview ? 'previewDelivery' : 'delivery';
     const { store } = this.context;
     const snapshot = await stateView(store, state => {
       const q = state.questions[id], job = questionJob(state, id);
       if (!q?.prd || q.withdrawnAt || q.archivedAt || !job?.prd || job.prd.exportRevision !== job.prd.revision) return null;
       const finalReady = job.status === 'completed' && job.result?.outcome === 'ready';
+      const cp=currentDesignReview(q,job);
+      if(illustrated)return cp ? {q,job,cp} : null;
+      if(preview&&cp&&q.prd.designDelivery?.revision===cp.revision&&q.prd.designDelivery.sentAt)return null;
       if (preview ? q.prd.delivery?.revision === job.prd.revision && q.prd.delivery.sentAt
         || job.prdBodyCheckpoint?.generation !== q.generation || job.prdBodyCheckpoint?.revision !== job.prd.revision
         : !finalReady) return null;
       return { q, job };
     });
     if (!snapshot) return;
-    const { q, job } = snapshot, revision = job.prd.revision;
+    const { q, job, cp } = snapshot, revision = job.prd.revision;
     const config = this.publisherFor(q, job.prd.revision, deliveryKey);
     if (q.prd[deliveryKey]?.revision === revision && q.prd[deliveryKey].sentAt) return;
-    if (!preview && q.prd[deliveryKey] && q.prd[deliveryKey].revision !== revision && !q.prd[deliveryKey].sentAt) return;
+    if (final && q.prd[deliveryKey] && q.prd[deliveryKey].revision !== revision && !q.prd[deliveryKey].sentAt) return;
     const inline = job.prd.inlinePrototypes === true;
-    const eligible = (job.reportFiles ?? []).filter(file => file.questionGeneration === q.generation && reportEligible(job, file));
+    const eligible = illustrated ? cp.files : (job.reportFiles ?? []).filter(file => file.questionGeneration === q.generation && reportEligible(job, file));
     const prototypes = eligible.filter(f => f.format === 'png');
     const currentMarkdown = preview ? job.prdBodyCheckpoint.file : eligible.findLast(f => f.format === 'md');
     const reviewedMarkdown = inline && !currentMarkdown ? reviewedPrdArtifacts(job,q.generation,'md').at(-1) : null;
     // A text revision can keep images reviewed again in the current handoff.
     // A current image with the same anchor always takes precedence.
-    const reviewedPrototypes = !preview && inline && job.prd.processDesign && job.analysisSourceSnapshot?.cacheKey
+    const reviewedPrototypes = final && inline && job.prd.processDesign && job.analysisSourceSnapshot?.cacheKey
       ? reviewedPrdArtifacts(job,q.generation,'png') : [];
     const files = preview ? [currentMarkdown] : [currentMarkdown ?? reviewedMarkdown, ...(inline ? [...reviewedPrototypes, ...prototypes] : [prototypes.at(-1)])];
     const previous = preview ? null : previousPrdDelivery(q, revision);
-    const digest = prdIntentDigest([id, q.chatId, revision, q.generation, ...files.map(f => f?.sha256)]);
+    const digest = prdIntentDigest([id, q.chatId, revision, q.generation, ...(illustrated?['design',cp.digest]:[]), ...files.map(f => f?.sha256)]);
     let delivery = q.prd[deliveryKey]?.revision === revision ? q.prd[deliveryKey] : { revision, digest, phase: 'pending' };
     // Rebind only the pre-creation record from a missing current draft. Once
     // cloud creation starts, the original digest remains a hard guard.
@@ -283,9 +322,13 @@ export class PrdCloudDelivery {
       const changed = await store.transact(state => {
         const fresh = state.questions[id];
         if (fresh?.withdrawnAt || fresh.archivedAt || fresh.generation !== q.generation || questionJob(state, id)?.prd?.revision !== revision) throw Error('PRD_SCOPE_CHANGED');
+        if(illustrated){
+          if(currentDesignReview(fresh,questionJob(state,id))?.digest!==cp.digest)throw Error('PRD_SCOPE_CHANGED');
+          if(['creating','sharing'].includes(phase)&&fresh.prd.messages?.some(m=>!m.applied&&(m.text||m.attachments?.length||m.draftLinks)))throw Error('PRD_SCOPE_CHANGED');
+        }
         const prior = fresh.prd[deliveryKey];
         if (prior?.revision === revision && prior.digest !== digest && !mayRebind(prior)) throw Error('PRD_ARTIFACT_CHANGED');
-        if (!preview && prior?.sentAt && prior.revision !== revision) {
+        if (final && prior?.sentAt && prior.revision !== revision) {
           fresh.prd.deliveryHistory ??= {};
           fresh.prd.deliveryHistory[prior.revision] = prior;
         }
@@ -302,11 +345,11 @@ export class PrdCloudDelivery {
         await save('authorization_required', { notice: '已保留稿件，等待配置指定飞书账号与本群授权。' });
         return;
       }
-      if (!preview && !prdBusinessAligned(job, job.result)) {
+      if (final && !prdBusinessAligned(job, job.result)) {
         await save('artifacts_missing', { notice: '业务口径尚未确认齐全，本轮未发布。请在当前卡片补充已确认的规则。' });
         return;
       }
-      if (!preview && prdReviewBasisMissing(job, job.result).length) {
+      if (final && prdReviewBasisMissing(job, job.result).length) {
         await save('artifacts_missing', { notice: '需求背景、模块影响或页面依据尚未核验齐全，本轮未发布。' });
         return;
       }
@@ -320,7 +363,7 @@ export class PrdCloudDelivery {
       const raw = content.toString('utf8');
       if(!preview&&job.prd.independentReview){
         const digest=createHash('sha256').update(raw).digest('hex');
-        const receipt=job.result?.prdEditorialReview;
+        const receipt=illustrated?cp.review:job.result?.prdEditorialReview;
         if(receipt?.status!=='pass'||receipt.digest!==digest){
           await save('artifacts_missing',{notice:'稿件已保留，发布前需要独立审阅当前正文。'});
           return;
@@ -334,6 +377,11 @@ export class PrdCloudDelivery {
         return;
       }
       const keys = preview ? [] : inline ? prototypeAnchors(raw) : [null];
+      if(illustrated && (!reviewFigureKeys(job,raw)||keys.length!==cp.figures.length
+        ||keys.some((key,i)=>cp.figures[i].key!==key||images[i]?.receipt?.request?.imageGeneration?.prototypeKey!==key))){
+        await save('artifacts_missing',{notice:'原型与图文评审稿位置不一致，已保留本轮问题。'});
+        return;
+      }
       if (!preview && ((!keys.length && (!job.prd.fixedFinalSections || images.length)) || new Set(keys).size !== keys.length || (inline && (raw.match(/\[\[PROTOTYPE:/g)?.length ?? 0) !== keys.length))) {
         await save('artifacts_missing', { notice: '正文原型位置缺失或重复。请为每张图设置唯一的对应章节。' });
         return;
@@ -391,9 +439,10 @@ export class PrdCloudDelivery {
         .map(a => a.source.sha256);
       const baseline = previous ? await readPrdRevisionBaseline(dir, job, previous).catch(() => null) : null;
       const reviewedBody = prdMarkdown(raw, { prototypeHash: files[1]?.sha256, referenceHashes, tableRequired: !job.prd.fixedFinalSections, emphasisRequired: !preview });
-      const title = prdDocumentTitle(q, revision, job.prd.businessFinal, reviewedBody)+(preview?' · V1 正文评审稿':'');
+      const title = prdDocumentTitle(q, revision, job.prd.businessFinal, reviewedBody)+(illustrated?' · 图文评审稿（待确认）':preview?' · V1 正文评审稿':'');
       const body = job.prd.businessFinal ? reviewedBody.replace(/^#[ \t]+[^\r\n]+/, () => '# ' + title) : reviewedBody;
       let highlighted = prdHighlightChanges(baseline, body);
+      if (illustrated) highlighted=highlighted.replace(/^# .+$/m,'$&\n\n> **图文评审稿**　标为“评审待定”的内容仅供讨论，请在原卡确认后再按最终口径实施。');
       if (preview) highlighted = highlighted.replace(/^# .+$/m, '$&\n\n> **V1 正文评审稿**。原型仍在核验，完成后会在原卡补交。')
         .replace(/^\[\[PROTOTYPE:[a-z][a-z0-9-]{0,63}\]\][ \t]*$/gm, '（本处原型待补，当前请先评审正文。）');
       if (preview && flowchartIssue) {
@@ -410,7 +459,7 @@ export class PrdCloudDelivery {
       await mkdir(parent, { recursive: true, mode: 0o700 });
       const cwd = await mkdtemp(path.join(parent, 'export-'));
       try {
-        const call = (args, extra = {}) => this.cli(args, { cwd, profile: config.profile, cliEntry: this.context.config.feishu?.cliEntry, ...extra });
+        const call = (args, extra = {}) => prdCloudCall((a,o)=>this.cli(a,o),args, { cwd, profile: config.profile, cliEntry: this.context.config.feishu?.cliEntry, ...extra });
         const user = await call(['api', 'GET', '/open-apis/authen/v1/user_info', '--as', 'user', '--json']);
         if ((user.data?.open_id ?? user.open_id) !== config.ownerOpenId) {
           await save('authorization_required', { notice: '当前飞书用户身份与已登记的文档所有者不一致。' });
@@ -465,7 +514,7 @@ export class PrdCloudDelivery {
           const acl = await call(['drive', '+member-list', '--as', 'user', '--token', doc, '--type', 'docx']);
           const items = acl.data?.items ?? acl.data?.members ?? acl.items ?? [];
           if (!items.some(m => m.member_id === q.chatId && m.perm === 'edit' && m.member_type === 'openchat')) throw Error('PRD_ACL_READBACK');
-          await save('delivered', { sentAt: new Date().toISOString(), notice: preview ? 'V1 正文已送达，正在补齐原型。' : '飞书评审稿已创建，本群成员可编辑。',
+          await save('delivered', { sentAt: new Date().toISOString(), notice: illustrated ? '图文评审稿已送达，请在原卡确认剩余业务选择。' : preview ? 'V1 正文已送达，正在补齐原型。' : '飞书评审稿已创建，本群成员可编辑。',
             artifacts:{ generation:q.generation, markdownId:files[0].id,
               ...(reviewedMarkdown ? { markdownGeneration:reviewedMarkdown.questionGeneration } : {}),
               ...(inline ? { prototypeIds:figures.map(f => f.fileId) } : { prototypeId:files[1].id }) } });
@@ -482,7 +531,7 @@ export class PrdCloudDelivery {
         : '飞书文档或权限回读未完成，稿件已保留。请维护者核对记录后接续。' }).catch(() => {});
     } finally {
       await publishQuestion(this.context, id).catch(() => {});
-      if (!preview && delivery.sentAt) await this.onPublished?.(id);
+      if (illustrated || final && delivery.sentAt) await this.onPublished?.(id);
     }
   }
 }

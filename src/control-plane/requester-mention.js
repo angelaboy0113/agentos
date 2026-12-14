@@ -6,6 +6,12 @@ export function requesterMentionText(userId, message) {
   return `<at user_id="${userId}"></at> ${message}`;
 }
 
+export function prdClarificationMention(q,job,version) {
+  const text = requesterMentionText(q.senderId, '请在上方 PRD 卡片的输入框填写，并点「提交补充，继续整理」。');
+  return text && version ? {kind:'clarification',profile:q.profile,replyTo:q.messageId,text,
+    jobId:job?.id??null,requestKey:'prd:'+version,...(q.replyInThread?{replyInThread:true}:{})} : null;
+}
+
 export function conversationTerminalMention(turn) {
   if (turn.setupPending) return null;
   if (turn?.chatType !== 'group' || turn.outcome?.jobId || turn.outcome?.nextJobId) return null;

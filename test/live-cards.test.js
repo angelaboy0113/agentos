@@ -339,3 +339,31 @@ test('browser login diagnostics can refresh the card without sending another not
  await assert.rejects(update('错误收件人',{...mention,text:'<at user_id="ou_other"></at> 检查登录请求'}),/identity/);
  await assert.rejects(update('错误话题',{...mention,replyTo:'other'}),/identity/);
 });
+
+test('PRD preview switches only to its own pending form on the same card and never repeats a reminder', async t=>{
+  const {cards,calls,store}=await setup(t),key='question:question';
+  const {prdClarificationMention}=await import('../src/control-plane/requester-mention.js');
+  const q={id:'question',senderId:'ou_owner',generation:5,profile:'owner',messageId:destination.replyTo,
+    replyInThread:true,projectId:'project',prd:{messages:[],previewDelivery:{sentAt:'today',revision:3}}};
+  const job={questionId:q.id,id:'task',senderId:q.senderId,originProfile:q.profile,projectId:q.projectId,
+    prd:{revision:3},status:'awaiting_clarification',result:{investigation:{blocker:{kind:'user_input'}}}};
+  await store.transact(s=>{s.questions??={};s.conversations??=[];s.questions[q.id]=q;s.jobs.push(job);});
+  const preview={kind:'prd_preview',text:'<at user_id="ou_maintainer"></at> V1',requestKey:'preview:3',replyInThread:true,...destination};
+  const card={body:{elements:[]}},args={immediate:true,generation:5};
+  await cards.upsert(key,card,destination,{...args,terminalMention:preview});
+  const notice=prdClarificationMention(q,job,'5');
+  const update=terminalMention=>cards.upsert(key,card,destination,{...args,terminal:true,terminalMention});
+  for(const changed of [{text:'<at user_id="ou_other"></at>'},{requestKey:'prd:4'},{replyTo:'om_other'},
+    {jobId:'wrong'},{profile:'else'},{replyInThread:false},{text:notice.text+'<at user_id="ou_another"></at>'}]){
+    await assert.rejects(update({...notice,...changed}),/identity cannot change/);
+  }
+  await store.transact(s=>{s.jobs[0].status='running';});
+  await assert.rejects(update(notice),/identity cannot change/);
+  await store.transact(s=>{s.jobs[0].status='awaiting_clarification';});
+  await update(notice);await update(notice);
+  assert.deepEqual(calls.filter(c=>c.type==='text').map(c=>c.text),[preview.text,notice.text]);
+  assert.equal(calls.filter(c=>c.type==='send').length,1);
+  const record=(await store.read()).cardMessages[key];
+  assert.equal(record.messageId,'om_card');assert.equal(record.terminal,true);
+  assert.equal(record.deliveredRevision,record.revision);assert.equal(record.mentionDelivered,true);
+});

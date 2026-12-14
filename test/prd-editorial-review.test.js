@@ -30,3 +30,19 @@ test('reviewer starts a fresh ephemeral read-only thread without business tools'
  assert.equal(thread.sandbox,'read-only');assert.deepEqual(thread.dynamicTools,[]);assert.equal(thread.approvalPolicy,'never');
  assert.equal(calls[1][1].threadId,'independent');
 });
+
+test('numeric PRD replies stay paired with the form they answered, separately from newly proposed choices', async()=>{
+ const reply={revision:3,prompt:'1. 范围重叠如何处理？ 2. 数据来源？',answer:'1A 2A'};
+ const outstanding='1. 提交中断如何处理？ 2. 超时怎么办？';
+ const result={outcome:'needs_clarification',investigation:{blocker:{kind:'user_input',needed:outstanding}}};
+ const j={...job,prd:{...job.prd,revision:3,confirmations:[reply]},currentQuestion:reply.answer};
+ for(const currentQuestion of [reply.answer,'追加新的筛选项']){
+  await reviewPrdCandidate({job:{...j,currentQuestion},body,result},{turn:async(data,_,rules)=>{
+   assert.equal(data.question,currentQuestion===reply.answer?j.originalQuestion:currentQuestion);
+   assert.deepEqual(data.confirmedRounds,[reply]);
+   assert.deepEqual(data.latestReplyTo,currentQuestion===reply.answer?reply:undefined);
+   assert.equal(data.unansweredQuestions,outstanding);assert.match(rules,/严禁把编号/);
+   return {status:'pass',findings:[]};
+  }});
+ }
+});

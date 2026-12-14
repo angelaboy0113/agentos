@@ -1,5 +1,6 @@
-import { needsPrdAnswer } from '../shared/prd-workspace.js';
-import {jobTerminalMention} from './requester-mention.js';
+import { needsPrdAnswer, prdFormVersion, prdDelivered } from '../shared/prd-workspace.js';
+import {jobTerminalMention,prdClarificationMention} from './requester-mention.js';
+import {isDeepStrictEqual} from 'node:util';
 import{deliveryHeld,deliveryFailure,deliveryFingerprint}from'../shared/delivery-retry.js';
 import {withdrawnCardInert} from '../shared/withdrawn-delivery.js';
 import {fitNativeCardTables} from './card-markdown-tables.js';
@@ -29,6 +30,20 @@ function sameBrowserLoginRecipient(previous,next){
 // Durable delivery outbox: a failed update NEVER reruns Codex or creates another task.
 const prdMention = notice => ['prd_delivery','prd_preview'].includes(notice?.kind)
   || (notice?.kind === 'clarification' && notice.requestKey?.startsWith('prd:'));
+
+// A preview alerts maintainers, but the form belongs to the original requester.
+// Permit exactly the current form's notice, never an arbitrary change of recipient.
+function previewToPrdForm(state,key,previous,next){
+  if(!key.startsWith('question:')||previous?.kind!=='prd_preview'||next?.kind!=='clarification')return false;
+  const q=state.questions?.[key.slice(9)];
+  if(!q?.prd || q.archivedAt || q.prd.intake || !q.prd.previewDelivery?.sentAt
+    || previous.profile!==q.profile || previous.replyTo!==q.messageId || !!previous.replyInThread!==!!q.replyInThread
+    || previous.requestKey!=='preview:'+q.prd.previewDelivery.revision)return false;
+  const job=state.jobs?.findLast(j=>j.questionId===q.id);
+  if(!needsPrdAnswer(job)||prdDelivered(q,job)||job.prd.revision!==q.prd.previewDelivery.revision
+    ||job.senderId!==q.senderId||job.projectId!==q.projectId||job.originProfile!==q.profile)return false;
+  return isDeepStrictEqual(next,prdClarificationMention(q,job,prdFormVersion(q,job)));
+}
 
 export class LiveCards {
   constructor(store, feishu, { intervalMs = 3000, authorizeDestination } = {}) {
@@ -76,7 +91,7 @@ export class LiveCards {
       if (deliveryToken && existing?.deliveryToken === deliveryToken && existing.terminal && terminal && !reopening) return;
       if (existing?.terminal && !terminal && !reopening) return; // Late progress cannot overwrite a conclusion.
       const replacingWaitingMention = !reopening && (terminal || terminalMention?.kind==='prd_preview') && ['browser_login', 'environment_approval', 'environment_setup_missing','clarification','prd_preview'].includes(existing?.terminalMention?.kind)
-        && terminalMention && (!terminalMention.kind||terminalMention.kind==='prd_delivery'||terminalMention.kind==='prd_preview'&&existing.terminalMention.kind!=='prd_preview'||existing.terminalMention.kind==='clarification'&&terminalMention.kind==='clarification'&&existing.terminalMention.requestKey!==terminalMention.requestKey);
+        && terminalMention && (previewToPrdForm(state,key,existing.terminalMention,terminalMention)||!terminalMention.kind||terminalMention.kind==='prd_delivery'||terminalMention.kind==='prd_preview'&&existing.terminalMention.kind!=='prd_preview'||existing.terminalMention.kind==='clarification'&&terminalMention.kind==='clarification'&&existing.terminalMention.requestKey!==terminalMention.requestKey);
       const refreshLoginNotice=!reopening&&sameBrowserLoginRecipient(existing?.terminalMention,terminalMention);
       if (!reopening && !replacingWaitingMention && !refreshLoginNotice && existing?.terminalMention && terminalMention
         && JSON.stringify(existing.terminalMention) !== JSON.stringify(terminalMention)) throw new Error('Requester mention identity cannot change');

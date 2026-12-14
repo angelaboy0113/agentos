@@ -1,3 +1,4 @@
+import {currentDesignReview} from '../shared/prd-design-review.js';
 import { needsPrdAnswer, prdDelivered, prdFormVersion } from '../shared/prd-workspace.js';
 import { prdDeliveryLink, previousPrdDelivery, prdRevisionColorNotice } from '../shared/prd-revision.js';
 import {isPendingEnrollment} from '../shared/enrollment-lifecycle.js';
@@ -9,7 +10,7 @@ import { resultPages, withResultPage } from './result-presentation.js';
 import { createHash } from 'node:crypto';
 import { createId } from '../shared/protocol.js';
 import { conversationCard, jobCard, publicText,jobActionVersion } from './message-cards.js';
-import { conversationTerminalMention, jobTerminalMention, failureNotice, requesterMentionText } from './requester-mention.js';
+import { conversationTerminalMention, jobTerminalMention, failureNotice, requesterMentionText, prdClarificationMention } from './requester-mention.js';
 import { isAdministrator, isTaskCreator } from './authorization.js';
 import { diagramCardText } from './sequence-document.js';
 import { currentUserQuestion, diagramDocumentRequested } from '../shared/user-request-scope.js';
@@ -94,7 +95,15 @@ export function questionView(state, questionId, projects = {}) {
     && (sequence && !sequence.kind || diagramDocumentRequested(currentUserQuestion(job)));
   const notice=enrollmentNotice(enrollment);
   const displayTurn={...turn,setupStatus:enrollment?.status,setupLoginIssue:enrollment?.loginIssue,setupHasCredentials:Boolean(enrollment?.credentialReceivedAt),setupPending:Boolean(enrollment)||turn.setupPending,...(notice?{response:notice}: {})};
-  const shown = useJob ? diagramDisplay && job.result
+  const design=q.prd?.designDelivery;
+  const designReview=useJob&&currentDesignReview(q,job);
+  const designLink=designReview&&design?.revision===designReview.revision
+    &&design.artifacts?.generation===q.generation&&prdDeliveryLink(design);
+  const designNotice=designLink
+    ? '已将 '+designReview.figures.length+' 张图放到对应页面说明中。请确认下方剩余问题，标为“评审待定”的方案尚未定稿。'
+    : designReview ? '已保留此前确认的内容和图文稿。请确认下方剩余问题，文档链接核验后会更新在本卡。' : '';
+  const shown = designNotice ? {...job,result:{...job.result,summary:designNotice,finalMessage:designNotice}}
+    : useJob ? diagramDisplay && job.result
     ? {...job,result:{...job.result,finalMessage:diagramCardText(job.result.finalMessage)}} : job : displayTurn;
   let card = useJob ? jobCard(shown, Date.now(), { startAt: q.createdAt }) : conversationCard(displayTurn, Date.now(), { prd: !!q.prd });
   if (!useJob) card = addQuestionProgress(card, state, q, enrollment);
@@ -144,7 +153,12 @@ export function questionView(state, questionId, projects = {}) {
     if (elements && currentDelivery?.notice) elements.push({tag:'markdown',content:currentDelivery.notice});
     const currentLink = prdDeliveryComplete && prdDeliveryLink(d);
     const previous = previousPrdDelivery(q, job?.prd?.revision ?? 0);
-    if (elements && previewLink && !currentLink) {
+    if (elements && designLink && !currentLink) {
+      card.header.subtitle.content=q.id+' · PRD 图文评审稿 · 等待确认';
+      elements.unshift({tag:'markdown',content:'[打开飞书 PRD · 图文评审稿]('+designLink+')'
+        +(design.inlineHighlights?'\n'+prdRevisionColorNotice:'')
+        +(previewLink?'\n[对照 V1 正文]('+previewLink+')':'')});
+    } else if (elements && previewLink && !currentLink) {
       const label = preview.revision === job.prd.revision ? 'V1 正文评审稿' : '上一轮 V1 正文评审稿';
       elements.unshift({tag:'markdown',content:`[打开飞书 PRD · ${label}](${previewLink})\n原型仍在核验，完成后会在本卡补交。`});
       if (card.header.template==='red' && (currentVisualIssue || preview.revision===job.prd.revision)) card.header.template='orange';
@@ -170,7 +184,7 @@ export function questionView(state, questionId, projects = {}) {
       if (prdClarification) card.header.template = 'orange';
     }
   }
-  card.config.summary.content = `${questionTitle(q.title)} · ${label}`;
+  card.config.summary.content = `${questionTitle(q.title)} · ${designLink?'图文评审稿待确认':label}`;
   if (useJob) {
     const roles = { developer: '开发', owner_report: '负责人汇总', owner_intake: '负责人', pm: 'PM', qa: '测试', owner_audit: '审计' };
     const stages = state.jobs.filter((item) => item.questionId === q.id).map((item) => item.stage);
@@ -194,14 +208,13 @@ export function questionView(state, questionId, projects = {}) {
   if (q.prd) {
     mention = null;
     if (prdClarification && !enrollment && !job?.result?.browserLoginRequired) {
-      const text = requesterMentionText(q.senderId, '请在上方 PRD 卡片的输入框填写，并点「提交补充，继续整理」。');
-      mention = text ? {kind:'clarification',profile:q.profile,replyTo:q.messageId,text,jobId:job?.id??null,requestKey:'prd:'+prdAnswerVersion} : null;
+      mention = prdClarificationMention(q,job,prdAnswerVersion);
     } else if (prdDeliveryComplete) {
       const url = prdDeliveryLink(q.prd.delivery);
       const text = requesterMentionText(q.senderId, '飞书 PRD 评审稿已就绪，本群成员可编辑。'
         + (url ? '\n' + url : '请在需求卡片查看。'));
       mention = text ? {kind:'prd_delivery',profile:q.profile,replyTo:q.messageId,text} : null;
-    } else if (previewLink && preview.revision===job?.prd?.revision && adminIds.length) {
+    } else if (!designLink && previewLink && preview.revision===job?.prd?.revision && adminIds.length) {
       mention = {kind:'prd_preview',profile:q.profile,replyTo:q.messageId,requestKey:'preview:'+preview.revision,
         text:adminIds.map(id=>`<at user_id="${id}"></at>`).join(' ')+' 原型待补，已在本卡交付 V1 正文评审稿。'};
 
@@ -233,7 +246,7 @@ function reportDeliveryBlock(state,q) {
 }
 function sourceVersion(state, id) {
   const q = state.questions[id];
-  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, reportDeliveryBlock(state,q), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
+  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, reportDeliveryBlock(state,q), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.designDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
     // Heartbeats/progress may arrive during name lookup. They must not starve
     // publication; question rounds, status and accepted results still fence it.
     state.jobs.filter((j) => j.questionId === id).map((j) => [j.id, j.status, j.stage, j.nextJobId, jobActionVersion(j), j.result]),

@@ -233,7 +233,8 @@ export class PrdWorkspace {
   async onCompleted(job) {
     if (!job.prd || !job.questionId) return;
     if (editableStates.has(job.status) && await this.resumePending(job.questionId)) return;
-    if (job.prd.exportRevision === job.prd.revision && job.status === 'completed' && job.result?.outcome === 'ready') {
+    if (job.prd.exportRevision === job.prd.revision && (job.status === 'completed' && job.result?.outcome === 'ready'
+      || needsPrdAnswer(job)&&job.result?.prdDesignReview)) {
       this.publisher.wake(job.questionId);
       return;
     }
