@@ -143,7 +143,7 @@ export async function executeJob(job, config, emit, adapters = {}) {
     sourceVerificationMs=Date.now()-sourceVerificationStarted;
     await emit({type:'progress',phase:'source_verification_completed',sourceVerificationMs});
   }
-  const documentHandoff=await prepareDocumentHandoff(job,rawResult,workspace,{dataDir:config.dataDir??path.dirname(config.worktreeRoot),emit});
+  const documentHandoff=await prepareDocumentHandoff(job,rawResult,workspace,{editorialReview:nativeState?.editorialReview,dataDir:config.dataDir??path.dirname(config.worktreeRoot),emit});
   job=documentHandoff.job;
   let codexResult=documentHandoff.result;
   let definitionReceipts=[];

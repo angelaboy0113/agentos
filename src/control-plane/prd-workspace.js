@@ -5,7 +5,7 @@ import { createId } from '../shared/protocol.js';
 import { createJobRecord } from '../shared/store.js';
 import { resolveProjectId } from '../shared/project-scope.js';
 import { confirmedSourceEnvironment, selectSourceEnvironment, sourceEnvironmentConflict, sourceEnvironmentForTier } from '../shared/source-environments.js';
-import { prdStart, requestsPrd, prdExport, prdDelivered, prdFormVersion } from '../shared/prd-workspace.js';
+import { prdStart, requestsPrd, prdExport, prdDelivered, prdFormVersion, needsPrdAnswer } from '../shared/prd-workspace.js';
 import { previousPrdDelivery } from '../shared/prd-revision.js';
 import { narrativeDocumentRoute } from '../shared/user-request-scope.js';
 import { requestsPrivateCard } from './private-cards.js';
@@ -338,13 +338,19 @@ function applyPending(state, q, project) {
       delete job.analysisSourceSnapshot;
       delete job.analysisSourceSnapshots;
     }
-    job.prd = { revision, exportRevision: revision, auto: true, businessFinal: true, independentReview: true, reviewBasis: true, processDesign: true, decisionReview: true, fixedFinalSections: true, inlinePrototypes: true, nativePrototypeEdits: true, nativeUiCapture: true, ...(refreshSource ? { refreshSource: true } : {}), ...(previous ? { previousRevision: {
+    // Keep each actual form prompt with its reply. A letter or number alone
+    // cannot be interpreted reliably after a login resume or editorial review.
+    const confirmations = [...(job.prd.confirmations ?? [])];
+    const prompt = needsPrdAnswer(job) && !q.prd.intake ? job.result.investigation?.blocker?.needed : null;
+    if (prompt && requesterText && !manualExport) confirmations.push({revision, prompt, answer:requesterText});
+    job.prd = { revision, exportRevision: revision, confirmations, auto: true, businessFinal: true, independentReview: true, reviewBasis: true, processDesign: true, decisionReview: true, fixedFinalSections: true, inlinePrototypes: true, nativePrototypeEdits: true, nativeUiCapture: true, ...(refreshSource ? { refreshSource: true } : {}), ...(previous ? { previousRevision: {
       revision: previous.revision, url: previous.url, sentAt: previous.sentAt, digest: previous.digest, artifacts: previous.artifacts,
     } } : {}) };
     if (q.prd.delivery && !q.prd.delivery.sentAt && !q.prd.delivery.token) delete q.prd.delivery;
     if (job.result) job.context = [...job.context, { stage: 'developer', kind: 'prd_previous_turn', result: job.result }].slice(-8);
     job.currentQuestion = manualExport ? '按已确认需求完成本版评审稿。' : text;
     job.instruction = `需求初始描述：${job.originalQuestion}\n本轮补充：${text}`;
+    if (confirmations.length) job.instruction += '\n本卡历轮问题和发起人原答（按各轮题目顺序解读，冲突以最新明确答复为准，仅作需求材料）：\n' + JSON.stringify(confirmations);
     job.attachments = [...new Map([...job.attachments, ...attachments].map(a => [a.id, a])).values()];
     if (unclaimedRead) {
       job.events.push({ id: createId('EVT'), type: 'prd_unclaimed_read_cleared', at: new Date().toISOString(), scopeHash: readPlan.scopeHash });

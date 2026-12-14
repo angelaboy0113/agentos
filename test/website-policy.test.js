@@ -23,3 +23,15 @@ test('reviewed edit-named view only accepts same-origin GET document navigation'
   assert.throws(() => validateWebsiteReadEndpoints([other]));
  }
 });
+
+test('status POST cannot toggle a resource during read-only preview',()=>{
+ const base='https://example.test',path='/settings/status',reviewed=[{path,method:'POST',reviewed:true}];
+ const post=(body,url=base+path,rules=[])=>websiteRequestAllowed(base,{url,method:'POST',resourceType:'xhr',body},false,rules);
+ for(const body of ['{"id":"1","expectedRevision":2,"enabled":false}','{"enabled":true,"id":2}','id=1&enabled=false']){
+  assert.equal(post(body),false);
+  assert.equal(post(body,base+path,reviewed),false);
+ }
+ assert.equal(post('{}',base+path+'?id=1&enabled=true'),false);
+ assert.equal(post('{"id":"1"}'),true);
+ assert.equal(post('{"enabled":true}',base+'/settings/list'),true);
+});

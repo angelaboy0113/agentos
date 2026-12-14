@@ -8,6 +8,7 @@ import {artifactPermissionArgs,artifactPolicy} from '../shared/artifact-workspac
 import {failureDiagnostic} from '../shared/failure-diagnostic.js';
 import {continuousReviewDecision} from '../shared/investigation-review.js';
 import {editorialCandidate,editorialFindingSignature,prdCandidateDigest,reviewPrdCandidate} from './prd-editorial-review.js';
+import {resolvePrdMarkdown} from '../shared/document-artifacts.js';
 import {prdFlowchartIssue,prdReviewBasisMissing} from '../shared/prd-workspace.js';
 import {ToolResultStore} from './tool-result-store.js';
 import {InvestigationDirectTools,investigationDynamicTools} from './investigation-direct-tools.js';
@@ -204,6 +205,22 @@ export async function runNativeInvestigation(options,adapters={}) {
     // that observation to the same model instead of opening a second source or
     // waiting indefinitely during teardown.
     if(!direct.channel){
+      if(!continuation){
+        try{result=await resolvePrdMarkdown(config.dataDir,job,result);}
+        catch(error){
+          if(error.code!=='PRD_BODY_FILE')throw error;
+          if(!prdReviewAttempts.has(error.code)){
+            prdReviewAttempts.add(error.code);
+            hostContinuations++;
+            input=[{type:'text',text:error.message+' 请保留现有答复并在同一任务更正引用，或直接提交完整 Markdown 正文。'}];
+            active=true;
+            continue;
+          }
+          // The handoff rechecks invalid references and rejects publication.
+          editorialReview=undefined;
+          break;
+        }
+      }
       const reviewMissing=result.outcome==='ready'&&!continuation?prdReviewBasisMissing(job,result):[];
       const draft=result.outcome==='ready'&&!continuation?result.documentRequests?.find(request=>request.format==='md'):null;
       if(typeof draft?.content==='string'){

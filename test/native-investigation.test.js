@@ -392,3 +392,26 @@ test('native PRD inspection receives validated screenshot pixels with the refere
  await runNativeInvestigation({job:prdJob,config:{dataDir:directory},workspace:directory,prompt:'fixture',emit:async()=>{}},
   {app,direct,runtime:async()=>({}),bindToolCall:fn=>handler=fn});
 });
+
+test('a task-local PRD has one reviewed body even if the author later changes the working file',async t=>{
+  const directory=await temp(t), working=path.join(directory,'exports',job.id,'working');
+  await mkdir(working,{recursive:true});
+  const file=path.join(working,'review.md'),body='# 导入审批\n\n## 摘要\n\n区域提交，总部审批。';
+  await writeFile(file,body);
+  const task={...job,prd:{auto:true,independentReview:true},artifactWorkspace:{directory:working,profile:'aos_artifact_01234567890123456789'}};
+  const app=new EventEmitter(), direct={job:task,sourceReceipts:[],close:async()=>{}};
+  Object.assign(app,{start:async()=>{},close:async()=>{},readAccount:async()=>({account:{type:'chatgpt'}}),
+    request:async()=>({thread:{id:'thread'}}),turn:async()=>({text:JSON.stringify({outcome:'partial',finalMessage:'仅缺原型',
+      documentRequests:[{format:'md',content:{artifactFile:'review.md',sourceFile:null}}]})})});
+  let reviewed=0;
+  const result=await runNativeInvestigation({job:task,config:{dataDir:directory},workspace:directory,prompt:'fixture',emit:async()=>{}},
+    {app,direct,runtime:async()=>({}),reviewPrd:async input=>{
+      reviewed++;
+      assert.equal(input.body,body);
+      await writeFile(file,'unreviewed');
+      return {status:'pass',digest:createHash('sha256').update(input.body).digest('hex'),findings:[]};
+    }});
+  assert.equal(reviewed,1);
+  assert.equal(result.documentRequests[0].content,body);
+  assert.equal(result.hostPrdEditorialReview.digest,createHash('sha256').update(body).digest('hex'));
+});

@@ -614,7 +614,8 @@ test('a mistaken final-ready handoff delivers only reviewed V1 when the prototyp
   result.documentRequests=[{format:'md',title:'订单状态',purpose:'正文评审',
     content:md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n订单详情\n\n[[PROTOTYPE:detail]]')}];
   const events=[];
-  const {result:out}=await prepareDocumentHandoff(job,result,dataDir,{dataDir,emit:async event=>events.push(event)});
+  const editorialReview={status:'pass',digest:createHash('sha256').update(result.documentRequests[0].content).digest('hex')};
+  const {result:out}=await prepareDocumentHandoff(job,result,dataDir,{dataDir,editorialReview,emit:async event=>events.push(event)});
   assert.equal(out.outcome,'partial');
   assert.equal(out.investigation.goals[0].status,'open');
   assert.equal(events.find(event=>event.phase==='prd_body_checkpoint')?.prdBody?.format,'md');
@@ -622,7 +623,7 @@ test('a mistaken final-ready handoff delivers only reviewed V1 when the prototyp
   const rejected={...result,handoff:{...result.handoff,checks:[...result.handoff.checks,
     {id:'other-required-rule',required:true,status:'failed',evidence:'业务规则未通过'}]}};
   events.length=0;
-  const {result:invalid}=await prepareDocumentHandoff(job,rejected,dataDir,{dataDir,emit:async event=>events.push(event)});
+  const {result:invalid}=await prepareDocumentHandoff(job,rejected,dataDir,{dataDir,editorialReview,emit:async event=>events.push(event)});
   assert.equal(invalid.outcome,'blocked');
   assert.equal(events.length,0);
 });
@@ -965,7 +966,7 @@ test('the requester submits the revision-bound PRD card and processing resumes w
   const [job] = (await store.read()).jobs;
   assert.equal(job.id,first.id);
   assert.equal(job.analysisContinuation.threadId,'same-native-thread');
-  assert.deepEqual(job.prd,{revision:2,exportRevision:2,auto:true,businessFinal:true,independentReview:true,reviewBasis:true,processDesign:true,decisionReview:true,fixedFinalSections:true,inlinePrototypes:true,nativePrototypeEdits:true,nativeUiCapture:true});
+  assert.deepEqual(job.prd,{revision:2,exportRevision:2,confirmations:[{revision:2,prompt:'需要显示补贴金额吗？',answer:'不展示金额。'}],auto:true,businessFinal:true,independentReview:true,reviewBasis:true,processDesign:true,decisionReview:true,fixedFinalSections:true,inlinePrototypes:true,nativePrototypeEdits:true,nativeUiCapture:true});
   assert.equal(job.currentQuestion,'不展示金额。');
 });
 
@@ -1416,4 +1417,88 @@ test('publisher startup recovers a completed revision even when the preceding re
   q.prd.delivery.revision=2;
   await delivery.recover();
   assert.deepEqual(resumed,['q']);
+});
+
+test('reviewed Markdown file with only a pending prototype checkpoints V1 without passing the original goal', async t=>{
+  const {store,send,dataDir}=await fixture(t);
+  await send('om_file_visual','我要做一个PRD：订单详情补充状态');
+  const job=(await store.read()).jobs[0];
+  job.analysisSourceSnapshot={cacheKey:'fixed'};
+  const result=structuredClone(alignedPrdResult);
+  result.outcome='partial';
+  result.investigation.status='wait';
+  result.investigation.blocker={kind:'unavailable',needed:'恢复只读目录',evidence:'未取得详情'};
+  result.investigation.goals[0].status='open';
+  result.handoff.artifacts=[{kind:'prd',path:'task-artifacts/review.md'}];
+  result.handoff.risks=['详情图仍缺'];
+  result.handoff.returnTo='none';
+  result.handoff.checks=result.handoff.checks.filter(c=>c.id!=='prd-page-fidelity');
+  result.handoff.checks.push(
+    {id:'original-question',required:true,status:'failed',evidence:'整体原型未齐'},
+    {id:'prd-prototype-pending',required:false,status:'failed',evidence:'无法读取详情页'},
+  );
+  const body=md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n详情\n\n[[PROTOTYPE:detail]]');
+  const folder=path.join(dataDir,'exports',job.id,'working');
+  await fs.mkdir(folder,{recursive:true});
+  await fs.writeFile(path.join(folder,'review.md'),body);
+  const editorialReview={status:'pass',digest:createHash('sha256').update(body).digest('hex'),findings:[]};
+  result.documentRequests=[{format:'md',title:'订单状态',purpose:'评审',content:{artifactFile:'review.md',sourceFile:null}}];
+  const events=[];
+  const run=(candidate,review=editorialReview)=>prepareDocumentHandoff(job,candidate,dataDir,{dataDir,editorialReview:review,emit:async e=>events.push(e)});
+  const {result:out}=await run(result);
+  assert.equal(out.outcome,'partial');
+  assert.equal(out.handoffGate.passed,true);
+  assert.equal(out.handoff.checks.find(c=>c.id==='original-question').status,'not_run');
+  assert.equal(out.investigation.goals[0].status,'open');
+  assert.deepEqual(out.investigation.blocker,result.investigation.blocker);
+  assert.equal(events.length,1);
+  assert.equal(events[0].phase,'prd_body_checkpoint');
+  assert.equal(events[0].prdBody.sha256,editorialReview.digest);
+  assert.equal(out.exportFiles.length,1);
+  assert.equal(out.exportFiles[0].id,events[0].prdBody.id);
+  assert.equal(await fs.readFile(path.join(folder,'..',events[0].prdBody.filename),'utf8'),body);
+  events.length=0;
+  for(const mutate of [
+    r=>r.handoff.checks.push({id:'scope',status:'failed',required:true,evidence:'缺范围'}),
+    r=>r.investigation.goals.push({id:'impact',required:true,status:'open'}),
+    r=>r.handoff.checks.find(c=>c.id==='prd-module-impact').status='failed',
+    r=>r.handoff.artifacts.push({kind:'prd',path:'task-artifacts/missing.md'}),
+    r=>r.documentRequests[0].content.artifactFile='../other.md',
+    r=>r.documentRequests[0].content.sourceFile='../other.js',
+    r=>r.investigation.blocker.kind='safety',
+    r=>r.investigation.blocker.kind='user_input',
+    r=>r.handoff.returnTo='developer',
+  ]){
+    const invalid=structuredClone(result);mutate(invalid);
+    const {result:rejected}=await run(invalid);
+    assert.notEqual(rejected.outcome,'ready');
+    assert.equal(events.length,0);
+  }
+  for(const review of [{...editorialReview,status:'revise'},{...editorialReview,digest:'stale'},null]){
+    await run(result,review);
+    assert.equal(events.length,0);
+  }
+});
+
+test('separate PRD answers retain the actual option order across continuation and exclude foreign replies',async t=>{
+  const {store,send}=await fixture(t);
+  await send('om_scoped','我要做一个PRD：库存盘点');
+  for(const [i,prompt] of ['1. A 本仓 B 全部','1. A 日盘 B 月盘'].entries()){
+    await store.transact(s=>{
+      const j=s.jobs[0];
+      j.status='awaiting_clarification';
+      j.result={outcome:'needs_clarification',finalMessage:'请在表单回答',
+        investigation:{status:'wait',blocker:{kind:'user_input',needed:prompt,evidence:'原需求未指定'}}};
+    });
+    await send('om_foreign'+i,'不可采纳','om_scoped',{event:{sender_id:'ou_someone'}});
+    await send('om_answer'+i,i?'1B':'1A','om_scoped');
+  }
+  const [j]=(await store.read()).jobs;
+  assert.equal(j.currentQuestion,'1B');
+  assert.deepEqual(j.prd.confirmations,[
+    {revision:2,prompt:'1. A 本仓 B 全部',answer:'1A'},
+    {revision:3,prompt:'1. A 日盘 B 月盘',answer:'1B'},
+  ]);
+  assert.match(j.instruction,/本仓.*1A.*日盘.*1B/);
+  assert.doesNotMatch(j.instruction,/不可采纳/);
 });

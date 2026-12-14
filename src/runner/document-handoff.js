@@ -1,5 +1,6 @@
 import { prdBodyReviewPassed, prdBusinessWait, prdFinalContentIssue } from '../shared/prd-workspace.js';
-import {createDocuments,documentFailureResult} from '../shared/document-artifacts.js';
+import {prdCandidateDigest} from './prd-editorial-review.js';
+import {createDocuments,documentFailureResult,resolvePrdMarkdown} from '../shared/document-artifacts.js';
 import {validateHandoff,enforceHandoff} from './harness.js';
 import {reportFile} from '../shared/report-files.js';
 
@@ -45,19 +46,27 @@ export function prdPrototypeRevision(job,result,gate) {
 // File construction is an intermediate step, not delivery or business success.
 // A partial analysis may need its first artifact constructed before the ordinary
 // handoff can verify it. Never waive unrelated gate failures or final checks.
-export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=async()=>{},createFiles=createDocuments}){
+export async function prepareDocumentHandoff(job,result,workspace,{dataDir,editorialReview,emit=async()=>{},createFiles=createDocuments}){
  result=await bindReviewedReportArtifacts(job,prdBusinessWait(job,result),dataDir);
+ try{result=await resolvePrdMarkdown(dataDir,job,result);}
+ catch(error){
+  if(error.code!=='PRD_BODY_FILE')throw error;
+  result=documentFailureResult({...result,documentRequests:null},error);
+  return {job,result:enforceHandoff(result,await validateHandoff(job,result,workspace,{dataDir}))};
+ }
  const requests=result.documentRequests??[];
  const markdown=requests.find(request=>request.format==='md');
  const visualIssue=result.handoff?.checks?.find(check=>check.id==='prd-prototype-pending'
   &&check.status==='failed'&&check.required===false&&check.evidence?.trim());
  const canPreserveBody=typeof markdown?.content==='string'&&prdBodyReviewPassed(job,result)
-  &&!prdFinalContentIssue(markdown.content,job.prd.fixedFinalSections);
+  &&!prdFinalContentIssue(markdown.content,job.prd.fixedFinalSections)
+  &&(!job.prd.independentReview||editorialReview?.status==='pass'&&editorialReview.digest===prdCandidateDigest(markdown.content))
+  &&!result.handoff.checks.some(check=>check.required&&check.id!=='original-question'&&check.status!=='passed')
+  &&!result.investigation?.goals?.some(goal=>goal.required&&goal.id!=='original-question'&&goal.status!=='verified');
  // A reviewed body with an explicitly missing visual cannot take the final
  // publication path even if the generated handoff accidentally says ready.
  if(result.outcome==='ready'&&visualIssue&&canPreserveBody&&requests.length===1
-   &&result.investigation?.goals?.some(goal=>goal.id==='original-question'&&goal.required===true)
-   &&!result.handoff.checks.some(check=>check.required&&check.id!=='original-question'&&check.status!=='passed')){
+   &&result.investigation?.goals?.some(goal=>goal.id==='original-question'&&goal.required===true)){
   result={...result,outcome:'partial',
    summary:'正文已核验，原型待补。',finalMessage:'正文已核验，原型待补。'+visualIssue.evidence,
    investigation:{...result.investigation,status:'wait',
@@ -68,6 +77,18 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
     risks:[...new Set([...(result.handoff.risks??[]),visualIssue.evidence])]}};
  }
  let current=job,gate=await validateHandoff(current,result,workspace,{dataDir});
+ // A V1 is not acceptance of the original task. Only the explicitly
+ // outstanding visual can defer that check. Preserve the blocker and risks.
+ const pendingPreview=canPreserveBody&&visualIssue&&requests.length===1&&result.outcome==='partial'
+  &&(result.investigation?.status==='wait'&&result.investigation.blocker?.kind==='unavailable'
+    ||result.investigation?.status==='continue'&&!result.investigation.blocker)
+  &&result.investigation.goals?.some(goal=>goal.id==='original-question'&&goal.required===true&&goal.status==='open')
+  &&gate.issues.every(issue=>[incompleteQuestion,incompleteAnalysis].includes(issue));
+ if(pendingPreview&&gate.issues.includes(incompleteQuestion)){
+  result={...result,handoff:{...result.handoff,checks:result.handoff.checks.map(check=>
+   check.id==='original-question'?{...check,status:'not_run'}:check)}};
+  gate=await validateHandoff(current,result,workspace,{dataDir});
+ }
  const candidate=prdPrototypeRevision(job,result,gate);
  const draftWithOpenPrototypes=job.prd?.auto&&job.prd.inlinePrototypes&&result.outcome==='partial'
   &&result.investigation?.status==='continue'&&!result.investigation.blocker
@@ -76,7 +97,7 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
   &&gate.issues.length>0&&gate.issues.every(issue=>[incompleteQuestion,incompleteAnalysis].includes(issue));
  const materializable=candidate||draftWithOpenPrototypes||gate.issues.every(issue=>issue===incompleteAnalysis);
  let preservedBody=[];
- if(canPreserveBody && ((result.outcome==='partial'&&visualIssue&&requests.length===1)
+ if(canPreserveBody && (pendingPreview
    || (materializable&&requests.some(request=>request.format==='png')))) {
   try {
    preservedBody=await createFiles(dataDir,job,[markdown]);
@@ -84,7 +105,6 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
    result=documentFailureResult(result,error);
    return {job:current,result:enforceHandoff(result,await validateHandoff(current,result,workspace,{dataDir}))};
   }
-  if(visualIssue)await emit({type:'progress',phase:'prd_body_checkpoint',prdBody:preservedBody[0]});
  }
  if(candidate)await emit({type:'progress',phase:'prd_prototype_revision'});
  if(job.taskIntent==='analysis'&&result.documentRequests?.length&&materializable){
@@ -105,6 +125,7 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,emit=
      {id:'prd-prototype-file',required:false,status:'passed',evidence:'已生成并核验原型文件 '+files.filter(file=>file.format==='png').map(file=>file.id).join('、')}]}};
    }
    gate=await validateHandoff(current,result,workspace,{dataDir});
+   if(pendingPreview&&!gate.issues.length)await emit({type:'progress',phase:'prd_body_checkpoint',prdBody:preservedBody[0]});
   }catch(error){
    if(preservedBody.length&&requests.some(request=>request.format==='png'))
     await emit({type:'progress',phase:'prd_body_checkpoint',prdBody:preservedBody[0]});

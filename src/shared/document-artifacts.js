@@ -2,7 +2,7 @@ import {renderWordReport,resolveReportImageLinks} from './word-report.js';
 import {readReportFigure} from './report-figures.js';
 import {producePrdPrototype} from './prd-prototype.js';
 import {htmlImageRequested,creativeImageRequested,generateNativeImage} from './image-generation.js';
-import {currentUserQuestion,narrativeDocumentRoute} from './user-request-scope.js';
+import {currentUserQuestion,narrativeDocumentRoute,onlinePrdRevisionRequested} from './user-request-scope.js';
 import {mkdir,writeFile,readFile,lstat,realpath,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -110,6 +110,25 @@ async function encodeNative(dataDir,job,request){
  // Apply the same safe text encoders, including CSV formula escaping and HTML offline rendering.
  const bytes=['html','csv','json','txt','md','svg'].includes(format)?await encode(format,artifact.bytes.toString('utf8')):artifact.bytes;
  return {bytes,request:{...request,nativeSource:{sha256:artifact.sha256,...(source?{buildScript:source.bytes.toString('utf8'),buildScriptSha256:source.sha256}:{})}}};
+}
+// Resolve task-local Markdown before the independent review. Keep this exact
+// snapshot for validation and rendering, even if the working copy changes.
+export async function resolvePrdMarkdown(dataDir,job,result){
+ if(job.taskIntent!=='analysis'||!['ready','partial'].includes(result.outcome)
+    ||!result.documentRequests?.some(r=>r.format==='md'&&typeof r.content!=='string'))return result;
+ if(!job.prd&&!onlinePrdRevisionRequested(currentUserQuestion(job)))return result;
+ const documentRequests=[];
+ for(const request of result.documentRequests){
+  if(request.format!=='md'||typeof request.content==='string'){documentRequests.push(request);continue;}
+  try{
+   const {bytes,request:resolved}=await encodeNative(dataDir,job,request);
+   if(!bytes.length||hash(bytes)!==resolved.nativeSource.sha256)throw Error('Invalid UTF-8');
+   documentRequests.push({...resolved,content:bytes.toString('utf8')});
+  }catch{
+   throw Object.assign(Error('未能核验本任务的 PRD 正文文件，请检查工作区相对路径和 UTF-8 内容。'),{code:'PRD_BODY_FILE'});
+  }
+ }
+ return {...result,documentRequests};
 }
 export async function writeVerifiedDocument(directory,job,request,bytes,contentAudit,extraReceipt={}){
  const id='report-'+randomUUID(),filename=id+'.'+request.format;

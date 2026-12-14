@@ -93,6 +93,20 @@ export function websiteRequestAllowed(base, request, manualLogin=false, readEndp
    const reviewed=readEndpoints.some(e=>e.reviewed===true&&e.method==='POST'&&reviewedPathMatches(e.path,u.pathname));
    if((!reads.test(tail)||/login|auth/i.test(tail))&&!reviewed)return false;
    if((request.body??'').length>16000)return false;
+   // A status route can also be an enable/disable command. A reviewed
+   // catalogue read must never authorize this adjacent state transition.
+   if(/^status$/i.test(parts.at(-1)??'')){
+     const toggles=key=>/^(?:is[_-]?)?(?:enabled|disabled)$/i.test(key);
+     if([...u.searchParams.keys()].some(toggles))return false;
+     const raw=request.body??'';
+     if(/^\s*[\[{]/.test(raw)){
+       try{
+         let mutation=false;
+         JSON.parse(raw,(key,value)=>{if(toggles(key))mutation=true;return value;});
+         if(mutation)return false;
+       }catch{return false;}
+     }else if([...new URLSearchParams(raw).keys()].some(toggles))return false;
+   }
    if(reviewedEndpoint?.bodyParameters){
      if([...u.searchParams].some(([k,v])=>Object.hasOwn(reviewedEndpoint.bodyParameters,k)||!reviewedEndpoint.queryParameters?.[k]?.includes(v)))return false;
      let body;try{parseExactJson(request.body??'{}');body=JSON.parse(request.body??'{}');}catch{if(/^\s*[\[{]/.test(request.body??''))return false;try{const entries=[...new URLSearchParams(request.body??'')];if(new Set(entries.map(([k])=>k)).size!==entries.length)return false;body=Object.fromEntries(entries);}catch{return false;}}
