@@ -12,6 +12,7 @@ import {MemoryAdmission} from '../shared/memory-admission.js';
 import {getHeapStatistics} from 'node:v8';
 import {stateView,questionStateView} from '../shared/state-view.js';
 import {ReceptionService} from './reception.js';
+import {createRelayService} from './relay-service.js';
 import {loadReceptionPolicy,receptionSensitive} from '../shared/reception-policy.js';
 import {cloudSheetTarget,readCloudSheet,CloudSheetError,registerCloudSheetInput,registerCloudDocumentInput,restoreCloudSheetInput,taskCloudSheet} from '../shared/feishu-cloud-sheet.js';
 import {LongInvestigationNotices} from './long-investigation-notices.js';
@@ -152,6 +153,9 @@ export async function createControlPlane(overrides = {}) {
   const receptionPolicy=await loadReceptionPolicy(config.receptionFile);store.receptionPolicy=receptionPolicy;context.reception=new ReceptionService(context,receptionPolicy,overrides.receptionOptions);
   context.retention = new HistoryRetention(context);
   context.backupMaintenance = new BackupMaintenance(context);
+  // A disabled or misconfigured preview must never take down normal bots.
+  try{context.groupRelay=await createRelayService(context,overrides.relayAdapters);}
+  catch{context.relayConfigError=true;console.error('[group-relay] 已隔离，检查本机试运行配置、身份和存储');}
   const server = http.createServer(async (request, response) => {
     try {
       if(!await durableControl(context,request,response))await route({ ...context, request, response });
@@ -164,6 +168,7 @@ export async function createControlPlane(overrides = {}) {
 
   server.once('listening', () => {
     context.memoryAdmission.start?.();
+    context.groupRelay?.start();
     context.withdrawals.start();context.deliveryMaintenance.start();context.checkinQueue.start();
     context.capacityRecoveryStopped=false;
     context.capacityRecoveryTimer=setInterval(()=>pollModelCapacity(context).catch(()=>console.error('[capacity-recovery] recovery deferred')),1000);context.capacityRecoveryTimer.unref();
@@ -181,12 +186,13 @@ export async function createControlPlane(overrides = {}) {
     conversations.start().catch((error) => console.error('[conversation-start]', error.message));
   });
   server.once('close', () => {
+    void context.groupRelay?.close().catch(()=>console.error('[group-relay] 退出未完成'));
     context.botReadPilot?.stop();
     context.memoryAdmission.stop?.();
     context.capacityRecoveryStopped=true;clearInterval(context.capacityRecoveryTimer);
     void Promise.allSettled([context.withdrawals.close(),context.deliveryMaintenance.close(),context.checkinQueue.close(),context.reception.close(),context.longNotices.close(),context.retention.stop(),context.backupMaintenance.stop(), conversations.stop(), cards.stop(), context.reports.close(),context.prd.publisher.close(),context.meetings?.close(),context.successStickers.close(),context.websiteEvidence.close(), context.remoteLoginQr.close(), context.websiteBrowser.close()]).then(()=>context.knowledge.close());
   });
-  return { server, config, projects, agents, store, conversations, cards, reception:context.reception, successStickers:context.successStickers,botReadPilot:context.botReadPilot };
+  return { server, config, projects, agents, store, conversations, cards, reception:context.reception, successStickers:context.successStickers,botReadPilot:context.botReadPilot,groupRelay:context.groupRelay };
 }
 
 export async function repairStaleTerminalQuestionCards(context) {
@@ -335,7 +341,8 @@ async function route(context) {
   if (request.method === 'GET' && url.pathname === '/health') {
     return json(response, 200, { ok: true, adminUsageExports:context.adminUsageExports??0, service: 'agentos-control-plane', conversationEngine: 'codex', conversationProtocol: 3,
       meetingAssistants:context.meetings?.profiles ?? [],
-      conversationScope: 'question-profile-project-v2',receptionProtocol:context.reception?.enabled?'durable-topic-reception-v1':'disabled',receptionBusy:Boolean(context.reception?.running||context.botReadPilot?.active.size),
+      groupRelay:context.groupRelay?.health()??{mode:context.relayConfigError?'blocked':'disabled'},
+      conversationScope: 'question-profile-project-v2',receptionProtocol:context.reception?.enabled?'durable-topic-reception-v1':'disabled',receptionBusy:Boolean(context.reception?.running||context.botReadPilot?.active.size||context.groupRelay?.active.size||context.groupRelay?.scanning),
       questionCards: context.conversations.questionCards, environmentAccessPolicy: 'scoped-read-auto-v2',
       investigationConvergence: 'evidence-progress-v1', stateStorage: 'bounded-context-json-v1', historyRetention: { ...context.retention.policy, lastRun: context.retention.lastRun }, backupMaintenance: {enabled:context.backupMaintenance.enabled??false,lastRun:context.backupMaintenance.lastRun},
       controlRequestProtocol: CONTROL_PROTOCOL, stateReadPolicy:'lazy-json-transaction-v2', stateProjectionPolicy:'detached-select-singleflight-v1',stateReads:store.readMetrics,memoryAdmission:context.memoryAdmission.check(),processMemory:{rssBytes:process.memoryUsage().rss,heapUsedBytes:process.memoryUsage().heapUsed,heapTotalBytes:process.memoryUsage().heapTotal,heapLimitBytes:getHeapStatistics().heap_size_limit,externalBytes:process.memoryUsage().external,arrayBuffersBytes:process.memoryUsage().arrayBuffers}, pendingControlRequests:context.controlReceipts.pending.size+(context.remoteLoginQr?.workers?.size??0), stateTransaction:store.lastTransaction??null,

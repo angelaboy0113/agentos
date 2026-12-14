@@ -55,6 +55,7 @@ export function inactiveRecordFingerprint(group,value){
  return sha(JSON.stringify(stable));
 }
 export function maintenanceBusy(state,context={}){
+ if(context.groupRelay?.active?.size||context.groupRelay?.scanning)return true;
  const inert=(group,key,value)=>{const expected=context.maintenanceInert?.[group]?.[key];return typeof expected==='string'&&expected===inactiveRecordFingerprint(group,value);};
  if((state.jobs??[]).some(j=>['queued','running','cancelling'].includes(j.status))||(state.conversations??[]).some(c=>['queued','thinking','decided','ready'].includes(c.status)))return true;
  if(context.reception?.running||context.botReadPilot?.active.size||context.controlReceipts?.pending?.size||(typeof context.adminUsageExports==='number'?context.adminUsageExports:context.adminUsageExports?.size))return true;

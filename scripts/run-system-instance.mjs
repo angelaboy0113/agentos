@@ -45,6 +45,13 @@ const projects = await loadProjects(path.join(configDir, 'projects.local.json'))
 const { agents } = await loadAgents(path.join(configDir, 'agents.local.json'));
 if (!Object.keys(agents).length) throw new Error('没有已发布并完成接入的系统助手，拒绝启动');
 const pending = [];
+if(mode==='--check'&&await access(path.join(runtime,'group-relay.local.json')).then(()=>true,e=>e.code!=='ENOENT')){
+  try{
+    const {readRelayConfig}=await import('../src/control-plane/relay-service.js');
+    await readRelayConfig(runtime,{projects,agents:{agents}});
+  }
+  catch{pending.push('群答疑私聊试运行配置或身份未通过核对');}
+}
 for (const [key, agent] of Object.entries(agents)) {
   if (!agent.systemAssistant || !agent.profile || !agent.allowedChatIds?.length) throw new Error(`无效系统助手配置：${key}`);
   if (!agent.openId || !projects.ownerOpenIdsByProfile?.[agent.profile]?.length) pending.push(`${agent.displayName}：机器人身份/群主身份待核验`);

@@ -1,5 +1,7 @@
 # Angel AgentOS
 
+指定一个群读取新增问题、合并相同诉求并只给操作者发私聊，见[群答疑私聊试运行](docs/group-relay.md)。默认关闭。
+
 版本化公共资源及扫码会话复用见[网页登录导航](docs/login-navigation.md)；提交身份快速核对与独立参考固定祖先补取见[源码分支对照](docs/source-reference.md)。
 
 环境执行器按数据源加载指令、批量浏览器观察及审核后固定只读POST说明见[接口调查链路](docs/interface-investigation.md)。
@@ -20,7 +22,7 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本：v1.132.7** · GitHub：<https://github.com/angelaboy0113/agentos>
+**成品版本 v1.162.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 维护备份登记、空闲自动去重及恢复见[维护备份整理](docs/maintenance-backups.md)。
 

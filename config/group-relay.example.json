@@ -1,0 +1,11 @@
+{
+  "profile": "example-relay",
+  "sourceProfile": "example-system",
+  "humanId": "exampleOwner",
+  "projectId": "example",
+  "chatName": "你的业务答疑群全名",
+  "guideEnvironment": "prd",
+  "logEnvironmentIds": [],
+  "intervalMs": 20000,
+  "concurrency": 2
+}

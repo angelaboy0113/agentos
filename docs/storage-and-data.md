@@ -1,5 +1,7 @@
 # AgentOS 文件、数据与日志位置
 
+[群答疑私聊试运行](group-relay.md)单独使用实例的 `runtime/group-relay.local.json`、`runtime/relay-lark/` 和 `数据目录/group-relay/preview.sqlite`。按北京时间跨日清理已完成的问题、成员和投递记录，未完成的工作保留到处理完毕。不要把该库复制到长期历史、对话记忆或发布包。飞书会话里的消息遵循飞书自己的留存规则。
+
 源码按实际提交复用、并发远端核对合并与空间核算边界见[源码准备效率](source-efficiency.md)。
 
 用户指定HTML/PPT/Word等格式、实际核验、原话题交付与文件追问见[通用文件输出](document-artifacts.md)。
