@@ -20,7 +20,7 @@ import { JsonStore } from '../src/shared/store.js';
 import { PrdWorkspace } from '../src/control-plane/prd-workspace.js';
 import { prdMarkdown } from '../src/control-plane/prd-cloud-delivery.js';
 import { prdBusinessAligned, prdBusinessWait, prdFinalContentIssue, prdFinalSections, prdFlowchartIssue, prdDocumentTitle, prdGuidance, prdIntentDigest, prdReviewBasisMissing } from '../src/shared/prd-workspace.js';
-import { prdHighlightChanges } from '../src/shared/prd-revision.js';
+import { prdHighlightChanges, readPrdRevisionBaseline, previousFinalDrafts } from '../src/shared/prd-revision.js';
 import { requiresCausalEvidence } from '../src/shared/investigation-review.js';
 
 const chat = 'oc_team';
@@ -1330,7 +1330,8 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
   await fs.writeFile(proof,record);figures.push({...proposalFile,verificationHash:hash(record)});
   const markdown=await saveArtifact(dataDir,{...job,prd:{...job.prd,revision:1}},'report-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2','md',
     Buffer.from(md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n### 菜单\n\n[[PROTOTYPE:menu]]\n\n### 列表\n\n[[PROTOTYPE:list]]\n\n### 设计底稿\n\n[[PROTOTYPE:proposal]]')));
-  const files=[markdown,...figures];
+  // Publication order follows the document, not the report creation order.
+  const files=[markdown,...figures.slice().reverse()];
   await store.transact(s=>Object.assign(s.jobs[0],{status:'completed',result:editorialResult(alignedPrdResult,files[0]),reportFiles:files,
     reportReviews:Object.fromEntries(files.map(f=>[f.id,{status:'accepted',verificationHash:f.verificationHash}]))}));
   await workspace.publisher.deliver(questionId);
@@ -1357,6 +1358,17 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
   assert.notEqual(delivered.digest,pending.digest);
   assert.deepEqual(blocks.map(b=>b.image?.token??b.block_id),['anchor1',figures[0].sha256,'heading2','anchor2',figures[1].sha256,'heading3','anchor3',figures[2].sha256]);
   assert.equal(blocks[6].text.elements[0].text_run.content,'用户提供的 H5 原型（静态预览）');
+  const next=structuredClone((await store.read()).jobs[0]);
+  next.prd={...next.prd,revision:3,previousRevision:structuredClone(delivered)};
+  delete next.analysisSourceSnapshot;
+  const base=await readPrdRevisionBaseline(dataDir,next,delivered);
+  assert.match(base.markdown,/PROTOTYPE:proposal/);
+  assert.deepEqual(previousFinalDrafts(next).map(p=>p.prototypeKey),['proposal']);
+  const newRefs=await preparePrdDesignInputs(dataDir,next);
+  assert.deepEqual(newRefs.map(r=>r.previousKeys),[['proposal']]);
+  next.prd.previousRevision.artifacts.layout.drafts[0][0]='list';
+  assert.deepEqual(previousFinalDrafts(next),[]);
+  assert.equal(await readPrdRevisionBaseline(dataDir,next,next.prd.previousRevision),null);
   assert.equal(blocks[0].text.elements[0].text_run.content,'界面原型（拟议）');
   assert.equal(blocks[3].text.elements[0].text_run.content,'现状实拍（已脱敏）');
 });

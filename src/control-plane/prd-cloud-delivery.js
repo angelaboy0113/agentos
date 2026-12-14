@@ -7,7 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {currentDesignReview,reviewFigureKeys} from '../shared/prd-design-review.js';
 import {draftKind} from '../shared/prd-design-inputs.js';
 import { readPrdDesignReference } from '../shared/image-generation.js';
-import { previousPrdDelivery, prdHighlightChanges, readPrdRevisionBaseline } from '../shared/prd-revision.js';
+import { previousPrdDelivery, prdHighlightChanges, readPrdRevisionBaseline, finalPrdLayout } from '../shared/prd-revision.js';
 import { reportEligible } from '../shared/report-acceptance.js';
 import { prdBusinessAligned, prdDocumentTitle, prdFinalContentIssue, prdFlowchartBlocks, prdFlowchartIssue, prdIntentDigest, prdReviewBasisMissing } from '../shared/prd-workspace.js';
 import { stateView } from '../shared/state-view.js';
@@ -168,6 +168,13 @@ export function prdFigureSource(reference,provenance,design){
   if(draft){
     if(design||provenance.sourceSha256!==reference.sourceSha256||provenance.referenceKinds?.[0]!==reference.kind
       ||provenance.inputHashes?.[0]!==reference.sha256)return null;
+    if(reference.kind==='reviewed-prototype'){
+      if(!reference.attachmentId||reference.attachmentId!==provenance.sourceAttachmentId)return null;
+      if(provenance.mode==='draft-reference'&&provenance.provider==='prd-reviewed-prototype'&&provenance.sha256===reference.sha256)
+        return {direct:true,caption:'沿用上轮评审设计稿'};
+      return ['draft-edit','draft-new-page'].includes(provenance.mode)&&provenance.provider==='prd-native-image-edit'
+        ? {direct:false,caption:'基于上轮评审稿调整的设计'}:null;
+    }
     const h5=reference.kind==='user-prototype-html';
     if(provenance.mode==='draft-reference'&&provenance.provider==='prd-user-prototype'
       &&provenance.sha256===reference.sha256)
@@ -179,7 +186,7 @@ export function prdFigureSource(reference,provenance,design){
   if(design||provenance.designReferenceId!==undefined){
     if(!draftKind(design?.kind)||provenance.provider!=='prd-native-image-edit'||provenance.designSourceSha256!==design.sourceSha256
      ||[provenance,provenance.proposedImage].some(p=>p?.inputHashes?.[1]!==design.sha256||p?.referenceKinds?.[1]!==design.kind))return null;
-    return {direct:false,caption:'沿用用户设计的界面原型（拟议）'};
+    return {direct:false,caption:design.kind==='reviewed-prototype'?'沿用上轮评审设计的界面原型（拟议）':'沿用用户设计的界面原型（拟议）'};
   }
   if(provenance.proposedImage?.referenceKinds?.some(draftKind))return null;
   const direct=provenance.provider==='prd-live-screenshot'&&provenance.mode==='reference-only'&&provenance.sha256===reference.sha256;
@@ -328,6 +335,10 @@ export class PrdCloudDelivery {
         }
         const prior = fresh.prd[deliveryKey];
         if (prior?.revision === revision && prior.digest !== digest && !mayRebind(prior)) throw Error('PRD_ARTIFACT_CHANGED');
+        if(illustrated && prior?.sentAt && prior.revision!==revision){
+          fresh.prd.designHistory??={};
+          fresh.prd.designHistory[prior.revision]=prior;
+        }
         if (final && prior?.sentAt && prior.revision !== revision) {
           fresh.prd.deliveryHistory ??= {};
           fresh.prd.deliveryHistory[prior.revision] = prior;
@@ -432,7 +443,7 @@ export class PrdCloudDelivery {
           await save('artifacts_missing', { notice: '原型来源或生成凭据未通过核验。请核对同一需求的原附件、真实目标页面截图和对应图位。' });
           return;
         }
-        figures.push({ key, artifact, caption:source.caption, fileId: file.id });
+        figures.push({ key, artifact, caption:source.caption, fileId:file.id, draft:draftKind(reference.kind)&&!reused });
       }
       const referenceHashes = (job.attachments ?? []).filter(a => a.source?.kind === 'authorized-prd-document-image'
         && a.source.questionId === id && a.source.originProfile === q.profile && a.source.projectId === q.projectId)
@@ -516,6 +527,7 @@ export class PrdCloudDelivery {
           if (!items.some(m => m.member_id === q.chatId && m.perm === 'edit' && m.member_type === 'openchat')) throw Error('PRD_ACL_READBACK');
           await save('delivered', { sentAt: new Date().toISOString(), notice: illustrated ? '图文评审稿已送达，请在原卡确认剩余业务选择。' : preview ? 'V1 正文已送达，正在补齐原型。' : '飞书评审稿已创建，本群成员可编辑。',
             artifacts:{ generation:q.generation, markdownId:files[0].id,
+              ...(final && inline ? {layout:finalPrdLayout(job,digest,files,figures)} : {}),
               ...(reviewedMarkdown ? { markdownGeneration:reviewedMarkdown.questionGeneration } : {}),
               ...(inline ? { prototypeIds:figures.map(f => f.fileId) } : { prototypeId:files[1].id }) } });
         }

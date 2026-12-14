@@ -13,12 +13,27 @@ export function prdDeliveryLink(delivery) {
 }
 
 export function previousPrdDelivery(question, revision) {
-  return [question.prd?.delivery, ...Object.values(question.prd?.deliveryHistory ?? {})]
+  const reviews=[question.prd?.designDelivery,...Object.values(question.prd?.designHistory??{})]
+    .filter(d=>d?.phase==='delivered').map(d=>({...d,designReview:true}));
+  // A final document wins a same-revision tie.
+  return [question.prd?.delivery, ...Object.values(question.prd?.deliveryHistory ?? {}), ...reviews]
     .filter(d => prdDeliveryLink(d) && d.revision < revision).sort((a, b) => b.revision - a.revision)[0];
 }
 
 export async function readPrdRevisionBaseline(dataDir, job, previous) {
   if (!prdDeliveryLink(previous) || previous.revision >= job.prd.revision) return null;
+  if(previous.designReview){
+    const review=priorDesignReview(job,previous);
+    if(!review)return null;
+    const {content}=await reportFile(dataDir,job.id,review.files[0]);
+    return {markdown:content.toString('utf8'),designReview:true};
+  }
+  if(previous.artifacts?.layout){
+    const prior=verifiedFinalLayout(job,previous);
+    if(!prior)return null;
+    const {content}=await reportFile(dataDir,job.id,prior.markdown);
+    return {markdown:content.toString('utf8')};
+  }
   const generation = previous.artifacts?.generation ?? previous.revision;
   const files = (job.reportFiles ?? []).filter(f => f.questionGeneration === generation);
   if (Array.isArray(previous.artifacts?.prototypeIds)) {
@@ -119,4 +134,70 @@ export function prdHighlightChanges(baseline, markdown) {
     const oldText = old.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)?/,'');
     return syntax[1] + inlineChange(oldText,syntax[2]);
   }).join('\n');
+}
+
+// A published review can be the next round's editing baseline. Its files
+// stay out of reportFiles so no waiting draft can become an outgoing report.
+export const designOrigin=job=>prdIntentDigest([job.id,job.questionId,job.chatId,job.senderId,job.originMessageId,
+  job.projectId,job.originProfile,job.sourceEnvironment,job.analysisSourceSnapshot?.cacheKey]);
+
+export function priorDesignReview(job,prior=job.prd?.previousRevision){
+  const active=job.prd?.previousRevision;
+  if(prior?.designReview!==true || active?.designReview!==true || !prdDeliveryLink(prior)
+    || prior.url!==active.url || active.digest!==prior.digest || active.designOrigin!==designOrigin(job)
+    || prior.revision!==active.revision || prior.revision>=job.prd.revision)return null;
+  const a=prior.artifacts,cp=active.designSnapshot;
+  if(!cp||!a||!Number.isSafeInteger(cp.generation)||!Number.isSafeInteger(job.prd.revision)
+     ||prdIntentDigest(cp)!==active.designDigest||cp.jobId!==job.id
+     ||cp.revision!==prior.revision||cp.generation!==a.generation||cp.version!==1
+     ||!Array.isArray(cp.files)||cp.files.length<2||!Array.isArray(a.prototypeIds)||!Array.isArray(cp.figures)
+     ||cp.files.length!==a.prototypeIds.length+1||cp.figures.length!==a.prototypeIds.length
+     ||cp.review?.status!=='pass'||cp.review.digest!==cp.files[0].sha256||cp.files[0].id!==a.markdownId
+     ||cp.files.slice(1).some((file,i)=>file.id!==a.prototypeIds[i]||file.sha256!==cp.figures[i].sha256)
+     ||prior.digest!==prdIntentDigest([job.questionId,job.chatId,prior.revision,cp.generation,
+       'design',cp.digest,...cp.files.map(f=>f.sha256)]))return null;
+  return cp;
+}
+
+// Files are hashed in generation order. The document can put them in a
+// different order, or replace a previously reviewed page with a newer file.
+// Only the files actually illustrated in the document may be a design input.
+export function finalPrdLayout(job,digest,files,figures){
+  const order=files.map(f=>f.id);
+  const drafts=figures.filter(f=>f.draft).map(f=>[f.key,f.fileId]);
+  // A final document may trigger a fresh source sync. Resolve only designs
+  // derived from user input here, never carry over live system screenshots.
+  const stamp=prdIntentDigest([job.id,job.questionId,job.chatId,job.senderId,job.originMessageId,
+    job.projectId,job.originProfile,job.sourceEnvironment,digest,
+    files.map(f=>[f.id,f.sha256,f.verificationHash,f.questionGeneration]),
+    figures.map(f=>f.fileId),drafts]);
+  return {order,drafts,stamp};
+}
+
+function verifiedFinalLayout(job,previous){
+  const a=previous.artifacts,layout=a.layout;
+  if(!Array.isArray(layout?.order)||!Array.isArray(layout.drafts)||!Array.isArray(a.prototypeIds)
+    ||!Number.isSafeInteger(a.generation)||layout.order[0]!==a.markdownId)return null;
+  const lookup=new Map((job.reportFiles??[]).map(f=>[f.id,f]));
+  const files=layout.order.map(id=>lookup.get(id));
+  if(!files.length||files.some((f,i)=>!f||f.format!==(i?'png':'md')||(f.sourceJobId??job.id)!==job.id)
+    ||files[0].questionGeneration!==(a.markdownGeneration??a.generation)
+    ||previous.digest!==prdIntentDigest([job.questionId,job.chatId,previous.revision,a.generation,...files.map(f=>f.sha256)]))return null;
+  const drafts=new Map();
+  for(const pair of layout.drafts){
+    if(!Array.isArray(pair)||pair.length!==2||!a.prototypeIds.includes(pair[1])||!layout.order.includes(pair[1])
+      ||lookup.get(pair[1])?.questionGeneration!==a.generation)return null;
+    drafts.set(pair[1],pair[0]);
+  }
+  const figures=a.prototypeIds.map(fileId=>({fileId,key:drafts.get(fileId),draft:drafts.has(fileId)}));
+  if(layout.stamp!==finalPrdLayout(job,previous.digest,files,figures).stamp)return null;
+  return {markdown:files[0],pages:[...drafts].map(([id,prototypeKey])=>({
+    file:lookup.get(id),prototypeKey,generation:a.generation,revision:previous.revision
+  }))};
+}
+
+export function previousFinalDrafts(job){
+  const prior=job.prd?.previousRevision;
+  if(!prior?.artifacts?.layout||prior.designReview||!prdDeliveryLink(prior)||prior.revision>=job.prd.revision)return [];
+  return verifiedFinalLayout(job,prior)?.pages??[];
 }

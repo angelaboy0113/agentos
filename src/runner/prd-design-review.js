@@ -4,8 +4,8 @@ import {readPrdDesignReference} from '../shared/image-generation.js';
 import {createPrdDesignReview,designReviewWait,reviewFigureKeys} from '../shared/prd-design-review.js';
 import {reviewPrdCandidate} from './prd-editorial-review.js';
 
-// Only already inspected, unmodified input images are automatic during a
-// business wait. Never make a fresh generative edit and call it reviewed.
+// During a business wait, reuse only inspected inputs or an already delivered,
+// rechecked design. Never make a fresh generative edit and call it reviewed.
 export async function preparePrdDesignReview({dataDir,job,result,requests,config,emit},adapters={}){
   if(!Array.isArray(requests)||requests.length<2||!designReviewWait(job,result)
     ||result.handoffGate?.passed!==true)return;
@@ -26,7 +26,7 @@ export async function preparePrdDesignReview({dataDir,job,result,requests,config
       const evidence=proof.evidence.split(/\r?\n/).filter(line=>line.trim().split(/[:：]/,1)[0]===spec.prototypeKey);
       if(evidence.length!==1||!evidence[0].split(/[:：]/).slice(1).join('').trim())return;
       const ref=await readPrdDesignReference(dataDir,job,spec.referenceId);
-      if(!ref?.kind?.startsWith('user-prototype-'))return;
+      if(!['user-prototype-html','user-prototype-image','reviewed-prototype'].includes(ref?.kind))return;
       const figure={key:spec.prototypeKey,sha256:ref.sha256,evidence:evidence[0].trim()};
       entries.set(spec.prototypeKey,{figure,request:{format:'png',content:r.content,title:r.title,purpose:r.purpose}});
     }

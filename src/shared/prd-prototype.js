@@ -45,6 +45,7 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
     inputHashes:design?[reference.sha256,design.sha256]:[reference.sha256],
     referenceKinds:design?[reference.kind,design.kind]:[reference.kind],
     ...(draft?{sourceSha256:reference.sourceSha256}:{}),
+    ...(reference.kind==='reviewed-prototype'?{sourceAttachmentId:reference.attachmentId}:{}),
     ...(design?{designReferenceId:spec.designReferenceId,designSourceSha256:design.sourceSha256}:{}),
     binding:{ jobId:job.id, questionId:job.questionId, projectId:job.projectId,
       profile:job.originProfile??job.agentProfile, environment:job.sourceEnvironment,
@@ -57,7 +58,7 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
   }
   if(draft&&spec.mode==='draft-reference'){
     if(Object.keys(spec).some(k=>!['mode','prototypeKey','referenceId'].includes(k)))throw layoutError('直接沿用用户原型不接受其他编辑参数');
-    return {bytes:base,provenance:{...provenance,provider:'prd-user-prototype',sha256:reference.sha256}};
+    return {bytes:base,provenance:{...provenance,provider:reference.kind==='reviewed-prototype'?'prd-reviewed-prototype':'prd-user-prototype',sha256:reference.sha256}};
   }
   const existing = spec?.mode === 'existing-page'||spec.mode==='draft-edit';
   const composite = inline || existing;

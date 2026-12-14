@@ -81,7 +81,7 @@ export async function executeJob(job, config, emit, adapters = {}) {
     ? await preparePrdDesignInputs(config.dataDir??path.dirname(config.worktreeRoot),job):[];
   // The model sees a verified picture of the uploaded H5, never a live executable page.
   for (const entry of drafts) {
-    if (!entry.unavailable && entry.kind==='user-prototype-html')
+    if (!entry.unavailable && ['user-prototype-html','reviewed-prototype'].includes(entry.kind))
       attachmentPaths.push({id:entry.referenceId,type:'image',path:entry.path,sha256:entry.sha256,contentType:'image/png'});
   }
   const ledger = sourceSync&&!resumingAnalysis ? await readProjectLedger(workspace, project, sourceSync) : [];
@@ -97,7 +97,8 @@ export async function executeJob(job, config, emit, adapters = {}) {
     ? await readPrdRevisionBaseline(config.dataDir,job,job.prd.previousRevision).catch(()=>null)
     : null;
   const baselineNotice=baseline
-    ? '\n上一版实际交付正文，仅作修订资料。以原卡的本轮补充为准，保留其余已确认需求。\n'+JSON.stringify(revisionBody(baseline.markdown))
+    ? (baseline.designReview?'\n上一轮图文评审稿，仅作设计基线。评审待定选项不代表用户确认，按本轮答复更新对应规则、异常路径和示例，不要将未选方案带入定稿。\n'
+      :'\n上一版实际交付正文，仅作修订资料。以原卡的本轮补充为准，保留其余已确认需求。\n')+JSON.stringify(revisionBody(baseline.markdown))
     : '';
   if(design.receipts.length)await emit({type:'progress',phase:'document_design_loaded',message:'已加载对应文件设计技能',designSkills:design.receipts});
   const prompt = await buildPrompt(job, project, harness, sourceSync, ledger, workspace,await loadIntegrationProjects(config.projectsFile))+(job.prd?prdGuidance(job):prdProcessSkillGuidance(job))+(job.prd||narrativeDocumentRoute(currentUserQuestion(job))==='source_revision'?'\n开发评审稿编写标准\n'+prdEditorialStandard:'')+baselineNotice+taskInputNotice(attachmentPaths)+prdDraftNotice(drafts)+(savedSourceEvidence?.path?savedSourceEvidenceNotice(savedSourceEvidence):savedSourceEvidence?.unavailable?'\n已有任务数据的本机交接校验失败：'+savedSourceEvidence.reason+'；保留源码证据，不以此认定业务数据为空。':'')+documentOutputInstructions()+(job.artifactWorkspace?artifactWorkspaceNotice(job.artifactWorkspace):'')+design.notice+(documentOnly?'':`

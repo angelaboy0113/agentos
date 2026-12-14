@@ -158,14 +158,16 @@ export function questionView(state, questionId, projects = {}) {
       elements.unshift({tag:'markdown',content:'[打开飞书 PRD · 图文评审稿]('+designLink+')'
         +(design.inlineHighlights?'\n'+prdRevisionColorNotice:'')
         +(previewLink?'\n[对照 V1 正文]('+previewLink+')':'')});
-    } else if (elements && previewLink && !currentLink) {
+    } else if (elements && previewLink && !currentLink && !(previous?.designReview&&previous.revision>=preview.revision)) {
       const label = preview.revision === job.prd.revision ? 'V1 正文评审稿' : '上一轮 V1 正文评审稿';
       elements.unshift({tag:'markdown',content:`[打开飞书 PRD · ${label}](${previewLink})\n原型仍在核验，完成后会在本卡补交。`});
       if (card.header.template==='red' && (currentVisualIssue || preview.revision===job.prd.revision)) card.header.template='orange';
     }
     if (elements && currentLink) elements.push({tag:'markdown',content:`[打开飞书 PRD 评审稿 · v0.${d.revision}](${currentLink})`+
       (d.inlineHighlights?'\n'+prdRevisionColorNotice:'')});
-    if (elements && previous) elements.push({tag:'markdown',content:`[对照上一版 · v0.${previous.revision}](${prdDeliveryLink(previous)})`});
+    if (elements && previous) elements.push({tag:'markdown',content:previous.designReview
+      ? `[对照上一轮图文评审稿](${prdDeliveryLink(previous)})`
+      : `[对照上一版 · v0.${previous.revision}](${prdDeliveryLink(previous)})`});
     if (elements && prdAnswerVersion) {
       const prompt = prdClarification && !q.prd.intake ? job?.result?.investigation?.blocker?.needed : null;
       if (prompt) elements.push({tag:'markdown',content:'**请确认**\n'+publicText(prompt)});

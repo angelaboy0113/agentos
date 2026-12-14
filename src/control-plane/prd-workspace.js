@@ -5,8 +5,9 @@ import { createId } from '../shared/protocol.js';
 import { createJobRecord } from '../shared/store.js';
 import { resolveProjectId } from '../shared/project-scope.js';
 import { confirmedSourceEnvironment, selectSourceEnvironment, sourceEnvironmentConflict, sourceEnvironmentForTier } from '../shared/source-environments.js';
-import { prdStart, requestsPrd, prdExport, prdDelivered, prdFormVersion, needsPrdAnswer } from '../shared/prd-workspace.js';
-import { previousPrdDelivery } from '../shared/prd-revision.js';
+import { prdStart, requestsPrd, prdExport, prdDelivered, prdFormVersion, needsPrdAnswer, prdIntentDigest } from '../shared/prd-workspace.js';
+import {currentDesignReview} from '../shared/prd-design-review.js';
+import { previousPrdDelivery, designOrigin, priorDesignReview } from '../shared/prd-revision.js';
 import { narrativeDocumentRoute } from '../shared/user-request-scope.js';
 import { requestsPrivateCard } from './private-cards.js';
 import { publishQuestion, questionJob } from './questions.js';
@@ -334,6 +335,12 @@ function applyPending(state, q, project) {
     }
     const revision = job.prd.revision + 1;
     const previous = previousPrdDelivery(q, revision);
+    const review=previous?.designReview && previous.revision===job.prd.revision ? currentDesignReview(q,job) : null;
+    // Context is rolling and can be compacted by reads before the next delivery.
+    // Pin just the verified file manifest, never old tool outputs or image bytes.
+    const snapshot=review??(previous?.designReview?priorDesignReview(job,previous):null);
+    const pinned=snapshot?{designOrigin:designOrigin(job),designDigest:prdIntentDigest(snapshot),
+      designSnapshot:structuredClone(snapshot)}:{};
     const refreshSource = prdDelivered(q, job) || (job.prd.refreshSource && !job.analysisSourceSnapshot && !job.result?.sourceSync);
     if (refreshSource) {
       delete job.analysisSourceSnapshot;
@@ -346,6 +353,7 @@ function applyPending(state, q, project) {
     if (prompt && requesterText && !manualExport) confirmations.push({revision, prompt, answer:requesterText});
     job.prd = { revision, exportRevision: revision, confirmations, auto: true, businessFinal: true, independentReview: true, reviewBasis: true, processDesign: true, decisionReview: true, fixedFinalSections: true, inlinePrototypes: true, nativePrototypeEdits: true, nativeUiCapture: true, ...(refreshSource ? { refreshSource: true } : {}), ...(previous ? { previousRevision: {
       revision: previous.revision, url: previous.url, sentAt: previous.sentAt, digest: previous.digest, artifacts: previous.artifacts,
+      ...(previous.designReview?{designReview:true,...pinned}:{}),
     } } : {}) };
     if (q.prd.delivery && !q.prd.delivery.sentAt && !q.prd.delivery.token) delete q.prd.delivery;
     if (job.result) job.context = [...job.context, { stage: 'developer', kind: 'prd_previous_turn', result: job.result }].slice(-8);

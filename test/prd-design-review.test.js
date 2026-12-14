@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,readFile,writeFile,rm,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {preparePrdDesignInputs} from '../src/shared/prd-design-inputs.js';
+import {PrdWorkspace} from '../src/control-plane/prd-workspace.js';
+import {priorDesignReview,readPrdRevisionBaseline,previousPrdDelivery} from '../src/shared/prd-revision.js';
+import {createDocuments} from '../src/shared/document-artifacts.js';
+import {createPrdDesignReview} from '../src/shared/prd-design-review.js';
+import {producePrdPrototype} from '../src/shared/prd-prototype.js';
+import {preparePrdDesignInputs,readPrdDraftReference} from '../src/shared/prd-design-inputs.js';
 import {preparePrdDesignReview} from '../src/runner/prd-design-review.js';
 import {prdCandidateDigest} from '../src/runner/prd-editorial-review.js';
 import {currentDesignReview,reviewFigureKeys} from '../src/shared/prd-design-review.js';
@@ -95,8 +100,34 @@ test('review material never marks a business decision complete, only exact order
  assert.equal(job.reportFiles,undefined);
 });
 
-async function publishCase(t,interrupt){
- const {job,q,state,dataDir}=await prepare(t);
+async function publishCase(t,interrupt,withNewPage=false){
+ const {job,q,state,dataDir,requests}=await prepare(t);
+ if(withNewPage){
+   // Simulate a completed native edit before independent review. Use an
+   // ordinary local fixture image with the real compositor and receipt path.
+   const cp=job.result.prdDesignReview;
+   const history=requests[1],spec=JSON.parse(history.content);
+   const preview=await readPrdDraftReference(dataDir,job,spec.referenceId);
+   const generate=async()=>{
+     const {chromium}=await import('playwright');
+     const browser=await chromium.launch();
+     try{
+       const page=await browser.newPage({viewport:{width:preview.width,height:preview.height}});
+       await page.setContent('<body style="background:#a4c7f5"></body>');
+       const file=path.join(dataDir,'fixture.png');
+       await page.screenshot({path:file});
+       return {file,root:dataDir,threadId:'test-edited-history',model:'gpt-image-2'};
+     }finally{await browser.close();}
+   };
+   const [modified]=await createDocuments(dataDir,job,[{...history,content:JSON.stringify({
+     ...spec,mode:'draft-new-page',prompt:'新增历史筛选区域',areas:[{x:.1,y:.35,width:.7,height:.4}]
+   })}],{generate});
+   assert.notEqual(modified.sha256,cp.files[2].sha256);
+   const inspected=createPrdDesignReview({job,result:job.result,body,review:cp.review,
+     files:[cp.files[0],cp.files[1],modified],
+     figures:[cp.figures[0],{...cp.figures[1],sha256:modified.sha256}]});
+   job.result.prdDesignReview={...inspected,generation:q.generation};
+ }
  const blocks=[],calls=[],uploaded=[];
  const cli=async(args,options)=>{
    const op=args[1],get=flag=>args[args.indexOf(flag)+1];
@@ -139,7 +170,7 @@ async function publishCase(t,interrupt){
  await publisher.recover({recheckArtifacts:true});
  await Promise.all(publisher.workers.values());
  await publisher.recover();await publisher.close();
- return {job,q,state,blocks,calls,uploaded};
+ return {job,q,state,blocks,calls,uploaded,dataDir};
 }
 
 test('two related H5 figure keys publish on the original form during a business wait, with no final or second document',async t=>{
@@ -175,4 +206,79 @@ test('only network-interrupted Feishu reads are retried, not document mutations,
   await assert.rejects(prdCloudCall(async()=>{attempts++;throw Error(args[1]==='+fetch'?'missing_scope 503':'HTTP 504');},args,{},async()=>{}));
   assert.equal(attempts,1);
  }
+});
+
+async function submitReview(t,withNewPage=false){
+ const {job,q,state,dataDir}=await publishCase(t,null,withNewPage);
+ assert.equal(q.prd.designDelivery.phase,'delivered');
+ const prior=job.result.prdDesignReview;
+ const before=await preparePrdDesignInputs(dataDir,job);
+ job.context=[];q.threadRootId=q.messageId;
+ state.cardMessages={['question:'+q.id]:{messageId:'om_card',terminalMention:{requestKey:'prd:5'}}};
+ const store={read:async()=>structuredClone(state),select:async fn=>structuredClone(fn(state)),
+   transact:async fn=>structuredClone(fn(state))};
+ const ws=new PrdWorkspace({store,config:{dataDir},cards:{enabled:true,upsert:async()=>{}},
+   projects:{projects:{app:{displayName:'sample'}}}},{chatIds:[chat]},{cli:async()=>assert.fail('no real Feishu requests')});
+ t.after(()=>ws.publisher.close());
+ const args={chat_type:'group',sender_type:'user',agent_profile:profile,chat_id:chat,
+   message_id:'om_answers',sender_id:sender,root_id:q.messageId};
+ const params={agent:{systemAssistant:true},form:{version:'5',cardId:'om_card',questionId:q.id},content:'A 提交人'};
+ assert((await ws.handle({...args,sender_id:'ou_another'},params)).ignored);
+ assert.equal((await ws.handle(args,params)).questionId,q.id);
+ assert.equal(job.prd.revision,3);assert.equal(q.generation,6);assert.equal(job.status,'queued');
+ assert.equal(job.prd.confirmations.at(-1).prompt,needed);
+ assert.equal(job.prd.confirmations.at(-1).answer,params.content);
+ assert((await ws.handle({...args,message_id:'om_replay'},params)).ignored);
+ assert.equal(job.prd.revision,3);
+ const card=JSON.stringify(questionView(state,q.id,{}).card);
+ assert.match(card,/DesignReviewToken/);assert.doesNotMatch(card,/仍在核验/);
+ assert(!prdDelivered(q,job));
+ // More than eight read turns may evict the previous result before publishing.
+ job.context=[];
+ assert.deepEqual(priorDesignReview(job),prior);
+ const previous=previousPrdDelivery(q,job.prd.revision);
+ assert.equal((await readPrdRevisionBaseline(dataDir,job,previous)).markdown,body);
+ const refs=await preparePrdDesignInputs(dataDir,job);
+ assert(!refs.some(r=>r.unavailable));
+ for(const old of before)await assert.rejects(readPrdDraftReference(dataDir,job,old.referenceId));
+ for(const f of prior.figures){
+   const input=refs.find(r=>r.previousKeys?.includes(f.key));
+   assert.equal(input?.sha256,f.sha256);
+   const result=await producePrdPrototype(dataDir,job,JSON.stringify({prototypeKey:f.key,
+     mode:'draft-reference',referenceId:input.referenceId}));
+   assert.equal(result.provenance.sha256,f.sha256);
+ }
+ return {job,q,dataDir,refs,previous};
+}
+
+test('a form reply continues the delivered illustrated H5 draft after context eviction without recycling stale handles',async t=>{
+ const {job,q,refs,previous,dataDir}=await submitReview(t);
+ assert.deepEqual(refs.map(r=>r.previousKeys),[['submit'],['submit-history']]);
+ for(const mutate of [
+   j=>j.prd.previousRevision.designSnapshot.figures[0].key='changed',
+   j=>j.prd.previousRevision.designDigest=undefined,j=>j.prd.previousRevision.designSnapshot.review.status='revise',
+   j=>j.analysisSourceSnapshot.cacheKey='else',j=>j.prd.previousRevision.url='https://unit.feishu.cn/docx/Other'
+ ]){
+   const copy=structuredClone(job);mutate(copy);
+   assert.equal(await readPrdRevisionBaseline(dataDir,copy,previous),null);
+ }
+ q.prd.delivery={...q.prd.designDelivery,url:'https://unit.feishu.cn/docx/Final'};
+ assert.equal(previousPrdDelivery(q,job.prd.revision).url,q.prd.delivery.url);
+});
+
+test('a reviewed page derived from H5 survives the next turn with its own label and rejects a changed origin',async t=>{
+ const {job,refs,dataDir}=await submitReview(t,true);
+ const edited=refs.find(r=>r.kind==='reviewed-prototype');
+ assert.equal(refs.length,3);assert.deepEqual(edited.previousKeys,['submit-history']);
+ const spec=JSON.stringify({mode:'draft-reference',prototypeKey:'submit-history',referenceId:edited.referenceId});
+ const result=await producePrdPrototype(dataDir,job,spec);
+ assert.equal(result.provenance.provider,'prd-reviewed-prototype');
+ for(const change of [{chatId:'oc_wrong'},{senderId:'ou_wrong'},{sourceEnvironment:'sit'},
+   {projectId:'else'},{originProfile:'else'},{originMessageId:'om_other'}]){
+   const altered={...job,...change};
+   assert.equal(priorDesignReview(altered),null);
+   await assert.rejects(readPrdDraftReference(dataDir,altered,edited.referenceId));
+ }
+ await writeFile(job.attachments.find(a=>a.id===edited.attachmentId).path,'changed');
+ await assert.rejects(readPrdDraftReference(dataDir,job,edited.referenceId));
 });
