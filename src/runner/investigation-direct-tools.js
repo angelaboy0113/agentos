@@ -133,7 +133,11 @@ export class InvestigationDirectTools {
       if(!prepared.planned)return {state:'not_opened',diagnostic:prepared.diagnostic,sourcePreparedNext:prepared.sourcePreparedNext===true,terminalResult:prepared.terminalResult};
       return this.beginEnvironment();
     }
-    if(!this.channel)throw new Error('No authorized environment is open');
+    if(!this.channel&&['agentos_environment_tool','agentos_environment_close'].includes(name)){
+      if(this.waiting)return {state:'waiting',executed:false,result:this.waiting};
+      return {state:'not_opened',executed:false,error:{code:'ENVIRONMENT_CLOSED',
+        message:'当前只读来源已关闭或尚未打开，本次操作未执行。已保存的证据继续有效。需要继续时用 agentos_environment_open 重新申请原身份、原环境的只读来源，以新目录和新页面引用为准。不要重复关闭或回放旧操作。'}};
+    }
     if(name==='agentos_environment_tool') {
       if(args.tool==='finish')return this.call('agentos_environment_close',{summary:args.summary,complete:args.complete===true});
       if(args.tool==='continue_environment'){

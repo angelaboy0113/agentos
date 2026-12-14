@@ -136,13 +136,13 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,edito
     await emit({type:'progress',phase:'prd_prototype_revision'});
     return {job:current,result:{...result,reportReviewRequired:true,handoffGate:{passed:false,issues:gate.issues},
      investigation:{...result.investigation,status:'continue',blocker:null,
-      nextStep:'沿用已确认业务口径，核对截图引用和区域几何，按实际画面重试原型。需要现场取证时自行打开同环境授权页面。'}}};
+      nextStep:'沿用已确认业务口径，核对本题原型来源、截图引用和区域几何，按实际画面重试原型。需要现场取证时自行打开同环境授权页面。'}}};
    }
   }
  }
  if(candidate && !gate.issues.some(issue=>!['必需验收项失败：original-question','部分分析必须有可核验工件、已通过的检查及明确证据缺口'].includes(issue))){
    const files=result.exportFiles??[];
-   const message=files.length?'修订图已生成，正在逐张与现场截图核对。':'原型仍需修订，正在沿本轮现场截图和已有正文继续处理。';
+   const message=files.length?'修订图已生成，正在与对应底图逐张核对。':'原型仍需修订，正在沿本轮已核验的底图和正文继续处理。';
    result={...result,outcome:'partial',reportReviewRequired:true,handoff:{...result.handoff,
     artifacts:[...(result.handoff.artifacts??[]),{kind:'report',path:candidate.id}],
     risks:[...(result.handoff.risks??[]),message],
@@ -150,7 +150,7 @@ export async function prepareDocumentHandoff(job,result,workspace,{dataDir,edito
      check.id==='original-question'&&check.status==='failed'?{...check,status:'not_run'}:check),
     {id:'prd-prototype-file',required:false,status:'passed',evidence:'已核验的原型文件 '+[candidate,...files].map(f=>f.id).join('、')}]},
     investigation:{...result.investigation,status:'continue',blocker:null,
-     nextStep:'沿用已确认业务口径和可用现场截图，修正具体原型缺口并逐张回看。保留其他已通过文件；核对通过后明确选择正文及最终每张原型交付。'}};
+     nextStep:'沿用已确认业务口径及对应的用户设计稿或实拍，修正具体原型缺口并逐张回看。保留其他已通过文件；核对通过后明确选择正文及最终每张原型交付。'}};
    gate=await validateHandoff(current,result,workspace,{dataDir});
  }
  return {job:current,result:enforceHandoff(result,gate)};

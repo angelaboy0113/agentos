@@ -32,7 +32,9 @@ async function safeBytes(file,root=null){
  let p=path.parse(resolved).root;for(const part of resolved.slice(p.length).split(path.sep)){p=path.join(p,part);if((await lstat(p)).isSymbolicLink())throw failure('IMAGE_PATH','图片路径不能包含符号链接');}
  const handle=await open(resolved,'r');try{const a=await handle.stat(),b=await lstat(resolved);if(!a.isFile()||a.nlink!==1||a.ino!==b.ino||a.dev!==b.dev||await realpath(resolved)!==resolved)throw failure('IMAGE_PATH','图片必须是独立普通文件');const bytes=await handle.readFile(),after=await handle.stat();if(after.size!==a.size||after.mtimeMs!==a.mtimeMs)throw failure('IMAGE_PATH','图片读取时发生变化');return {bytes,mtimeMs:a.mtimeMs};}finally{await handle.close();}
 }
+import {readPrdDraftReference} from './prd-design-inputs.js';
 export async function readPrdDesignReference(dataDir,job,referenceId,{includeBytes=false}={}){
+ if(typeof referenceId==='string'&&referenceId.startsWith('draft-'))return readPrdDraftReference(dataDir,job,referenceId,{includeBytes});
  if(job.prd?.inlinePrototypes && !/^[a-f0-9-]{36}$/.test(referenceId ?? '')) return;
  if(job.prd?.auto&&/^[A-Za-z0-9_-]+$/.test(job.id)&&Number.isSafeInteger(job.prd.revision)){
   const dir=path.join(dataDir,'website-evidence',job.id),manifest=path.join(dir,'prd-'+job.prd.revision+(job.prd.inlinePrototypes?'-'+referenceId:'')+'.json');
@@ -84,9 +86,14 @@ export async function readPrdDesignReference(dataDir,job,referenceId,{includeByt
   }
  }
 }
-export async function nativeImageReferences(dataDir,job,referenceId){
+export async function nativeImageReferences(dataDir,job,referenceId,designReferenceId){
  if(job.prd?.auto){
   const reference=await readPrdDesignReference(dataDir,job,referenceId);
+  if(designReferenceId!==undefined){
+   const design=await readPrdDraftReference(dataDir,job,designReferenceId);
+   if(!design||reference?.kind!=='website-design-reference')throw failure('IMAGE_PROMPT','辅助设计原型须来自本题用户附件，主图须为当前系统实拍');
+   return [reference,design];
+  }
   return reference?[reference]:[];
  }
  const refs=[],seen=new Set();
@@ -138,12 +145,12 @@ export async function runNativeImage({cwd,prompt,references=[],editReference=fal
 }
 export async function generateNativeImage(dataDir,job,prompt,options={}){
  if(typeof prompt!=='string'||!prompt.trim()||/<(?:!doctype|html|body|svg|script)[\s>]/i.test(prompt))throw failure('IMAGE_PROMPT','图片创作需要生图描述和准确文案，不接受HTML/SVG截图配方；只有用户明确指定H5/HTML截图才可渲染');
- const references=await nativeImageReferences(dataDir,job,options.referenceId);
+ const references=await nativeImageReferences(dataDir,job,options.referenceId,options.designReferenceId);
  if(job.prd?.auto&&!references.length)throw failure('IMAGE_LIVE_SCREEN_REQUIRED','缺少本需求对应系统、环境和当前轮的真实目标页面截图；先打开目标页面取得截图');
  const workspace=await prepareArtifactWorkspace(dataDir,job.id);
  const generation=job.questionGeneration??(job.prd?.auto?job.prd.revision:null);
  const binding={jobId:job.id,questionId:job.questionId,profile:job.originProfile??job.agentProfile,projectId:job.projectId,environment:job.sourceEnvironment,generation,questionHash:sha(String(currentUserQuestion(job)))};
- const key=sha(JSON.stringify({policy:nativeImagePolicy,binding,prompt,...(options.editReference?{editReference:true}:{}),references:references.map(x=>x.sha256)})),dir=path.join(workspace.directory,'native-image-'+key);await mkdir(dir,{recursive:true,mode:0o700});
+ const key=sha(JSON.stringify({policy:nativeImagePolicy,binding,prompt,...(options.editReference?{editReference:true}:{}),references:references.map(x=>x.sha256),...(references.some(x=>x.kind?.startsWith('user-prototype-'))?{referenceKinds:references.map(x=>x.kind)}:{})})),dir=path.join(workspace.directory,'native-image-'+key);await mkdir(dir,{recursive:true,mode:0o700});
  return withSnapshotLock(dir,async()=>{
   const receiptPath=path.join(dir,'generation.json'),output=path.join(dir,'image.png');let saved;try{saved=JSON.parse((await safeBytes(receiptPath)).bytes);}catch(e){if(e.code!=='ENOENT')throw e;}
   if(saved){if(saved.status!=='verified')throw failure('IMAGE_RECONCILIATION','已有原生生图尝试尚未核验；保留状态待维护核对，不盲目重复生成或降级截图');const actual=await safeBytes(output,workspace.directory);if(sha(actual.bytes)!==saved.sha256)throw failure('IMAGE_PATH','已保存生图摘要不一致');return {bytes:actual.bytes,provenance:saved};}

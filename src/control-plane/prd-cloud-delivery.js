@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { runLarkCli } from './lark-cli.js';
 import { reportFile } from '../shared/report-files.js';
+import {draftKind} from '../shared/prd-design-inputs.js';
 import { readPrdDesignReference } from '../shared/image-generation.js';
 import { previousPrdDelivery, prdHighlightChanges, readPrdRevisionBaseline } from '../shared/prd-revision.js';
 import { reportEligible } from '../shared/report-acceptance.js';
@@ -51,8 +52,7 @@ async function documentChildren(call, doc) {
 
 async function insertInlineImages(call, cwd, doc, figures) {
   let blocks = await documentChildren(call, doc);
-  for (const { key, referenceOnly, artifact: { file } } of figures) {
-    const caption=referenceOnly?'现状实拍（已脱敏）':'界面原型（拟议）';
+  for (const { key, caption, artifact: { file } } of figures) {
     const anchors = blocks.filter(block => paragraph(block) === marker(key));
     if (anchors.length !== 1 || !validToken.test(anchors[0].block_id)) throw Error('PRD_IMAGE_ANCHOR');
     const anchor = anchors[0].block_id;
@@ -129,6 +129,32 @@ export function prdMarkdown(body, { prototypeHash, referenceHashes = [], tableRe
   if (!/^#{1,3}\s+\S/m.test(text) || (tableRequired && !hasMarkdownTable(text)) || (emphasisRequired && !/\*\*[^*]+\*\*/.test(text))
     || /<\/?[A-Za-z][^>]*>|!\[[^\]]*\]\(|(?:data|javascript):/i.test(text)) throw Error('PRD_NATIVE_BLOCK_CONTENT');
   return text;
+}
+
+// Publication binds the primary design and any secondary guide independently.
+// A user design may illustrate a proposal. It can never be labelled as live.
+export function prdFigureSource(reference,provenance,design){
+  if(!reference||!provenance)return null;
+  const draft=draftKind(reference.kind);
+  if(draft){
+    if(design||provenance.sourceSha256!==reference.sourceSha256||provenance.referenceKinds?.[0]!==reference.kind
+      ||provenance.inputHashes?.[0]!==reference.sha256)return null;
+    const h5=reference.kind==='user-prototype-html';
+    if(provenance.mode==='draft-reference'&&provenance.provider==='prd-user-prototype'
+      &&provenance.sha256===reference.sha256)
+      return {direct:true,caption:h5?'用户提供的 H5 原型（静态预览）':'用户提供的原型图'};
+    if(!['draft-edit','draft-new-page'].includes(provenance.mode)||provenance.provider!=='prd-native-image-edit')return null;
+    return {direct:false,caption:h5?'基于用户 H5 原型的设计稿':'基于用户原型的设计稿'};
+  }
+  if(reference.kind!=='website-design-reference'||/^draft-/.test(provenance.mode??'')||provenance.provider==='prd-user-prototype')return null;
+  if(design||provenance.designReferenceId!==undefined){
+    if(!draftKind(design?.kind)||provenance.provider!=='prd-native-image-edit'||provenance.designSourceSha256!==design.sourceSha256
+     ||[provenance,provenance.proposedImage].some(p=>p?.inputHashes?.[1]!==design.sha256||p?.referenceKinds?.[1]!==design.kind))return null;
+    return {direct:false,caption:'沿用用户设计的界面原型（拟议）'};
+  }
+  if(provenance.proposedImage?.referenceKinds?.some(draftKind))return null;
+  const direct=provenance.provider==='prd-live-screenshot'&&provenance.mode==='reference-only'&&provenance.sha256===reference.sha256;
+  return {direct,caption:direct?'现状实拍（已脱敏）':'界面原型（拟议）'};
 }
 
 export class PrdCloudDelivery {
@@ -335,28 +361,30 @@ export class PrdCloudDelivery {
           ? (binding?.generation === file.questionGeneration && /^[a-f0-9]{64}$/.test(binding.questionHash ?? ''))
             || (legacySameRevision && binding?.generation === revision && binding.questionHash === requestHash)
           : matchesGeneration(binding, legacyNull);
-        const referenceOnly = inline && provenance?.provider==='prd-live-screenshot' && provenance.mode==='reference-only'
-          && provenance.sha256===reference?.sha256;
+        const design=provenance?.designReferenceId!==undefined
+          ? await readPrdDesignReference(dir,job,provenance.designReferenceId) : null;
+        const source=prdFigureSource(reference,provenance,design);
+        const referenceOnly=inline&&source?.direct;
         const providerVerified = referenceOnly || (inline && job.prd.nativePrototypeEdits
           ? provenance?.provider === 'prd-native-image-edit' && imageEdit?.provider === 'codex-native'
             && imageEdit.status === 'verified' && imageEdit.inputHashes?.[0] === reference?.sha256
-            && imageEdit.referenceKinds?.[0] === 'website-design-reference'
+            && imageEdit.referenceKinds?.[0] === reference?.kind
             && imageEdit.binding?.jobId === job.id && imageEdit.binding?.questionId === id
             && imageEdit.binding?.projectId === q.projectId && imageEdit.binding?.profile === q.profile
             && imageEdit.binding?.environment === job.sourceEnvironment && matchesPrototype(imageEdit.binding)
             && (!reused || imageEdit.binding.questionHash === provenance.binding?.questionHash)
           : inline ? provenance?.provider === 'prd-screenshot-composite'
             : ['codex-native','prd-screenshot-composite'].includes(provenance?.provider));
-        if (!reference || provenance?.status !== 'verified' || !providerVerified
+        if (!reference || !source || provenance?.status !== 'verified' || !providerVerified
           || provenance.sha256 !== file?.sha256 || provenance.inputHashes?.[0] !== reference.sha256
-          || provenance.referenceKinds?.[0] !== 'website-design-reference'
+          || provenance.referenceKinds?.[0] !== reference.kind
           || provenance.binding?.jobId !== job.id || provenance.binding?.questionId !== id
           || provenance.binding?.projectId !== q.projectId || provenance.binding?.profile !== q.profile
           || provenance.binding?.environment !== job.sourceEnvironment || !matchesPrototype(provenance.binding, true)) {
-          await save('artifacts_missing', { notice: '原型缺少本轮真实目标页面截图的生成凭据。请先取得对应系统和环境的截图，再重做原型。' });
+          await save('artifacts_missing', { notice: '原型来源或生成凭据未通过核验。请核对同一需求的原附件、真实目标页面截图和对应图位。' });
           return;
         }
-        figures.push({ key, artifact, referenceOnly, fileId: file.id });
+        figures.push({ key, artifact, caption:source.caption, fileId: file.id });
       }
       const referenceHashes = (job.attachments ?? []).filter(a => a.source?.kind === 'authorized-prd-document-image'
         && a.source.questionId === id && a.source.originProfile === q.profile && a.source.projectId === q.projectId)

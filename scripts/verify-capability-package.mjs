@@ -39,6 +39,7 @@ required.unshift('src/control-plane/meeting-pilot.js','src/control-plane/meeting
 required.unshift('src/runner/prd-editorial-review.js','test/prd-editorial-review.test.js');
 required.unshift('src/control-plane/document-revision.js','src/control-plane/sequence-document.js','test/sequence-document.test.js');
 required.unshift('src/control-plane/remote-login-qr.js','test/remote-login-qr.test.js','docs/remote-login-qr.md','config/remote-login-qr.example.json');
+required.unshift('src/shared/prd-design-inputs.js','test/prd-design-inputs.test.js');
 required.unshift('config/design-skills/prd-process-design/SKILL.md','src/shared/prd-workspace.js','src/control-plane/prd-workspace.js','src/control-plane/prd-cloud-delivery.js','src/control-plane/prd-drafts.js','src/control-plane/prd-public-draft.js','test/prd-workspace.test.js','config/prd-workspace.example.json','docs/prd-workspace.md');
 required.unshift('src/control-plane/website-pdf-preview.js','test/website-link-inspection.test.js');
 for(const name of required){const info=await lstat(path.join(root,name));if(!info.isFile()||info.isSymbolicLink())throw new Error('Missing/unsafe package member: '+name);}

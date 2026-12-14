@@ -176,6 +176,13 @@ export function requestedDocumentFormats(question=''){
    const match=name.exec(clause);
    if(!match)return false;
    const before=clause.slice(0,match.index), after=clause.slice(match.index+match[0].length);
+   // A supplied design is an input; a separate explicit output stays binding.
+   if(['html','png'].includes(format)&&/(?:PRD|需求(?:文档|稿|说明书))/i.test(question)
+     &&(/(?:参考|参照|沿用|根据|基于|附件|附带|提供的|给的|上传的|使用|套用|用|已有|现有|按照|按|这个|这份)\s*(?:我的|这个|该|这份|附件|原|已有的)?\s*\.?$/i.test(before)
+       ||/^\s*(?:文件|附件|图片)?\s*(?:原型|设计稿|初稿|底图|中的|里|作为参考|为基础)/.test(after))
+     &&!/(?:另行|另外|生成|输出|制作|交付|给我|导出|做成|提供).{0,12}(?:PRD|需求文档)\s*(?:和|及|与|、|\+|以及|还有)\s*$/i.test(before)
+     &&!/(?:输出|另[行外]?|生成|交付|导出|做成|转成|制作|返回|发我|给我)\s*(?:一份|一个|新的)?\s*\.?$/i.test(before)
+     &&!new RegExp('(?:另行|另|输出|生成|交付|导出|做成|返回|给我).{0,6}'+name.source,'i').test(after))return false;
    if(/(?:不要|无需|不需要|不必|不能用|不接受|not|without)\s*(?:生成|输出|导出|制作|用|a\s+)?\s*\.?$/i.test(before))return false;
    return /(?:为|成|用|以|按|as|to)\s*\.?$/i.test(before)
      || /(?:生成|输出|产出|提供|给我|做成|制作|导出|交付|发我|文件|格式|\b(?:export|output|send|generate)\b)\s*\.?$/i.test(before)

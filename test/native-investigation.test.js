@@ -415,3 +415,39 @@ test('a task-local PRD has one reviewed body even if the author later changes th
   assert.equal(result.documentRequests[0].content,body);
   assert.equal(result.hostPrdEditorialReview.digest,createHash('sha256').update(body).digest('hex'));
 });
+
+for (const kind of ['website','mysql']) test('partial work keeps authorized '+kind+' tool and explicit close across model turns',async t=>{
+ const directory=await temp(t),app=new EventEmitter();let invoke,turns=0,closes=0,reads=0;
+ const bound={...job,artifactWorkspace:{directory,profile:'aos_artifact_01234567890123456789'},...(kind==='website'?{prd:{auto:true,revision:2}}:{})};
+ const direct={job:bound,sourceReceipts:[],close:async()=>{},call:async(name)=>{
+  if(name==='agentos_environment_close'){closes++;direct.channel=null;return {state:'saved'};}
+  if(turns===1)direct.channel={};
+  if(!direct.channel)throw Error('no environment');
+  reads++;return {state:'tools',input:{results:[{tool:'read',result:{rows:2}}]}};
+ }};
+ app.start=async()=>{};app.readAccount=async()=>({account:{type:'chatgpt'}});app.close=async()=>{};app.request=async()=>({thread:{id:'live'}});
+ app.turn=async p=>{
+  const turnId='t'+(++turns);app.emit('notification',{method:'turn/started',params:{threadId:'live',turn:{id:turnId}}});
+  const call=(tool,args)=>invoke({threadId:'live',turnId,namespace:null,callId:tool+turnId,tool,arguments:args});
+  if(turns===2){assert.equal(closes,0);assert.match(p.input[0].text,/来源仍开启/);}
+  const response=await call('agentos_environment_tool',{tool:kind==='website'?'browser_snapshot':'schema',arguments:'{}',summary:'read'});
+  assert(response.success);
+  if(turns===1)return {text:JSON.stringify({outcome:'partial',finalMessage:'one image',investigation:{status:'continue',nextStep:'read the next page',blocker:null}})};
+  assert((await call('agentos_environment_close',{summary:'saved',complete:true})).success);
+  return {text:JSON.stringify({outcome:'ready',finalMessage:'both pages'})};
+ };
+ const result=await runNativeInvestigation({job:bound,config:{dataDir:directory},workspace:directory,prompt:'fixture',emit:async()=>{}},{app,direct,runtime:async()=>({}),bindToolCall:fn=>invoke=fn});
+ assert.equal(result.outcome,'ready');assert.equal(turns,2);assert.equal(reads,2);assert.equal(closes,1);
+});
+test('an inactive environment has no side effects and returns explicit recovery, preserving login waits',async()=>{
+ let external=0;
+ const direct=new InvestigationDirectTools({job,config:{}},{post:async()=>{external++}});
+ for(const name of ['agentos_environment_tool','agentos_environment_close']){
+  const reply=await direct.call(name,{tool:'browser_scroll',arguments:'{}'});
+  assert.equal(reply.state,'not_opened');assert.equal(reply.executed,false);
+  assert.equal(reply.error.code,'ENVIRONMENT_CLOSED');assert.match(reply.error.message,/agentos_environment_open/);
+ }
+ direct.waiting={browserLoginRequired:true};
+ assert.equal((await direct.call('agentos_environment_tool',{})).state,'waiting');
+ assert.equal(external,0);
+});

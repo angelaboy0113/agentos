@@ -417,6 +417,7 @@ function isAttachmentPlaceholder(content, messageType) {
 }
 
 function contentType(file) {
+  if (/\.(?:html?|h5)$/i.test(file)) return 'text/html';
   if (/\.png$/i.test(file)) return 'image/png';
   if (/\.jpe?g$/i.test(file)) return 'image/jpeg';
   if (/\.gif$/i.test(file)) return 'image/gif';

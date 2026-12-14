@@ -82,7 +82,7 @@ async function nativePrdScreenshot(result,job,dataDir){
   const screenshot=result?.input?.results?.find(item=>item?.tool==='browser_screenshot')?.result;
   if(screenshot?.partial||!screenshot?.referenceId)return null;
   const reference=await readPrdDesignReference(dataDir,job,screenshot.referenceId,{includeBytes:true});
-  if(!reference?.bytes)return null;
+  if(reference?.kind!=='website-design-reference'||!reference.bytes)return null;
   return {type:'inputImage',imageUrl:'data:image/png;base64,'+reference.bytes.toString('base64')};
 }
 
@@ -198,6 +198,20 @@ export async function runNativeInvestigation(options,adapters={}) {
       active=true;
       continue;
     }
+    // A progress turn is not a request to finish the current read. Keep the
+    // existing grant and browser cursor. An explicit close, a source change,
+    // a file handoff or an actual wait still takes the normal save path.
+    const progressResult=result.outcome==='needs_clarification'&&result.investigation?.nextStep?.trim()
+      ? {...result,outcome:'partial'} : result;
+    const continueWork=!continuation&&!result.documentRequests?.length&&!result.browserLoginRequired
+      &&continuousReviewDecision(direct.job,progressResult).continue;
+    if(direct.channel&&continueWork){
+      hostContinuations++;
+      await emit({type:'progress',phase:'native_analysis_continuing',message:'保留本轮只读来源，接续尚未完成的操作'});
+      input=[{type:'text',text:'当前授权来源仍开启，沿用原页面或查询位置，继续用 agentos_environment_tool 做下一步。不得重放已完成的操作。切换来源或交付前用 agentos_environment_close 保存本来源。真实登录、权限或业务等待须按实际结果处理。'}];
+      active=true;
+      continue;
+    }
     let observation;
     if(direct.channel)observation=await journal.call('host-close-'+turnId,{complete:false},()=>direct.call('agentos_environment_close',{summary:'保存本来源既有证据；继续同一调查会话核验下一来源。',complete:false}));
     if(direct.waiting)break;
@@ -270,7 +284,7 @@ export async function runNativeInvestigation(options,adapters={}) {
         }
       }
       if(continuation)observation=await journal.call('host-continuation-'+turnId,continuation,()=>direct.call(continuation.name,continuation.args));
-      else if(!result.documentRequests?.length&&continuousReviewDecision(direct.job,result.outcome==='needs_clarification'&&result.investigation?.status==='continue'&&!result.investigation?.blocker&&!result.browserLoginRequired&&result.investigation?.nextStep?.trim()?{...result,outcome:'partial'}:result).continue){
+      else if(continueWork){
         // A normal work-in-progress result belongs to this live thread. Sending
         // it back through the runner reopens the app and reloads source/skills.
         // Persist the intermediate evidence, but never publish it as delivery.

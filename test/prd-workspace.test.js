@@ -8,6 +8,7 @@ import { jobCard } from '../src/control-plane/message-cards.js';
 import { savePrdDesignReference } from '../src/control-plane/website-evidence.js';
 import { generateNativeImage, nativeImageReferences, readPrdDesignReference } from '../src/shared/image-generation.js';
 import { producePrdPrototype } from '../src/shared/prd-prototype.js';
+import { preparePrdDesignInputs } from '../src/shared/prd-design-inputs.js';
 import { routePrdWebsiteBrowser, WebsiteBrowser } from '../src/control-plane/website-browser.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1089,6 +1090,26 @@ test('each assistant uses its app-specific owner and only its group for automati
   assert.equal(delivery.publisherFor(questions.q4,1),null);
 });
 
+test('PRD recognizes a design continuation, keeps the supplied H5 on this card and ignores production diagnostics',async t=>{
+  const {store,send,dataDir}=await fixture(t);
+  for (const [i,content] of ['PRD环境帮我看一下H5原型为何报错','基于这个H5判断一下PRD环境为什么打不开','不要基于这个H5写PRD','请解释如何参考我的原型制作PRD','基于原型生成 PRD 环境的测试数据','帮我看下H5补录页面'].entries()){
+    assert.equal(await send('om_notprd'+i,content),null,content);
+  }
+  const dir=path.join(dataDir,'lark-cli-events',profile,'messages','om_draft');await fs.mkdir(dir,{recursive:true});
+  const file=path.join(dir,'原型.h5');await fs.writeFile(file,'<main>销售清单</main>');
+  const attachment={id:'om_draft-1',type:'file',contentType:'text/html',path:file};
+  const {questionId}=await send('om_draft','请根据这份 H5 原型接着制作一份需求文档',null,{event:{attachments:[attachment]}});
+  const original=(await store.read()).jobs.find(j=>j.questionId===questionId);
+  assert(original.prd.auto);assert.equal(original.attachments.length,1);
+  const [view]=await preparePrdDesignInputs(dataDir,original);assert.equal(view.kind,'user-prototype-html');
+  for(const [i,content] of ['按我的H5继续设计PRD','基于我上传的H5原型继续设计PRD','参照原型图，继续帮我完善PRD','沿用附件里的页面原型做产品需求文档','这个h5请接着我已有的设计做prd','用我发的html文件帮我写一份PRD'].entries()){
+    const response=await send('om_more'+i,content);
+    assert(response?.questionId,content);
+    const other=(await store.read()).jobs.find(j=>j.questionId===response.questionId);
+    assert(other&&other.id!==original.id);assert.deepEqual(other.attachments,[]);
+  }
+});
+
 test('PRD keeps a separate screenshot and places each prototype under its own requirement', async t => {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ headless:true });
@@ -1102,7 +1123,9 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
     if (args[0] === 'api') return {data: args[2].includes('user_info') ? {open_id:owner} : {items:structuredClone(blocks)}};
     if (args[1] === '+create') {
       assert.match(options.input, /## 菜单[\s\S]*AGENTOSPRDFIGURE-menu[\s\S]*## 列表[\s\S]*AGENTOSPRDFIGURE-list/);
-      blocks.push(text('anchor1','AGENTOSPRDFIGURE-menu'),text('heading2','列表'),text('anchor2','AGENTOSPRDFIGURE-list'));
+      assert.match(options.input,/AGENTOSPRDFIGURE-proposal/);
+      blocks.push(text('anchor1','AGENTOSPRDFIGURE-menu'),text('heading2','列表'),text('anchor2','AGENTOSPRDFIGURE-list'),
+        text('heading3','设计底稿'),text('anchor3','AGENTOSPRDFIGURE-proposal'));
       return {data:{document_id:doc,url:'https://unit.feishu.cn/docx/'+doc}};
     }
     if (args[1] === '+fetch') return {data:{content:'<h1>需求</h1><table></table><img />'}};
@@ -1130,7 +1153,11 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
     assert.fail('unexpected CLI');
   };
   const { store,send,dataDir,workspace } = await fixture(t,cli);
-  const { questionId } = await send('om_inline','我想做一个需求，新增 LTX 菜单和 TPM 查询列表');
+  const sourceDir=path.join(dataDir,'lark-cli-events',profile,'messages','om_inline');
+  await fs.mkdir(sourceDir,{recursive:true});
+  const file=path.join(sourceDir,'design.html');await fs.writeFile(file,'<body><h1>筛选</h1><button>查询</button></body>');
+  const { questionId } = await send('om_inline','我想做一个需求，新增 LTX 菜单和 TPM 查询列表',null,
+    {event:{attachments:[{id:'att-1',type:'file',contentType:'text/html',path:file}]}});
   await store.transact(s=>{
     s.questions[questionId].generation=3;
     Object.assign(s.jobs[0].prd,{revision:2,exportRevision:2});
@@ -1143,6 +1170,8 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
   await editor.setContent('<body style="background:#0a62b0"></body>');
   const modelOutput=path.join(dataDir,'native-editor.png');
   const figures = [];
+  const [userDraft]=await preparePrdDesignInputs(dataDir,job);
+  assert.equal(userDraft.kind,'user-prototype-html');
   for (const [n,key] of ['menu','list'].entries()) {
     const color = n ? '#f3f4f6' : '#e9f1ff';
     const url = 'https://test.example/'+key;
@@ -1172,6 +1201,21 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
       assert.notEqual((await capture()).designReference.sha256,hash(base),'visible business values remain in the actual capture');
     }
     const referenceId = await savePrdDesignReference(dataDir,job,snapshot.designReference);
+    if(!n){
+      const combined=await producePrdPrototype(dataDir,job,JSON.stringify({
+        mode:'existing-page',prototypeKey:'example',referenceId,designReferenceId:userDraft.referenceId,
+        prompt:'按用户底稿给查询按钮加边框',areas:[{x:.25,y:.4,width:.5,height:.2}]
+      }),{generate:async({references})=>{
+        assert.deepEqual(references.map(x=>x.kind),['website-design-reference','user-prototype-html']);
+        await editor.screenshot({path:modelOutput});
+        return {file:modelOutput,root:dataDir,threadId:'test-secondary',model:'gpt-image-2'};
+      }});
+      const {prdFigureSource}=await import('../src/control-plane/prd-cloud-delivery.js');
+      const live=await readPrdDesignReference(dataDir,job,referenceId);
+      assert.match(prdFigureSource(live,combined.provenance,userDraft).caption,/沿用用户/);
+      assert(!prdFigureSource(live,combined.provenance));
+      assert(!prdFigureSource(live,combined.provenance,{...userDraft,sha256:'a'.repeat(64)}));
+    }
     const future={...job,prd:{...job.prd,revision:job.prd.revision+1}};
     const reused=await readPrdDesignReference(dataDir,future,referenceId);
     assert.equal(reused?.sha256,hash(base));
@@ -1279,8 +1323,13 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
     await fs.writeFile(receiptPath,updated);
     figures.push({...artifact,verificationHash:hash(updated)});
   }
+  const proposal=await producePrdPrototype(dataDir,job,JSON.stringify({mode:'draft-reference',prototypeKey:'proposal',referenceId:userDraft.referenceId}));
+  const proposalFile=await saveArtifact(dataDir,{...job,prd:{...job.prd,revision:3}},'report-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa3','png',proposal.bytes);
+  const proof=path.join(dataDir,'exports',job.id,proposalFile.id+'.verification.json');
+  const record=Buffer.from(JSON.stringify({...JSON.parse(await fs.readFile(proof,'utf8')),request:{imageGeneration:proposal.provenance}}));
+  await fs.writeFile(proof,record);figures.push({...proposalFile,verificationHash:hash(record)});
   const markdown=await saveArtifact(dataDir,{...job,prd:{...job.prd,revision:1}},'report-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2','md',
-    Buffer.from(md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n### 菜单\n\n[[PROTOTYPE:menu]]\n\n### 列表\n\n[[PROTOTYPE:list]]')));
+    Buffer.from(md.replace('## 页面设计与原型\n\n无','## 页面设计与原型\n\n### 菜单\n\n[[PROTOTYPE:menu]]\n\n### 列表\n\n[[PROTOTYPE:list]]\n\n### 设计底稿\n\n[[PROTOTYPE:proposal]]')));
   const files=[markdown,...figures];
   await store.transact(s=>Object.assign(s.jobs[0],{status:'completed',result:editorialResult(alignedPrdResult,files[0]),reportFiles:files,
     reportReviews:Object.fromEntries(files.map(f=>[f.id,{status:'accepted',verificationHash:f.verificationHash}]))}));
@@ -1306,7 +1355,8 @@ test('PRD keeps a separate screenshot and places each prototype under its own re
   assert.equal(delivered.artifacts.generation,3);
   assert.equal(delivered.artifacts.markdownGeneration,1);
   assert.notEqual(delivered.digest,pending.digest);
-  assert.deepEqual(blocks.map(b=>b.image?.token??b.block_id),['anchor1',figures[0].sha256,'heading2','anchor2',figures[1].sha256]);
+  assert.deepEqual(blocks.map(b=>b.image?.token??b.block_id),['anchor1',figures[0].sha256,'heading2','anchor2',figures[1].sha256,'heading3','anchor3',figures[2].sha256]);
+  assert.equal(blocks[6].text.elements[0].text_run.content,'用户提供的 H5 原型（静态预览）');
   assert.equal(blocks[0].text.elements[0].text_run.content,'界面原型（拟议）');
   assert.equal(blocks[3].text.elements[0].text_run.content,'现状实拍（已脱敏）');
 });

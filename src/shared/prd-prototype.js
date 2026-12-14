@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { readPrdDesignReference, generateNativeImage } from './image-generation.js';
+import {draftKind} from './prd-design-inputs.js';
 import { currentUserQuestion } from './user-request-scope.js';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -16,14 +17,35 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
   const inline = job.prd.inlinePrototypes === true;
   const nativeEdit = inline && job.prd.nativePrototypeEdits === true;
   if (inline && !prdPrototypeKey.test(spec?.prototypeKey ?? '')) throw layoutError('每张原型须填写对应正文的 prototypeKey');
-  const reference = await readPrdDesignReference(dataDir, job, spec?.referenceId);
+  const resolveInput=async id=>{
+    try{return await readPrdDesignReference(dataDir,job,id);}
+    catch(error){
+      if(error.code!=='IMAGE_INPUT'||!String(id).startsWith('draft-'))throw error;
+      throw layoutError('用户设计稿的引用已失效或不属于本题。按当前附件核验目录重新选取，不得猜测来源或将缺图当已交付。');
+    }
+  };
+  const reference = await resolveInput(spec?.referenceId);
+  if(!reference&&String(spec?.mode).startsWith('draft-'))throw layoutError('用户设计须使用本轮附件核验目录中可用的 draft- 引用。');
   if (!reference) throw Object.assign(new Error('请先截取当前轮真实目标或同系统参考页面'), { code: 'IMAGE_LIVE_SCREEN_REQUIRED' });
+  const draft=draftKind(reference.kind);
+  if(draft !== ['draft-reference','draft-edit','draft-new-page'].includes(spec.mode))
+    throw layoutError('用户原型和线上截图须分别使用对应模式，不能把用户原型当成现状实拍');
+  if(draft&&!nativeEdit&&spec.mode!=='draft-reference')throw layoutError('用户原型续改需要原生局部编辑');
+  let design;
+  if(spec.designReferenceId!==undefined){
+    if(draft||!nativeEdit||!['new-page','existing-page'].includes(spec.mode))throw layoutError('仅真实底图的局部修改可带辅助原型');
+    design=await resolveInput(spec.designReferenceId);
+    if(!draftKind(design?.kind))throw layoutError('辅助原型必须来自本题用户附件');
+  }
   const base = await readFile(reference.path);
   if (hash(base) !== reference.sha256) throw layoutError('截图已变化，请重新捕获');
   const provenance = {
     status:'verified', mode:spec.mode,
     ...(inline ? { prototypeKey:spec.prototypeKey, referenceId:spec.referenceId } : {}),
-    inputHashes:[reference.sha256], referenceKinds:[reference.kind],
+    inputHashes:design?[reference.sha256,design.sha256]:[reference.sha256],
+    referenceKinds:design?[reference.kind,design.kind]:[reference.kind],
+    ...(draft?{sourceSha256:reference.sourceSha256}:{}),
+    ...(design?{designReferenceId:spec.designReferenceId,designSourceSha256:design.sourceSha256}:{}),
     binding:{ jobId:job.id, questionId:job.questionId, projectId:job.projectId,
       profile:job.originProfile??job.agentProfile, environment:job.sourceEnvironment,
       generation:job.questionGeneration??job.prd.revision, questionHash:hash(String(currentUserQuestion(job))) }
@@ -33,9 +55,13 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
       throw layoutError('原样引用现场截图时只填写 mode、prototypeKey 和 referenceId');
     return {bytes:base, provenance:{...provenance,provider:'prd-live-screenshot',sha256:reference.sha256}};
   }
-  const existing = spec?.mode === 'existing-page';
+  if(draft&&spec.mode==='draft-reference'){
+    if(Object.keys(spec).some(k=>!['mode','prototypeKey','referenceId'].includes(k)))throw layoutError('直接沿用用户原型不接受其他编辑参数');
+    return {bytes:base,provenance:{...provenance,provider:'prd-user-prototype',sha256:reference.sha256}};
+  }
+  const existing = spec?.mode === 'existing-page'||spec.mode==='draft-edit';
   const composite = inline || existing;
-  if ((!existing && spec?.mode !== 'new-page') ||
+  if ((!existing && spec?.mode !== 'new-page' && spec.mode!=='draft-new-page') ||
       ((nativeEdit || !composite) && (typeof spec.prompt !== 'string' || !spec.prompt.trim()))) {
     throw layoutError('请选择 existing-page 或 new-page 并给出对应内容');
   }
@@ -116,7 +142,9 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
     ? existingActions.filter((region,index)=>!editableActions.includes(index)&&!shifts.some(shift=>contains(shift,region))
       && (existing || !replacesAction(region))) : []);
   const firstEdit = nativeEdit ? [
-    'Edit the attached real UI screenshot in place. Preserve its aspect ratio, viewport framing, branding and layout outside the edit rectangles.',
+    draft ? 'Edit the user-provided design in place. Preserve framing, branding, business labels and all pixels outside the edit rectangles. It is a proposed interface.' :
+      'Edit the first attached real UI screenshot in place. Preserve its aspect ratio, viewport framing, branding and layout outside the edit rectangles.',
+    ...(design?['Use the second image as the user-provided design for changed areas only. Preserve the first image’s original data and credentials masking.']:[]),
     'Inside the edit rectangles preserve all unchanged components, exact labels, alignment, colors, row heights, button styles and layout seen in the screenshot.',
     'Reuse the visible reference controls for new fields, rows or actions. Keep visible workflow states and existing terminology. Leave masked fields and records masked; do not reconstruct them.',
     'For a standalone button, short notice or other discrete control, leave breathing room inside its rectangle so the final composite keeps every glyph, border and rounded corner.',
@@ -130,7 +158,7 @@ export async function producePrdPrototype(dataDir, job, content, options = {}) {
     spec.prompt,
   ].join('\n') : spec.prompt;
   const proposed = !composite || nativeEdit ? await generateNativeImage(dataDir, job, firstEdit,
-    {...options,referenceId:spec.referenceId,editReference:nativeEdit}) : null;
+    {...options,referenceId:spec.referenceId,designReferenceId:spec.designReferenceId,editReference:nativeEdit}) : null;
   const encode = bytes => 'data:image/png;base64,' + bytes.toString('base64');
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ headless: true });
