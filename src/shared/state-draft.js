@@ -1,6 +1,16 @@
 // Plain JSON drafts with lazy accessors, not Proxy objects: structuredClone remains
 // usable by existing trusted transaction callbacks. Cached records are never mutated.
 const object=v=>v!==null&&typeof v==='object';
+const projections=new WeakMap();
+
+// Trusted synchronous selectors only, as in JsonStore.select. Scan the current
+// logical state (including earlier edits) without wrapping the entire history in
+// writable accessors. Only the selector's detached result can be applied later.
+export function selectDraft(state,selector){
+ const current=projections.get(state);
+ if(current===null)throw Error('Transaction draft is closed');
+ return structuredClone(selector(current ? current() : state));
+}
 export function stateDraft(base){
  const metadata=new WeakMap();let active=true,materialized=0;
  function wrap(value){
@@ -31,6 +41,7 @@ export function stateDraft(base){
   }
   if(!changed)return before;if(!copy)copy=Array.isArray(before)?before.slice():{...before};if(Array.isArray(value)){copy.length=value.length;for(let i=0;i<copy.length;i++)if(!Object.hasOwn(copy,i))copy[i]=null;}return copy;
  }
- const draft=wrap(base);
- return {draft,finish:()=>finish(draft),close:()=>{active=false;},metrics:()=>({materializedBranches:materialized})};
+ const draft=wrap(base),current=()=>finish(draft);
+ if(object(draft))projections.set(draft,current);
+ return {draft,finish:current,close:()=>{active=false;if(object(draft))projections.set(draft,null);},metrics:()=>({materializedBranches:materialized})};
 }

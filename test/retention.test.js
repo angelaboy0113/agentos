@@ -133,3 +133,55 @@ test('scheduled archive removes owned old files and preserves unknown and active
  assert.equal((await store.read()).questions.q.archivedAt,new Date(now).toISOString());
  assert.equal((await retention.run(now)).files,0);
 });
+
+for(const mode of ['archive','prune']){
+ test(mode+' follows nested evidence and protects current paths without drafting every historical event',async t=>{
+  const d=await fixture(t),store=new JsonStore(path.join(d,'agentos.json')),s=state();
+  s.jobs[0].events=[{id:'historic',type:'completed',at:before,log:'/expired/trace'}];
+  s.jobs.push({...job('live','running',recent,'liveq'),events:Array.from({length:2400},(_,i)=>({
+   id:'event'+i,type:'progress',activity:{evidence:{path:'/kept/dataset',source:i===2310?'linked':null}}
+  }))});
+  s.jobs.push({...job('linked','completed',before,'linkedq'),events:[{type:'completed',path:'/kept/evidence'}]});
+  s.questions.liveq={id:'liveq',createdAt:recent};
+  s.questions.linkedq={id:'linkedq',createdAt:before};
+  s.effects.alreadySent={result:{history:s.jobs[2].events.slice(0,500)},at:recent};
+  await store.write(s);
+  const collect=st=>mode==='archive'?archiveHistory(st,cutoff,{now}):pruneHistory(st,cutoff);
+  const expected=structuredClone(s),plain=collect(expected);
+  const base=await store.snapshot(),prior=base.jobs[2],original=JSON.stringify(base);
+  const projected=await store.transact(collect);
+  assert.deepEqual(projected,plain);
+  assert(projected.paths.has('/kept/dataset')&&projected.paths.has('/kept/evidence'));
+  assert(!projected.paths.has('/expired/trace'));
+  assert.equal(projected.counts.jobs,2);
+  assert.deepEqual(await store.read(),expected);
+  assert.equal(JSON.stringify(base),original);
+  assert.ok(store.readMetrics.materializedBranches<200,'unrelated event payloads must stay read-only');
+  assert.strictEqual((await store.snapshot()).jobs.find(j=>j.id==='live'),prior);
+  const baseline=store.readMetrics.materializedBranches;
+  const again=await store.transact(collect);assert.equal(again.counts.jobs,0);
+  assert.ok(store.readMetrics.materializedBranches-baseline<200,'repeat collection must be bounded');
+  assert.deepEqual(await new JsonStore(store.file).read(),expected);
+ });
+}
+test('archive uses the in-transaction graph, handles long closed histories, and rollback cannot touch cached evidence',async t=>{
+ const d=await fixture(t),store=new JsonStore(path.join(d,'agentos.json')),s=state();
+ s.jobs[0].result={outcome:'ready',model:'model'};
+ s.jobs[0].events=Array.from({length:3200},(_,i)=>({type:'progress',activity:{total:i+1},path:'/old/trace'}));
+ s.jobs[0].events.push({id:'done',type:'completed',at:before});
+ s.jobs.push({...job('recent','running',recent,'other'),events:[]});
+ await store.write(s);
+ await assert.rejects(store.transact(st=>{
+  st.jobs[2].events.push({item:{source:'j1',file:'/pending/attachment'}});
+  const r=archiveHistory(st,cutoff,{now});
+  assert.equal(r.counts.jobs,0);assert(r.paths.has('/pending/attachment'));
+  throw Error('planned rollback');
+ }),/planned rollback/);
+ assert.deepEqual(await store.read(),s);
+ const r=await store.transact(st=>archiveHistory(st,cutoff,{now}));
+ assert.equal(r.counts.jobs,2);assert(!r.paths.has('/old/trace'));
+ const next=await store.read();
+ assert.equal(next.jobs[0].result.environmentEvidence.toolCount,3200);
+ assert.deepEqual(next.jobs[0].events,[{id:'done',at:before,type:'completed'}]);
+ assert.ok(store.readMetrics.materializedBranches<200,'compacting one job must not wrap its entire event tree');
+});

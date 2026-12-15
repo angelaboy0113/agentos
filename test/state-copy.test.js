@@ -56,3 +56,21 @@ test('readers crossing a local rename share the published version without re-par
   assert.equal((await store.read()).jobs[0].id,'external');
   assert.equal(store.readMetrics.diskParses,1);
 });
+
+test('transaction selectors see pending changes and detach their results, including nested maps and sets',async()=>{
+ const {stateDraft,selectDraft}=await import('../src/shared/state-draft.js');
+ const original={jobs:[{id:'a',events:[{v:1}]},{id:'b',events:[{v:2}]}]};
+ const a=stateDraft(original),b=stateDraft(original);
+ a.draft.jobs[0].events[0].v=9;
+ const pick=st=>new Map([['first',new Set([st.jobs[0]])],['last',st.jobs[1]]]);
+ const result=selectDraft(a.draft,pick);
+ assert.equal([...result.get('first')][0].events[0].v,9);
+ result.get('last').events[0].v=0;[...result.get('first')][0].events[0].v=0;
+ assert.deepEqual(b.finish(),original);
+ assert.equal(a.finish().jobs[0].events[0].v,9);
+ assert.strictEqual(a.finish().jobs[1],original.jobs[1]);assert.equal(original.jobs[1].events[0].v,2);
+ assert.equal(selectDraft(b.draft,s=>s.jobs[0].events[0].v),1);
+ assert.equal(b.metrics().materializedBranches,0);
+ a.close();b.close();
+ assert.throws(()=>selectDraft(a.draft,pick),/closed/);
+});

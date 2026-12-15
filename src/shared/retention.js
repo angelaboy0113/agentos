@@ -1,5 +1,6 @@
 // Retention is opt-in per deployment; no process other than the state owner writes state.
 import path from 'node:path';
+import {selectDraft} from './state-draft.js';
 import {lstat,readdir,readFile,rm} from 'node:fs/promises';
 const DAY=86400000;
 const terminalJobs=new Set(['completed','failed','cancelled','blocked']);
@@ -49,25 +50,53 @@ function expiredHistory(state,cutoff,{busyJobs=new Set(),busyCards=new Set(),arc
  for(const e of [...values(state.reportDeliveries),...values(state.websiteEvidenceDeliveries),...values(state.stickerDeliveries),...values(state.longInvestigationNotices)])if(!e.messageId&&!e.superseded) {keep(e.sourceJobId);keep(e.questionId);}
  return new Set(nodes.filter(x=>!retained.has(root(x.id))).map(x=>x.id));
 }
+function referencedPaths(state){
+ const paths=new Set();
+ visit(state,v=>{if(path.isAbsolute(v))paths.add(path.resolve(v));});
+ return paths;
+}
+
+// Assigning a new filtered array to a lazy draft would serialize every retained
+// record. Move only changed positions, in order, reusing the source branches.
+function retainRows(rows,keep){
+ let write=0;
+ for(let read=0;read<rows.length;read++){
+  const row=rows[read];
+  if(!keep(row))continue;
+  if(write!==read)rows[write]=row;
+  write++;
+ }
+ const removed=rows.length-write;
+ if(removed)rows.length=write;
+ return removed;
+}
+
 export function pruneHistory(state,cutoff,options){
- const removed=expiredHistory(state,cutoff,options);
+ const {removed,effects}=selectDraft(state,source=>{
+  const removed=expiredHistory(source,cutoff,options),ids=[...removed],effects=[];
+  for(const [key,value] of Object.entries(source.effects??{})){
+   let matched=false;
+   visit(value,id=>{if(removed.has(id))matched=true;});
+   if(matched||ids.some(id=>key.includes(id))||old(value,cutoff))effects.push(key);
+  }
+  return {removed,effects};
+ });
  const counts={};
- for(const key of ['jobs','conversations'])if(state[key]){const n=state[key].length;state[key]=state[key].filter(x=>!removed.has(x.id));counts[key]=n-state[key].length;}
+ for(const key of ['jobs','conversations'])if(state[key])counts[key]=retainRows(state[key],x=>!removed.has(x.id));
  for(const key of ['questions','environmentEnrollments'])for(const [id] of Object.entries(state[key]??{}))if(removed.has(id)){delete state[key][id];counts[key]=(counts[key]??0)+1;}
- const hasRemoved=v=>{let yes=false;visit(v,id=>{if(removed.has(id))yes=true;});return yes;};
  const keptJobs=new Set((state.jobs??[]).map(x=>x.id));
  const keptTurns=new Set((state.conversations??[]).map(x=>x.id));
  for(const [key,value] of Object.entries(state.processedMessages??{}))if(!keptJobs.has(value)&&!keptTurns.has(value))delete state.processedMessages[key];
  for(const [key,value] of Object.entries(state.cardMessages??{}))if(removed.has(key.split(':')[1])){delete state.cardMessages[key];counts.cards=(counts.cards??0)+1;}
  for(const collection of ['reportDeliveries','websiteEvidenceDeliveries','stickerDeliveries','longInvestigationNotices'])for(const [key,value] of Object.entries(state[collection]??{}))if(removed.has(value.sourceJobId)||removed.has(value.questionId))delete state[collection][key];
- for(const [key,value] of Object.entries(state.effects??{}))if(hasRemoved(value)||[...removed].some(id=>key.includes(id))||old(value,cutoff))delete state.effects[key];
+ for(const key of effects)delete state.effects[key];
  for(const [key,value] of Object.entries(state.controlReceipts??{}))if(old(value,cutoff)&&!keptJobs.has(value.jobId))delete state.controlReceipts[key];
- for(const key of ['adminAudit','cardCallbackAudit','cardActionPresentationFailures'])if(state[key])state[key]=state[key].filter(x=>!old(x,cutoff));
+ for(const key of ['adminAudit','cardCallbackAudit','cardActionPresentationFailures'])if(state[key])retainRows(state[key],x=>!old(x,cutoff));
  for(const [key,value] of Object.entries(state.runners??{}))if(old(value,cutoff)&&!(state.jobs??[]).some(j=>j.lease?.runnerId===key))delete state.runners[key];
  // Navigation to expired questions must not imply that their content can still be retrieved.
  for(const q of values(state.questions))if(removed.has(q.parentQuestionId))delete q.parentQuestionId;
  const keptIds=new Set([...keptJobs,...keptTurns,...Object.keys(state.questions??{}),...Object.keys(state.environmentEnrollments??{}),...(state.conversations??[]).map(t=>t.messageId).filter(Boolean)]);
- const paths=new Set();visit(state,v=>{if(path.isAbsolute(v))paths.add(path.resolve(v));});
+ const paths=selectDraft(state,referencedPaths);
  return {counts,removed,keptIds,paths};
 }
 const select=(value,keys)=>Object.fromEntries(keys.filter(key=>value[key]!==undefined).map(key=>[key,value[key]]));
@@ -79,8 +108,9 @@ const turnRecordKeys=['id','questionId','messageId','parentId','rootId','chatId'
  'directoryChannel','content','response','responseIds','feedbackMessageId','status','createdAt','updatedAt','completedAt','aiCompletedAt','timing','outcome','credentialSubmission','isMaintenanceTest'];
 const turnDecisionKeys=['action','intent','reply','reason','jobId','sourceEnvironment','responseStyle','receptionIntent'];
 
-export function archiveHistory(state,cutoff,{now=Date.now(),...options}={}){
- const eligible=expiredHistory(state,cutoff,{...options,archive:true});
+function archivePlan(source,cutoff,{now=Date.now(),...options}){
+ const eligible=expiredHistory(source,cutoff,{...options,archive:true});
+ const state={...source},jobs=[],conversations=[],questions=[];
  const expiredRefs=new Set(),eligibleIds=new Set(),counts={jobs:0,conversations:0,questions:0};
  const archivedAt=new Date(now).toISOString();
  const archive=(key,record,fields,ref)=>{
@@ -91,7 +121,7 @@ export function archiveHistory(state,cutoff,{now=Date.now(),...options}={}){
   counts[key]++;
   return {...select(record,fields),archivedAt};
  };
- if(state.jobs)state.jobs=state.jobs.map(job=>{
+ if(source.jobs)state.jobs=source.jobs.map((job,index)=>{
   const summary=archive('jobs',job,jobRecordKeys,'job');
   if(summary===job)return job;
   if(job.result){
@@ -102,23 +132,38 @@ export function archiveHistory(state,cutoff,{now=Date.now(),...options}={}){
   }
   // Keep the terminal time used by the dashboard without retaining execution traces.
   summary.events=(job.events??[]).filter(e=>['completed','failed','blocked','cancelled'].includes(e.type)).map(e=>select(e,['id','at','type']));
+  jobs.push([index,summary]);
   return summary;
  });
- if(state.conversations)state.conversations=state.conversations.map(turn=>{
+ if(source.conversations)state.conversations=source.conversations.map((turn,index)=>{
   const summary=archive('conversations',turn,turnRecordKeys,'conversation');
   if(summary===turn)return turn;
   if(turn.decision)summary.decision=select(turn.decision,turnDecisionKeys);
   // The leaderboard distinguishes an attachment-only question from an empty message.
   if(turn.attachments?.length)summary.attachments=[{}];
+  conversations.push([index,summary]);
   return summary;
  });
- for(const q of values(state.questions))if(eligible.has(q.id)){
+ if(source.questions)state.questions={...source.questions};
+ for(const [key,q] of Object.entries(source.questions??{}))if(eligible.has(q.id)){
   eligibleIds.add(q.id);
-  if(!q.archivedAt){q.archivedAt=archivedAt;counts.questions++;}
+  if(!q.archivedAt){
+   state.questions[key]={...q,archivedAt};
+   questions.push(key);
+   counts.questions++;
+  }
  }
- const paths=new Set();
- visit(state,value=>{if(path.isAbsolute(value))paths.add(path.resolve(value));});
- return {counts,expiredRefs,eligibleIds,paths};
+ // Keep all paths referenced by the exact post-archive state, including paths
+ // held outside jobs (e.g. receipts, cards, pending deliveries and sessions).
+ return {jobs,conversations,questions,archivedAt,projection:{counts,expiredRefs,eligibleIds,paths:referencedPaths(state)}};
+}
+
+export function archiveHistory(state,cutoff,options={}){
+ const plan=selectDraft(state,source=>archivePlan(source,cutoff,options));
+ for(const [index,job] of plan.jobs)state.jobs[index]=job;
+ for(const [index,turn] of plan.conversations)state.conversations[index]=turn;
+ for(const key of plan.questions)state.questions[key].archivedAt=plan.archivedAt;
+ return plan.projection;
 }
 
 const within=(root,p)=>p===root||p.startsWith(root+path.sep);
