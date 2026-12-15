@@ -1,4 +1,5 @@
 import {readFile} from 'node:fs/promises';
+import {stateView} from '../shared/state-view.js';
 import {directoryTerminalMention} from './requester-mention.js';
 import {conversationCard} from './message-cards.js';
 import {cardDestination} from './private-cards.js';
@@ -20,16 +21,18 @@ export class ContactChannels{
  }
  async verifyDestination(destination,entry){if(!destination.contactChannel)return;
   const c=destination.contactChannel,current=await this.resolve(c.chatId,destination.profile,c.requesterId);
-  const state=await this.context.store.read(),latestId=state.questions?.[destination.questionId]?.latestTurnId;
+  const {latestId,turn}=await stateView(this.context.store,s=>{
+   const latestId=s.questions?.[destination.questionId]?.latestTurnId;
+   return {latestId,turn:s.conversations?.find(t=>t.id===(destination.sourceTurnId??latestId))};
+  });
   if(destination.sourceTurnId&&latestId!==destination.sourceTurnId)throw new Error('已有新的查人补充，旧群主副本不再发送');
   if(!current||current.ownerId!==c.ownerId||current.projectId!==c.projectId||![c.requesterId,current.ownerId].includes(destination.openId))throw new Error('查人群配置、群主或收件范围已变化，未发送旧结果');
-  const turn=state.conversations?.find(t=>t.id===(destination.sourceTurnId??latestId));
   if(entry?.terminal!==false&&turn?.outcome?.contactImage)await this.context.contacts.validateImage(turn,turn.outcome.contactImage);
  }
  async progress(turn,{allowReady=false}={}){
   const current=await this.resolve(turn.chatId,turn.profile,turn.senderId);
   if(!current||current.ownerId!==turn.directoryChannel.ownerId)throw new Error('群主已变化，不发送旧进度');
-  const state=await this.context.store.read(),live=state.conversations.find(t=>t.id===turn.id),question=state.questions?.[turn.questionId];
+  const {live,question}=await stateView(this.context.store,s=>({live:s.conversations.find(t=>t.id===turn.id),question:s.questions?.[turn.questionId]}));
   const pending=t=>['queued','thinking','decided',...(allowReady?['ready']:[])].includes(t?.status);
   if(!pending(live)||question&&question.latestTurnId!==turn.id)return;
   const shown=live.status==='ready'?{...live,status:'decided',decision:{action:'lookup_contact'},response:undefined}:live;
@@ -50,7 +53,7 @@ export class ContactChannels{
    if(!imageKey){await this.context.contacts.report?.(turn,'uploading');await this.progress(turn,{allowReady:true});const result=await this.context.feishu.uploadImage(file,{profile:turn.profile});imageKey=imageKeyOf(result);if(!imageKey)throw new Error('联系人图片上传未返回资源编号');await this.context.store.transact(s=>{s.conversations.find(t=>t.id===turn.id).contactImageKey=imageKey;});}
   }
   await this.context.contacts.report?.(turn,'delivering');
-  const state=await this.context.store.read(),question=state.questions?.[turn.questionId];
+  const question=await stateView(this.context.store,s=>s.questions?.[turn.questionId]);
   if(question&&question.latestTurnId!==turn.id)return [];
   const base=question?cardDestination(question):cardDestination(turn);
   const card=conversationCard({...turn,response:turn.response});

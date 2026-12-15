@@ -1,11 +1,13 @@
 import { access, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const localFile = fileURLToPath(new URL('../../config/codex-runtime.local.json', import.meta.url));
 export const CODEX_MODELS = [
+  { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', description: '复杂分析与交付，需当前账号支持' },
   { id: 'gpt-6-astra', label: 'GPT-6 Astra', description: '复杂排查与高要求交付' },
   { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', description: '日常开发与稳定执行' },
   { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', description: '速度与能力均衡' },
@@ -13,6 +15,13 @@ export const CODEX_MODELS = [
   { id: 'gpt-5.5', label: 'GPT-5.5', description: '上一代稳定模型' },
 ];
 export const CODEX_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+// An installed model can be newer than the bundled presets. Keep its radio
+// option selected when the administrator changes only the reasoning effort.
+export function runtimeModelChoices(model) {
+  if (!model || CODEX_MODELS.some(item => item.id === model)) return CODEX_MODELS;
+  return [...CODEX_MODELS, { id: model, label: model, description: '当前配置的模型' }];
+}
 
 async function readLocal(file = process.env.AGENTOS_CODEX_RUNTIME_FILE ?? localFile) {
   try { return JSON.parse(await readFile(file, 'utf8')); }
@@ -30,15 +39,15 @@ export async function loadCodexRuntimeSettings(options = {}) {
 export async function saveCodexRuntimeSettings(selection, options = {}) {
   const file = options.file ?? process.env.AGENTOS_CODEX_RUNTIME_FILE ?? localFile;
   const current = await readLocal(file);
-  const model = selection.model || null;
-  const reasoningEffort = selection.reasoningEffort || null;
+  const model = (Object.hasOwn(selection, 'model') ? selection.model : current.model) || null;
+  const reasoningEffort = (Object.hasOwn(selection, 'reasoningEffort') ? selection.reasoningEffort : current.reasoningEffort) || null;
   validateRuntimeSelection({ model, reasoningEffort });
   const next = { ...current };
   if (model) next.model = model; else delete next.model;
   if (reasoningEffort) next.reasoningEffort = reasoningEffort; else delete next.reasoningEffort;
   await mkdir(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   await rename(temporary, file);
   return { model, reasoningEffort };
 }

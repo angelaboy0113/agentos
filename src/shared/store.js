@@ -1,6 +1,6 @@
 import {requiresTabularFile} from './count-answer.js';
 import {enforceDocumentOutput} from './document-artifacts.js';
-import {encodeState,writeEncoding,sameEncoding} from './state-encoding.js';
+import {encodeState,decodeState,writeEncoding,sameEncoding} from './state-encoding.js';
 import {stateDraft} from './state-draft.js';
 import {captureRecoveryEvent} from './reception-policy.js';
 import{availableEnvironmentEvidence,canReviewAlternativeSources}from './available-evidence.js';
@@ -71,7 +71,7 @@ export function queueMemoryCheckpoint(state,job,at,{maintenance=false}={}){
 export class JsonStore {
   constructor(file) {
     this.file = path.resolve(file);
-    this.queue = Promise.resolve();this.readMetrics={full:0,selected:0,loads:0,jsonCopies:0,draftTransactions:0,unchangedTransactions:0,materializedBranches:0};
+    this.queue = Promise.resolve();this.readMetrics={full:0,selected:0,loads:0,diskParses:0,jsonCopies:0,draftTransactions:0,unchangedTransactions:0,materializedBranches:0};
     this.transactionContext=new AsyncLocalStorage();this.runnerHeartbeats=new Map();
   }
 
@@ -121,20 +121,34 @@ export class JsonStore {
   async loadSnapshot(){
     this.readMetrics.loads++;
     const signature=s=>[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs].join(':');
-    for(;;){try{const before=signature(await stat(this.file));if(this.cache?.signature===before)return this.cache.state;
-      const raw=await readFile(this.file,'utf8'),after=signature(await stat(this.file));if(before!==after)continue;
-      const state=JSON.parse(raw);this.setCache(after,state,encodeState(state));return state;
-    }catch(error){if(error.code==='ENOENT'){this.cache=null;return emptyState();}throw error;}}
+    for (;;) {
+      // A concurrent stat may see our own renamed file before its cache
+      // signature is installed. Wait only for publication, not file streaming.
+      if (this.publishing) await this.publishing;
+      const observed = this.cache;
+      try {
+        const before = signature(await stat(this.file));
+        if (this.publishing || observed !== this.cache) continue;
+        if (this.cache?.signature === before) return this.cache.state;
+        const raw = await readFile(this.file,'utf8'), after = signature(await stat(this.file));
+        if (before !== after || this.publishing || observed !== this.cache) continue;
+        const state = JSON.parse(raw);
+        this.readMetrics.diskParses++;
+        this.setCache(after,state,encodeState(state));
+        return state;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        if (this.publishing || observed !== this.cache) continue;
+        this.cache = null;
+        return emptyState();
+      }
+    }
   }
   async select(select){this.readMetrics.selected++;return structuredClone(select(await this.snapshot()));}
   async read(){
     this.readMetrics.full++;
     const state=await this.snapshot();
-    // The authoritative snapshot already has a JSON representation. Parsing it
-    // avoids V8 ValueSerializer's additional object graph/buffer at every full
-    // detached read, while retaining the existing no-shared-mutation contract.
-    const raw=this.cache?.state===state?this.cache.raw:null;
-    if(typeof raw==='string'){this.readMetrics.jsonCopies++;return JSON.parse(raw);}
+    if(this.cache?.state===state){this.readMetrics.jsonCopies++;return decodeState(this.cache.encoding);}
     return structuredClone(state);
   }
   setCache(signature,state,encoding){
@@ -145,8 +159,21 @@ export class JsonStore {
     if(sameEncoding(this.cache?.encoding,encoding)){await this.snapshot();if(sameEncoding(this.cache?.encoding,encoding))return;}
     await mkdir(path.dirname(this.file), { recursive: true });
     const temporary = `${this.file}.${process.pid}.tmp`;
-    await writeEncoding(temporary,encoding);await rename(temporary,this.file);
-    const info=await stat(this.file);this.setCache([info.dev,info.ino,info.size,info.mtimeMs,info.ctimeMs].join(':'),next,encoding);
+    await writeEncoding(temporary,encoding);
+    const written=await stat(temporary);
+    const {promise,resolve}=Promise.withResolvers();
+    this.publishing=promise;
+    try {
+      await rename(temporary,this.file);
+      const info=await stat(this.file);
+      // An independent atomic replacement must never get our in-memory value.
+      if (written.dev===info.dev && written.ino===info.ino && written.size===info.size && written.mtimeMs===info.mtimeMs) {
+        this.setCache([info.dev,info.ino,info.size,info.mtimeMs,info.ctimeMs].join(':'),next,encoding);
+      } else this.cache=null;
+    } finally {
+      this.publishing=null;
+      resolve();
+    }
     this.readMetrics.encodedRecords=(this.readMetrics.encodedRecords??0)+encoding.encodedRecords;
   }
 

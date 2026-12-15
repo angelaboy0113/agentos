@@ -49,7 +49,7 @@ export function enrollmentTarget(input) {
 export async function requestEnrollment(context, turn) {
   if (!turn.questionId) throw new Error("请在已绑定项目群的话题中申请接入");
   const target = enrollmentTarget(turn.decision.environmentSetup);
-  const candidates=connectionCandidates(await context.store.read(),turn,resolveProjectId(context.projects, turn.chatId, turn.profile));
+  const candidates=await stateView(context.store,s=>connectionCandidates(s,turn,resolveProjectId(context.projects, turn.chatId, turn.profile)));
   const source=target.kind==='mysql' ? candidates.find(c=>c.url===target.url && c.tier===target.tier && c.connectionSource) : null;
   const projectId = resolveProjectId(context.projects, turn.chatId, turn.profile);
   if (!projectId || !context.projects.projects[projectId])
@@ -98,7 +98,7 @@ export async function approveEnrollment(
   turn,
   launch = launchEnrollment,
 ) {
-  const awaiting=(Object.values((await context.store.read()).environmentEnrollments ?? {})).filter(e=>e.questionId===turn.questionId && e.chatId===turn.chatId && e.profile===turn.profile && e.projectId===resolveProjectId(context.projects, turn.chatId, turn.profile) && ['requested','awaiting_tls_confirmation'].includes(e.status));
+  const awaiting=await stateView(context.store,s=>Object.values(s.environmentEnrollments ?? {}).filter(e=>e.questionId===turn.questionId && e.chatId===turn.chatId && e.profile===turn.profile && e.projectId===resolveProjectId(context.projects, turn.chatId, turn.profile) && ['requested','awaiting_tls_confirmation'].includes(e.status)));
   if(awaiting.length!==1) throw new Error('待审批事项不唯一或不存在，请回复具体待审批卡片');
   const withoutTls = awaiting[0].status==='awaiting_tls_confirmation';
   const confirmation=String(turn.content ?? '').replace(/<at\b[^>]*>.*?<\/at>/g,'').replace(/\s+/g,'').replace(/[。！!]$/,'').toUpperCase();
@@ -199,33 +199,37 @@ export async function pollEnrollments(context, load = loadEnvironments) {
   await resumeAvailableSetupSources(context,load);
   const needed=await stateView(context.store,s=>Object.values(s.environmentEnrollments??{}).some(e=>isPendingEnrollment(e))||(s.jobs??[]).some(j=>{if(j.status!=='completed'||(!j.environmentAccess&&!j.completedEnvironmentReads?.length))return false;const t=s.conversations?.find(t=>t.id===j.sourceMessageId);return t?.decision?.environmentSetup?.kind==='mysql'&&!t.decision.environmentSetup.url&&t.decision.action==='create_task'&&(!j.connectionEnrollmentHandled||t.setupPending); }));
   if(!needed)return;
-  let state = await context.store.read();
-  // Resume metadata discovery without borrowing another user's PRD authority.
-  for (const job of state.jobs ?? []) {
-    const turn = (state.conversations ?? []).find(t=>t.id===job.sourceMessageId);
-    if (!turn || job.status!=='completed' || (!job.environmentAccess&&!job.completedEnvironmentReads?.length)
-      || turn.decision?.environmentSetup?.kind!=='mysql' || turn.decision.environmentSetup.url
-      || turn.decision.action!=='create_task') continue;
-    const candidates=connectionCandidates(state,turn,job.projectId).filter(e=>e.tier===turn.decision.environmentSetup.tier && e.connectionSource && (!turn.setupTargetUrl||e.url===turn.setupTargetUrl));
-    // Recover only the old incomplete-metadata wait, never replay an enrollment or query.
-    if(job.connectionEnrollmentHandled && !(candidates.length===1 && turn.setupPending
-      && turn.response?.startsWith('尚未取得完整数据库地址；')
-      && state.questions?.[turn.questionId]?.latestTurnId===turn.id
-      && (state.jobs??[]).filter(j=>j.questionId===turn.questionId).at(-1)?.id===job.id
-      && !Object.values(state.environmentEnrollments??{}).some(e=>e.turnId===turn.id)))continue;
+  // Resolve ancestry and source grants on one snapshot. Only actionable turns
+  // and their candidate metadata need to survive across enrollment I/O.
+  const resumable = await stateView(context.store, state => {
+    const result = [];
+    for (const job of state.jobs ?? []) {
+      if (job.status!=='completed' || (!job.environmentAccess&&!job.completedEnvironmentReads?.length)) continue;
+      const turn = state.conversations?.find(t=>t.id===job.sourceMessageId);
+      if (turn?.decision?.environmentSetup?.kind!=='mysql' || turn.decision.environmentSetup.url
+        || turn.decision.action!=='create_task') continue;
+      const candidates=connectionCandidates(state,turn,job.projectId).filter(e=>e.tier===turn.decision.environmentSetup.tier && e.connectionSource && (!turn.setupTargetUrl||e.url===turn.setupTargetUrl));
+      if(job.connectionEnrollmentHandled && !(candidates.length===1 && turn.setupPending
+        && turn.response?.startsWith('尚未取得完整数据库地址；')
+        && state.questions?.[turn.questionId]?.latestTurnId===turn.id
+        && state.jobs.findLast(j=>j.questionId===turn.questionId)?.id===job.id
+        && !Object.values(state.environmentEnrollments??{}).some(e=>e.turnId===turn.id)))continue;
+      result.push({jobId: job.id,turn,candidates});
+    }
+    return result;
+  });
+  for (const {jobId,turn,candidates} of resumable) {
     let outcome;
     if(candidates.length===1) outcome=await requestEnrollment(context,{...turn,decision:{...turn.decision,environmentSetup:{...turn.decision.environmentSetup,url:candidates[0].url}}});
     else outcome={notice:candidates.length ? '发现多个数据库入口，请选择目标库名：'+candidates.map(e=>`${e.host}:${e.port}/${e.database}`).join('；') : '尚未取得完整数据库地址；请补充目标配置或命名空间，已有查询结果保留，未尝试数据库登录。'};
     await context.store.transact(s=>{
-      const j=s.jobs.find(x=>x.id===job.id),t=s.conversations.find(x=>x.id===turn.id),q=s.questions?.[turn.questionId];
+      const j=s.jobs.find(x=>x.id===jobId),t=s.conversations.find(x=>x.id===turn.id),q=s.questions?.[turn.questionId];
       j.connectionEnrollmentHandled=true;
       if(q?.latestTurnId===turn.id) {t.outcome=outcome;t.response=outcome.notice;t.status='ready';t.sentParts=0;q.generation++;}
     });
   }
-  state = await context.store.read();
-  for (const e of Object.values(state.environmentEnrollments ?? {})) {
-    if (!isPendingEnrollment(e))
-      continue;
+  const pending=await stateView(context.store,s=>Object.values(s.environmentEnrollments ?? {}).filter(e=>isPendingEnrollment(e)));
+  for (const e of pending) {
     const expired = Date.now() - Date.parse(e.createdAt) > 1800000;
     let event;
     try {

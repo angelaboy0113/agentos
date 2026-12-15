@@ -70,7 +70,7 @@ import { jobTerminalMention, failureNotice } from './requester-mention.js';
 import {usageWorkbook} from './admin-usage-export.js';
 import { adminCheckins, adminUsage, AdminUsageDirectory } from './admin-usage.js';
 import { adminOverview, adminRecordDetail, adminRecords } from './admin-view.js';
-import { CODEX_MODELS, CODEX_REASONING_EFFORTS, loadCodexRuntimeSettings, saveCodexRuntimeSettings } from '../shared/codex-runtime.js';
+import { runtimeModelChoices, CODEX_REASONING_EFFORTS, loadCodexRuntimeSettings, saveCodexRuntimeSettings } from '../shared/codex-runtime.js';
 
 const adminDirectory = fileURLToPath(new URL('./admin/', import.meta.url));
 
@@ -305,7 +305,7 @@ async function route(context) {
   if (request.method === 'GET' && url.pathname === '/api/v1/admin/settings/runtime') {
     requireAdminSession(context, request, false);
     const runtime = await loadCodexRuntimeSettings({ file: config.codexRuntimeFile });
-    return json(response, 200, { ok: true, runtime, models: CODEX_MODELS, efforts: CODEX_REASONING_EFFORTS }, { 'cache-control': 'no-store' });
+    return json(response, 200, { ok: true, runtime, models: runtimeModelChoices(runtime.model), efforts: CODEX_REASONING_EFFORTS }, { 'cache-control': 'no-store' });
   }
   if (request.method === 'GET' && url.pathname === '/api/v1/admin/browser-health') {
     requireAdminSession(context, request, false);

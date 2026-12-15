@@ -1,4 +1,5 @@
 import { resolveProjectId } from '../shared/project-scope.js';
+import {stateView} from '../shared/state-view.js';
 import {readFile,mkdir,writeFile,realpath,lstat} from 'node:fs/promises';
 import path from 'node:path';import {createHash} from 'node:crypto';
 import {ContactIndex} from './contact-index.js';
@@ -28,8 +29,8 @@ export class ContactDirectory{
   const scope=c.scopes.find(s=>s.projectId===project&&project===turn.projectId&&s.chatIds.includes(turn.chatId)&&s.profiles.includes(turn.profile)&&(!s.senderIds||s.senderIds.includes(turn.senderId)));
   if(!scope||!turn.senderId||turn.chatType==='p2p')throw new Error('当前提问不在已配置的联系人查询范围内。');return scope;}
  async catalog(turn){try{await this.policy(turn);return {enabled:true,identity:'bot',pending:await this.pending(turn),rule:'只查询机器人获准的通讯录；工号是字符串，保留前导零。不能操控桌面或借用部署者个人账号。'};}catch{return {enabled:false,pending:[]};}}
- async pending(turn){const s=await this.context.store.read();return (s.conversations??[]).filter(t=>t.status==='sent'&&t.chatId===turn.chatId&&t.senderId===turn.senderId&&t.profile===turn.profile&&t.projectId===turn.projectId
-  &&(turn.questionId?t.questionId===turn.questionId:t.questionId==null)&&t.outcome?.contactCandidates?.length).slice(-1).map(t=>({query:t.outcome.contactQuery,candidates:t.outcome.contactCandidates}));}
+ async pending(turn){return stateView(this.context.store,s=>(s.conversations??[]).filter(t=>t.status==='sent'&&t.chatId===turn.chatId&&t.senderId===turn.senderId&&t.profile===turn.profile&&t.projectId===turn.projectId
+  &&(turn.questionId?t.questionId===turn.questionId:t.questionId==null)&&t.outcome?.contactCandidates?.length).slice(-1).map(t=>({query:t.outcome.contactQuery,candidates:t.outcome.contactCandidates})));}
  async request(route,params,turn){for(let attempt=0;;attempt++){try{if(typeof this.context.feishu.contactRequest!=='function')throw new Error();return await this.context.feishu.contactRequest(route,{user_id_type:'open_id',department_id_type:'open_department_id',...params},{profile:turn.profile});}catch(error){
    const raw=String(error?.message??'');let detail;try{detail=JSON.parse(raw.slice(raw.indexOf('{')))?.error;}catch{}
    const code=String(error?.code??detail?.code??detail?.type??'unclassified').replace(/[^A-Za-z0-9_-]/g,'').slice(0,80);

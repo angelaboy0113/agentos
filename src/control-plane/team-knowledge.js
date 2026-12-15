@@ -1,4 +1,5 @@
 import { KnowledgeSource } from './knowledge-source.js';
+import { stateView } from '../shared/state-view.js';
 import { isSourceBackedOperationGuidance } from '../shared/investigation-review.js';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -242,15 +243,18 @@ export class TeamKnowledgeService {
   }
   async reconcile(){
     const settings=await this.settings();if(!settings.enabled)return;
-    await this.store.open();const state=await this.context.store.read();
+    await this.store.open();
     for(const team of settings.teams){
       const entries=this.store.scopeEntries(team.id);const groups=new Map();
+      const ids=new Set(entries.map(entry=>entry.sourceJobId));
+      if(!ids.size)continue;
+      const sources=await stateView(this.context.store,s=>new Map((s.jobs??[])
+        .filter(job=>ids.has(job.id)&&job.projectId===team.projectId&&job.result?.handoffGate?.passed===true)
+        .map(job=>[job.id,job.result.sourceSync])));
       for(let entry of entries){
         if(entry.policyHash!==hash(team))continue;
-        const job=state.jobs?.find(j=>j.id===entry.sourceJobId),project=this.context.projects.projects[team.projectId];
-        if(!job||job.projectId!==team.projectId||job.result?.handoffGate?.passed!==true||!project)continue;
-        const source=job.result.sourceSync;
-        if(!source?.workspace||source.environment!==entry.environment)continue;
+        const source=sources.get(entry.sourceJobId),project=this.context.projects.projects[team.projectId];
+        if(!project||!source?.workspace||source.environment!==entry.environment)continue;
         if(!entry.sourceBindings?.length){
           try{
             const workspace=await realpath(source.workspace);
@@ -287,9 +291,8 @@ export class TeamKnowledgeService {
   async performRecovery(){
     const settings=await this.settings();if(!settings.enabled)return;
     await this.reconcile();
-    const state=await this.context.store.read();
     // Only explicitly dated opt-in scopes permit replay; do not backfill old personal conversations.
-    const recent=(state.jobs??[]).filter(j=>settings.teams.some(t=>t.projectId===j.projectId&&t.enabledFrom&&Date.parse(j.createdAt)>=Date.parse(t.enabledFrom))).slice(-20);
+    const recent=await stateView(this.context.store,s=>(s.jobs??[]).filter(j=>settings.teams.some(t=>t.projectId===j.projectId&&t.enabledFrom&&Date.parse(j.createdAt)>=Date.parse(t.enabledFrom))).slice(-20));
     for(const job of recent)this.capture(job);
   }
   async overview(){

@@ -63,6 +63,50 @@ test('clarification is atomic, duplicate event retries do not rerun, old card ca
   assert.equal((await store.getJob(job.id)).status, 'queued');
 });
 
+test('overlapping deliveries share one scoped card read, effect, presentation and audit per exact request', async t => {
+  const { context, create, store, cards } = await setup(t);
+  const { job, event } = await create('awaiting_clarification', 'analysis');
+  const submit = event('clarify', { action_name: `clarify_${jobActionVersion(job)}`,
+    form_value: JSON.stringify({ clarification: '补充只读说明' }) });
+  await store.transact(s => { s.jobs.push({ id: 'unrelated', result: { text: '旧记录'.repeat(20000) } }); });
+  const select = store.select.bind(store);
+  const full = store.readMetrics.full;
+  let writes = 0;
+  const upsert = cards.upsert.bind(cards);
+  cards.upsert = (...args) => { writes++; return upsert(...args); };
+  store.select = async fn => {
+    const value = await select(fn);
+    assert.equal(JSON.stringify(value)?.includes('旧记录旧记录') ?? false, false);
+    return value;
+  };
+  const results = await Promise.all([...Array.from({length: 8}, () =>
+    handleCardAction({...context}, structuredClone(submit))),
+    handleCardAction({...context}, {...submit, operator_id:'not-the-creator'}),
+    handleCardAction({...context}, {...submit, message_id:'other-card'})]);
+  assert.ok(results.slice(0,8).every(r => r.ok));
+  assert.equal(results[8].ok, false);
+  assert.equal(results[9].ignored, true);
+  assert.equal(store.readMetrics.full, full);
+  assert.equal(writes, 1);
+  assert.equal((await store.getJob(job.id)).events.filter(e => e.type === 'clarification_received').length, 1);
+  const audit = await store.select(s => s.cardCallbackAudit);
+  assert.deepEqual(audit.map(x => x.outcome).sort(), ['accepted','ignored','rejected']);
+  assert.equal((await handleCardAction(context, submit)).ok, true);
+  assert.equal(writes, 2, 'later delivery can repair presentation');
+});
+
+test('failed card delivery releases its in-flight slot and the original callback can resume', async t => {
+  const { context, create, store } = await setup(t);
+  const { job, event } = await create('awaiting_clarification', 'analysis');
+  const submit = event('clarify', {action_name: `clarify_${jobActionVersion(job)}`, form_value:{ clarification:'继续' }});
+  const select = store.select.bind(store);
+  store.select = async () => {throw Error('temporary load failure');};
+  await assert.rejects(handleCardAction(context, submit), /temporary load failure/);
+  store.select = select;
+  assert.equal((await handleCardAction(context, submit)).ok, true);
+  assert.equal((await store.getJob(job.id)).status, 'queued');
+});
+
 test('ordinary creator cannot continue implementation from a clarification card; administrator can', async (t) => {
   const { context, create, store } = await setup(t);
   const { job, event } = await create('awaiting_clarification', 'implementation');

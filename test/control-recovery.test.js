@@ -21,3 +21,24 @@ test('HTTP lost preparation response resumes the original continuous job instead
 test('a post-commit server error recovers the receipt rather than incorrectly marking the investigation blocked',async()=>{let posts=0;const out=await controlPost(config,route,body,{fetcher:async(u,o)=>{if(o.method==='POST'){posts++;return {ok:false,status:500,json:async()=>({error:'post-commit notification failed'})};}return response({protocol:CONTROL_PROTOCOL,state:'committed',response:{plan:{saved:true}}});}});assert.equal(out.plan.saved,true);assert.equal(posts,1);});
 test('the request payload is immutable even when its caller changes the original object during recovery',async()=>{const original={...body,result:{value:1}},sent=[];await controlPost(config,route,original,{fetcher:async(u,o)=>{if(o.method==='POST'){sent.push(o.body);if(sent.length===1){original.result.value=2;throw new TypeError('lost');}return response({plan:{}});}return response({protocol:CONTROL_PROTOCOL,state:'unknown'});}});assert.equal(sent.length,2);assert.equal(sent[0],sent[1]);assert.equal(JSON.parse(sent[1]).result.value,1);});
 test('recovered environment grants recheck current configuration instead of replaying revoked approval',async t=>{const {app,serverUrl,dir}=await appFixture(t);await assert.rejects(controlPost({...config,serverUrl},route,body,{fetcher:async(url,o)=>{const r=await fetch(url,o);if(o.method==='POST'){await r.json();const cfg=JSON.parse(await readFile(path.join(dir,'env.json'),'utf8'));cfg.environments.env.host='changed.example';await writeFile(path.join(dir,'env.json'),JSON.stringify(cfg));throw new TypeError('lost before revocation');}return r;}}),/authorization is no longer valid/);assert.equal((await app.store.getJob('job')).events.filter(e=>e.type==='environment_query_started').length,1);});
+test('async resources inherited from durable operations release the closed transaction on success and failure',async t=>{
+  const dir=await temp(t),store=new JsonStore(path.join(dir,'state.json')),receipts=new ControlReceipts(store);
+  for(const fail of [false,true]){
+    const meta={id:randomUUID(),route,runnerId:'r',digest:controlDigest(route,body)};
+    const {promise,resolve}=Promise.withResolvers();
+    let inspect;
+    const run=receipts.commit(meta,async()=>{
+      inspect=promise.then(()=>store.transactionContext.getStore());
+      assert.ok(store.transactionContext.getStore().state);
+      await store.transact(s=>{s.persisted=!fail;});
+      if(fail)throw Error('rollback');
+      return {ok:true};
+    });
+    if(fail)await assert.rejects(run,/rollback/);else await run;
+    resolve();
+    const scope=await inspect;
+    assert.equal(scope.active,false);
+    assert.equal(scope.state,null);
+    assert.equal(await store.select(s=>s.persisted),true);
+  }
+});

@@ -36,8 +36,32 @@ async function refreshActionCard(context, { questionId, key, job, savedCard, sho
   }
 }
 
-// Called ONLY by the authenticated, profile-scoped CLI event ingress, never by the public webhook.
+// A transport timeout can trigger another HTTP request while the first one is
+// still doing durable work. Share only an exact retry on the same store. Changed
+// operators, forms, profiles and versions must all undergo their own checks.
+const pendingActions = new WeakMap();
 export async function handleCardAction(context, event) {
+  if (!event?.event_id) return auditedCardAction(context, event);
+  // Refresh, paging and check-in already acknowledge a durable receipt even
+  // while their original presentation is in flight. Do not make them wait.
+  let action;
+  try { action = parse(event.action_value).action; }
+  catch { return auditedCardAction(context, event); }
+  if (action === 'refresh' || action === 'result_page' || isCheckinAction(action)) {
+    return auditedCardAction(context, event);
+  }
+  let pending = pendingActions.get(context.store);
+  if (!pending) pendingActions.set(context.store, pending = new Map());
+  const key = createHash('sha256').update(JSON.stringify(event)).digest('hex');
+  if (pending.has(key)) return pending.get(key);
+  const run = auditedCardAction(context, event);
+  pending.set(key, run);
+  try { return await run; }
+  finally { pending.delete(key); }
+}
+
+// Called ONLY by the authenticated, profile-scoped CLI event ingress, never by the public webhook.
+async function auditedCardAction(context, event) {
   let result;
   try { result=await applyCardAction(context,event);return result; }
   finally {
@@ -65,11 +89,21 @@ async function applyCardAction(context, event) {
   const refreshHash=parsedValue.action==='refresh'?createHash('sha256').update(JSON.stringify([profile,event.event_id,event.operator_id,event.chat_id,event.message_id,parsedValue.action,parsedValue.version??null])).digest('hex'):null;
   const refreshKey=`card-action:${profile}:${event.event_id}`;
   if(refreshHash){const prior=await stateView(store,s=>s.effects?.[refreshKey]);if(prior)return prior.kind==='card-refresh-accepted'&&prior.requestHash===refreshHash?{ok:true,duplicate:true,message:'该刷新已接收，卡片投递沿原队列继续。'}:{ignored:true,reason:'event_identity_conflict'};}
-  const state = await store.read();
-  const entry = Object.entries(state.cardMessages ?? {}).find(([key, item]) => (key.startsWith('job:') || key.startsWith('question:'))
-    && item.messageId === event.message_id && item.destination.profile === profile);
-  if (!entry) return { ignored: true, reason: '没有可验证的原始任务卡片' };
-  const [key, savedCard] = entry;
+  // Detach only this card and its current stage before waiting on a mutation
+  // or the messaging API. The guard below still checks live state at commit.
+  const state = await stateView(store, s => {
+    const key = Object.keys(s.cardMessages ?? {}).find(k => (k.startsWith('job:') || k.startsWith('question:'))
+      && s.cardMessages[k].messageId === event.message_id && s.cardMessages[k].destination?.profile === profile);
+    if (!key) return null;
+    const questionId = key.startsWith('question:') ? key.slice('question:'.length) : null;
+    const q = s.questions?.[questionId];
+    const job = questionId ? questionJob(s, questionId) : s.jobs?.find(j => j.id === key.split(':')[1]);
+    return { key, cardMessages: { [key]: s.cardMessages[key] }, jobs: job ? [job] : [],
+      questions: q ? { [questionId]: { senderId:q.senderId, chatId:q.chatId, profile:q.profile,
+        threadRootId:q.threadRootId, prd:!!q.prd } } : {} };
+  });
+  if (!state) return { ignored: true, reason: '没有可验证的原始任务卡片' };
+  const key = state.key, savedCard = state.cardMessages[key];
   if(savedCard.destination.visibility==='requester'&&savedCard.destination.openId!==event.operator_id)return {ignored:true,reason:'private_recipient_mismatch'};
   let effectiveChatId;try{effectiveChatId=cardActionChat(savedCard,event);}catch{return {ignored:true,reason:'private_scope_mismatch'};}
   if(projects.retiredChatIds?.includes(effectiveChatId)&&!['refresh','result_page'].includes(parsedValue.action))return {ignored:true,reason:'retired_group'};

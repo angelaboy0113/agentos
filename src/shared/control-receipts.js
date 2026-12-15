@@ -15,7 +15,9 @@ export class ControlReceipts{
   if(!meta)return operation();
   return this.store.transact(async state=>{
    if(state.controlReceipts?.[meta.id]){return this.committed(meta);}
-   const scope={state,active:true};let response;try{response=await this.store.transactionContext.run(scope,operation);}finally{scope.active=false;}
+   // Timers and other descendants may outlive this receipt. Do not pin the
+   // completed transaction's draft and its snapshot through AsyncLocalStorage.
+   const scope={state,active:true};let response;try{response=await this.store.transactionContext.run(scope,operation);}finally{scope.active=false;scope.state=null;}
    await this.directoryReady();const file=path.join(this.directory,meta.id+'.json'),temporary=file+'.tmp';const raw=JSON.stringify(response);
    await writeFile(temporary,raw,{mode:0o600});await rename(temporary,file);
    state.controlReceipts??={};state.controlReceipts[meta.id]={digest:meta.digest,runnerId:meta.runnerId,route:meta.route,leaseId:meta.leaseId,jobId:meta.jobId,executable:meta.executable,sha256:createHash('sha256').update(raw).digest('hex'),at:new Date().toISOString()};

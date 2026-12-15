@@ -1,3 +1,4 @@
+import { stateView } from '../shared/state-view.js';
 import { credential } from '../runner/environment-connector.js';
 import { isEnvironmentOwner, loadEnvironments } from '../shared/environment-access.js';
 import { saveKeychainCredential } from '../shared/keychain-credential.js';
@@ -86,25 +87,28 @@ export class WebsiteCredentialService {
       await this.context.feishu.reply(event.message_id ?? event.id, message, { profile });
       return { credentialMessage: true };
     };
-    const state = await this.context.store.read();
     const config = await this.load();
-    let candidates = state.jobs.filter((job) => job.status === 'awaiting_clarification'
-      && job.result?.browserLoginRequired === true && job.result?.browserActionRequired !== 'automation'
-      && job.environmentAccess?.kind === 'website').map((job) => ({ job, environment: config.environments[job.environmentAccess.environmentId] }))
-      .filter(({ job,environment }) => environment?.kind === 'website' && (job.originProfile??job.agentProfile)===profile && (event.chat_type!=='group'||job.chatId===event.chat_id) && isEnvironmentOwner(environment, { profile, senderId: event.sender_id }));
-    const replyIds = [event.reply_to, event.root_id, event.thread_id].filter(Boolean);
-    const relatedKeys = new Set(Object.entries(state.cardMessages ?? {}).filter(([, card]) => replyIds.includes(card.messageId)
-      && card.destination?.profile === profile && (!card.destination.chatId || card.destination.chatId === event.chat_id)).map(([key]) => key));
-    const related = candidates.filter(({ job }) => {
-      const question = state.questions?.[job.questionId];
-      return relatedKeys.has(`question:${job.questionId}`)
-        || [...relatedKeys].some((key) => key.startsWith(`job:${job.id}:`))
-        || job.notificationIds?.some((id) => replyIds.includes(id))
-        || [question?.messageId, question?.threadRootId].some((id) => replyIds.includes(id));
+    const {contextual,jobs} = await stateView(this.context.store, state => {
+      let candidates = state.jobs.filter((job) => job.status === 'awaiting_clarification'
+        && job.result?.browserLoginRequired === true && job.result?.browserActionRequired !== 'automation'
+        && job.environmentAccess?.kind === 'website').map((job) => ({ job, environment: config.environments[job.environmentAccess.environmentId] }))
+        .filter(({ job,environment }) => environment?.kind === 'website' && (job.originProfile??job.agentProfile)===profile && (event.chat_type!=='group'||job.chatId===event.chat_id) && isEnvironmentOwner(environment, { profile, senderId: event.sender_id }));
+      const replyIds = [event.reply_to, event.root_id, event.thread_id].filter(Boolean);
+      const relatedKeys = new Set(Object.entries(state.cardMessages ?? {}).filter(([, card]) => replyIds.includes(card.messageId)
+        && card.destination?.profile === profile && (!card.destination.chatId || card.destination.chatId === event.chat_id)).map(([key]) => key));
+      const related = candidates.filter(({ job }) => {
+        const question = state.questions?.[job.questionId];
+        return relatedKeys.has(`question:${job.questionId}`)
+          || [...relatedKeys].some((key) => key.startsWith(`job:${job.id}:`))
+          || job.notificationIds?.some((id) => replyIds.includes(id))
+          || [question?.messageId, question?.threadRootId].some((id) => replyIds.includes(id));
+      });
+      const contextual = related.length > 0;
+      if (contextual) candidates = related;
+      else if (event.chat_type === 'group') candidates = candidates.filter(({ job }) => job.chatId === event.chat_id && job.agentProfile === profile);
+      return {contextual, jobs:candidates.map(({job})=>job)};
     });
-    const contextual = related.length > 0;
-    if (contextual) candidates = related;
-    else if (event.chat_type === 'group') candidates = candidates.filter(({ job }) => job.chatId === event.chat_id && job.agentProfile === profile);
+    let candidates=jobs.map(job=>({job,environment:config.environments[job.environmentAccess.environmentId]}));
     const parsed = parseWebsiteCredentialMessage(stripCredentialMentions(event.content, event.mentions), { allowLoose: contextual && candidates.length === 1 });
     if (!parsed) return null;
     if (event.chat_type === 'group' && !contextual) return reply('账号密码只能直接回复对应的“等待网页登录”任务卡；这样 AgentOS 才能确定要登录哪个网站。');

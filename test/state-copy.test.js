@@ -11,3 +11,48 @@ test('large histories copy through saved JSON without losing records or leaking 
  const history=Array.from({length:30000},(_,i)=>({id:'event-'+i,type:'progress',text:'Synthetic event '+i}));await store.transact(s=>{s.jobs=[{id:'a',events:history}];s.conversations=[{id:'chat',status:'completed'}];});
  const a=await store.read(),b=await store.read();assert.equal(a.jobs[0].events.length,30000);assert.deepEqual(a,b);a.jobs[0].events.pop();assert.equal((await store.read()).jobs[0].events.length,30000);assert.equal(store.readMetrics.jsonCopies,3);
 });
+test('detached reads decode one cached record at a time and never join the history', async t=>{
+  const dir=await mkdtemp(path.join(os.tmpdir(),'state-json-records-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const store=new JsonStore(path.join(dir,'state.json'));
+  const large='大区账单🗂️\n'.repeat(35000);
+  const input=JSON.parse('{"__proto__":{"literal":true},"constructor":null,"empty":{},"no":[],"n":0,"b":false,"s":"内容","nil":null}');
+  input.jobs=[{id:'a',events:[],large},{id:'b',rows:[null,'0001','9907199254740993.80']}];
+  input.values={large,small:1};
+  await store.write(input);
+  Object.defineProperty(store.cache,'raw',{get(){throw Error('read attempted to concatenate entire history');}});
+  const copy=await store.read();
+  assert.deepEqual(copy,input);
+  assert.equal(Object.getPrototypeOf(copy),Object.prototype);
+  copy.jobs[0].large='edited';copy.values.large='changed';
+  assert.deepEqual(await store.read(),input);
+  assert.ok(store.cache.encoding.segments.some(Buffer.isBuffer));
+  const {readFile,stat}=await import('node:fs/promises');
+  assert.equal(await readFile(store.file,'utf8'),JSON.stringify(input)+'\n');
+  const ino=(await stat(store.file)).ino;
+  await store.write(structuredClone(input));
+  assert.equal((await stat(store.file)).ino,ino);
+  await store.transact(s=>{s.jobs[1].rows.push(large);});
+  input.jobs[1].rows.push(large);
+  assert.equal(await readFile(store.file,'utf8'),JSON.stringify(input)+'\n');
+  assert.deepEqual(await new JsonStore(store.file).read(),input);
+});
+
+test('readers crossing a local rename share the published version without re-parsing the file', async t=>{
+  const dir=await mkdtemp(path.join(os.tmpdir(),'state-publication-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const store=new JsonStore(path.join(dir,'state.json'));
+  await store.transact(s=>{s.seq=0;s.jobs=[{id:'initial',large:'单'.repeat(50000)}];});
+  const reads=[];
+  const timer=setInterval(()=>{reads.push(store.select(s=>[s.seq,s.jobs[0].id]));},1);
+  try {
+    for(let i=1;i<=12;i++)await store.transact(s=>{s.seq=i;s.jobs[0].id=String(i);});
+  } finally {clearInterval(timer);}
+  assert.ok(reads.length);
+  for(const [seq,id] of await Promise.all(reads))assert.equal(id,seq===0?'initial':String(seq));
+  assert.equal(store.readMetrics.diskParses,0);
+  await writeFile(store.file+'.replace',JSON.stringify({jobs:[{id:'external'}]}));
+  await rename(store.file+'.replace',store.file);
+  assert.equal((await store.read()).jobs[0].id,'external');
+  assert.equal(store.readMetrics.diskParses,1);
+});

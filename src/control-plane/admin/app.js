@@ -9,7 +9,7 @@ const statusMap = {
 };
 const stageMap = { owner_intake: '项目负责人', pm: '产品经理', developer: '开发', qa: '测试', owner_audit: '审计', owner_report: '负责人汇总' };
 const effortMap = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: '超强' };
-const modelLabels = { 'gpt-6-astra': 'GPT-6 Astra', 'gpt-5.6-sol': 'GPT-5.6 Sol', 'gpt-5.6-terra': 'GPT-5.6 Terra', 'gpt-5.6-luna': 'GPT-5.6 Luna', 'gpt-5.5': 'GPT-5.5' };
+const modelLabels = { 'gpt-6.3-astra': 'GPT-6.3 Astra', 'gpt-6-astra': 'GPT-6 Astra', 'gpt-5.6-sol': 'GPT-5.6 Sol', 'gpt-5.6-terra': 'GPT-5.6 Terra', 'gpt-5.6-luna': 'GPT-5.6 Luna', 'gpt-5.5': 'GPT-5.5' };
 
 document.querySelectorAll('[data-view]').forEach((button) => button.addEventListener('click', () => showView(button.dataset.view)));
 document.querySelectorAll('[data-goto]').forEach((button) => button.addEventListener('click', () => showView(button.dataset.goto)));

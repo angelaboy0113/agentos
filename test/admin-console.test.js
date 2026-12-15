@@ -120,4 +120,18 @@ test('local admin console serves task records and safely updates runtime setting
   assert.deepEqual((await saved.json()).runtime, { model: 'gpt-6-astra', reasoningEffort: 'xhigh' });
   assert.deepEqual(JSON.parse(await readFile(runtimeFile, 'utf8')), { model: 'gpt-6-astra', reasoningEffort: 'xhigh' });
   assert.equal((await app.store.read()).adminAudit.at(-1).action, 'runtime_settings_changed');
+  const settings = base + '/api/v1/admin/settings/runtime';
+  const put = body => fetch(settings, {method:'PUT',headers:{cookie,origin:base,
+    'x-agentos-admin':'1','content-type':'application/json'}, body:JSON.stringify(body)});
+  const load = () => fetch(settings,{headers:{cookie}}).then(r=>r.json());
+  assert.equal((await put({model:'gpt-6.3-astra'})).status,200);
+  assert.deepEqual((await load()).runtime,{model:'gpt-6.3-astra',reasoningEffort:'xhigh'});
+  assert.equal((await load()).models.filter(m=>m.id==='gpt-6.3-astra').length,1);
+  assert.equal((await put({model:'custom-synthetic-model'})).status,200);
+  assert.equal((await put({reasoningEffort:'high'})).status,200);
+  const custom=await load();
+  assert.ok(custom.models.some(m=>m.id===custom.runtime.model&&m.id==='custom-synthetic-model'));
+  assert.equal((await put({model:null,reasoningEffort:null})).status,200);
+  assert.deepEqual((await load()).runtime,{model:null,reasoningEffort:null});
+  assert.ok(!(await load()).models.some(m=>m.id==='custom-synthetic-model'));
 });
