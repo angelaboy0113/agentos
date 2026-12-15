@@ -233,3 +233,22 @@ test('restart semantic reconciliation cannot erase a recorded fact contradiction
  x.service.store.resolve(second.id);const candidate=await x.service.candidates(actor,'p');const v=candidate.candidates.find(c=>c.id===second.id);assert.equal(v.directReusable,false);assert.equal(v.answer,'');assert.equal(v.reason,'unresolved_contradiction');
  x.options.model.extract=async()=>({...proposal,existingId:second.id,answer:second.answer});await x.service.ingest({...x.job,id:'equivalent-descendant',updatedAt:new Date(Date.parse(x.job.updatedAt)+2).toISOString()});const descendant=x.service.store.latest('team','prd',second.topic);assert.equal(descendant.status,'active');assert.equal((await x.service.valid(descendant,x.team)).reason,'unresolved_contradiction');
 });
+
+test('live progress never occupies the knowledge queue or masks the result of the same job',async t=>{
+  const {service,job}=await setup(t);
+  const seen=[];
+  service.ingest=async j=>{seen.push([j.id,j.status]);};
+  const busy=Promise.withResolvers();
+  service.queue=busy.promise;
+  try{
+    for(const status of ['running','queued','failed','cancelling','awaiting_approval','blocked']){
+      service.capture({...job,status,events:[{phase:'codex_working'}]});
+    }
+    service.capture({...job,visibility:'requester',id:'private'});
+    service.capture({...job,status:'completed'});
+    service.capture({...job,status:'completed'});
+  }finally{busy.resolve();}
+  await service.queue;
+  assert.deepEqual(seen,[[job.id,'completed']]);
+  assert.equal(service.inflight.size,0);
+});

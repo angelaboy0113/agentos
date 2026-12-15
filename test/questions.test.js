@@ -396,3 +396,65 @@ test('discovered database enrollment shows its next step on the card without an 
  assert.equal(calls.filter(c=>c.type==='mention').length,0);
  assert.match(JSON.stringify((await app.store.read()).cardMessages['question:'+qid].card),/接入|节点证据/);
 });
+
+test('slow question delivery bounds progress to one in flight and latest, with no full job per notification',async t=>{
+  const {app,context,send}=await setup(t,()=>decision({action:'create_task',intent:'analysis',instruction:'只读检查'}));
+  await send('activity-a');await send('activity-b','ou_second');
+  const [a,b]=await app.store.transact(s=>{
+    for(const j of s.jobs){j.status='running';j.events.push({type:'started',at:new Date().toISOString(),id:'run'});}
+    return s.jobs;
+  });
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers(), views=[];
+  let reads=0;
+  const fetchJob=app.store.getJob.bind(app.store);
+  app.store.getJob=async id=>{reads++;return fetchJob(id);};
+  context.cards={enabled:true,upsert:async(key,card,dest,opts)=>{
+    views.push({key,card:JSON.stringify(card),terminal:opts.terminal});
+    if(views.length===1){entered.resolve();await gate.promise;}
+  }};
+  const pulse=(job,phase='codex_working')=>notifyJobEvent(context,{job,event:{type:'progress',phase}});
+  const first=pulse(a);await entered.promise;
+  const burst=Array.from({length:72},(_,i)=>pulse(a,i%2?'codex_working':'tool_activity'));
+  try{
+    await pulse(b);
+    assert.equal(views.length,2);
+    assert.equal(views[1].key,'question:'+b.questionId);
+    await app.store.transact(s=>{s.jobs[0].events.push({type:'progress',phase:'tool_activity',at:new Date().toISOString(),
+      activity:{current:'第七百页已保存',completed:700,total:701}});});
+    burst.push(pulse(a,'tool_activity'));
+  }finally{gate.resolve();}
+  await Promise.all([first,...burst]);
+  assert.equal(views.filter(v=>v.key==='question:'+a.questionId).length,2);
+  assert.match(views.at(-1).card,/第七百页已保存/);
+  assert.equal(reads,0);
+  assert.equal((await fetchJob(a.id)).events.at(-1).activity.completed,700);
+});
+
+test('progress coalescing releases failures and never merges terminal, checkpoint, forced or independent publications',async t=>{
+  const {app,context,send}=await setup(t,()=>decision({action:'create_task',intent:'analysis',instruction:'只读检查'}));
+  await send('race');
+  const job=await app.store.transact(s=>{s.jobs[0].status='running';return s.jobs[0];});
+  const entered=Promise.withResolvers(), gate=Promise.withResolvers(), calls=[];
+  context.cards={enabled:true,upsert:async(key,card,dest,opts)=>{
+    calls.push({terminal:opts.terminal,force:opts.forceRevision,card:JSON.stringify(card)});
+    if(calls.length===1){entered.resolve();await gate.promise;throw Error('synthetic patch failure');}
+  }};
+  const pulse=(phase='codex_working',extra={})=>notifyJobEvent(context,{job,event:{type:'progress',phase,...extra}});
+  const first=assert.rejects(pulse(),/synthetic patch failure/);await entered.promise;
+  const queued=[pulse(),pulse(),pulse('tool_activity')];
+  queued.push(publishQuestion(context,job.questionId,{forceRevision:true}));
+  queued.push(pulse('verification'),pulse('tool_activity',{sourceSnapshot:{policy:'isolated-environment-source-v1'}}));
+  let checkpoints=0;
+  await notifyJobEvent({...context,prd:{publisher:{wake:id=>{assert.equal(id,job.questionId);checkpoints++;}}}},
+    {job:{...job,prd:{auto:true}},event:{type:'progress',phase:'prd_body_checkpoint'}});
+  await app.store.transact(s=>{s.jobs[0].status='failed';s.jobs[0].result={finalMessage:'最终结果'};});
+  queued.push(notifyJobEvent(context,{job,event:{type:'failed'}}));
+  gate.resolve();await Promise.all([first,...queued]);
+  assert.equal(checkpoints,1);
+  assert.equal(calls.length,6);
+  assert.equal(calls.filter(c=>c.force).length,1);
+  assert.ok(calls.slice(1).every(c=>c.terminal));
+  await pulse();
+  assert.equal(calls.length,7);
+  assert.equal(calls.at(-1).terminal,true);
+});

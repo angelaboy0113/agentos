@@ -1,11 +1,7 @@
 // UI activity is replaceable; source grants, evidence and terminal events are not.
 // Keep at most one display update in flight and one latest pending update per job.
-const displayKeys = new Set(['type', 'phase', 'elapsedSeconds', 'executionEngine', 'activity', 'message']);
-export function isDisplayProgress(event) {
-  return event?.type === 'progress'
-    && ['codex_working', 'tool_activity'].includes(event.phase)
-    && Object.keys(event).every(key => displayKeys.has(key));
-}
+import {isDisplayProgress} from '../shared/progress-events.js';
+export {isDisplayProgress};
 
 export class ProgressPublisher {
   constructor(send, {intervalMs = 1000, onDisplayError = () => {}} = {}) {

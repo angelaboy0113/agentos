@@ -42,3 +42,111 @@ test('async resources inherited from durable operations release the closed trans
     assert.equal(await store.select(s=>s.persisted),true);
   }
 });
+
+test('compact runner progress persists the full event, avoids copying a long history, and honors lease and cancellation',async t=>{
+  const {app,serverUrl}=await appFixture(t);
+  const route='/api/v1/jobs/job/events', cfg={...config,serverUrl};
+  const oldCount=12051;
+  await app.store.transact(s=>{
+    const j=s.jobs[0];j.workflow='analysis_review';j.lease.expiresAt='2020-01-01T00:00:00Z';
+    j.events=Array.from({length:oldCount},(_,i)=>({id:'ev-'+i,type:'heartbeat',at:'2020-01-01T00:00:00Z'}));
+  });
+  const read=app.store.getJob.bind(app.store);let historyReads=0;
+  app.store.getJob=async id=>{historyReads++;return read(id);};
+  const send=(event,opts={})=>controlPost(cfg,route,{...body,...event},{compactProgress:true,...opts});
+  const hb=await send({type:'heartbeat'});
+  assert.deepEqual(Object.keys(hb.job).sort(),['id','status']);
+  assert.deepEqual(hb,{ok:true,job:{id:'job',status:'running'}});
+  const tool={type:'progress',phase:'tool_activity',activity:{completed:500,total:501,current:'正在核对汇总'}};
+  const echo=await send(tool);
+  assert.deepEqual(echo,hb);
+  assert.deepEqual(await send({type:'progress',phase:'codex_working',elapsedSeconds:1234}),hb);
+  const control='/api/v1/jobs/job/control';
+  assert.deepEqual(await controlPost(cfg,control,body),{ok:true,cancelRequested:false});
+  await assert.rejects(send({...tool,leaseId:'old'}),{statusCode:409});
+  await assert.rejects(send({type:'heartbeat',runnerId:'other'}),{statusCode:409});
+  await assert.rejects(controlPost(cfg,control,{...body,runnerId:'other'}),{statusCode:409});
+  await assert.rejects(controlPost({...cfg,runnerToken:'wrong'},route,{...body,...tool},{compactProgress:true}),{statusCode:401});
+  await app.store.transact(s=>{s.jobs[0].status='cancelling';});
+  assert.equal((await controlPost(cfg,control,body)).cancelRequested,true);
+  assert.equal((await send({type:'heartbeat'})).job.status,'cancelling');
+  assert.equal(historyReads,0);
+  const saved=await read('job');
+  assert.equal(saved.events.length,oldCount+4);
+  assert.equal(saved.events[oldCount-1].id,'ev-12050');
+  assert.deepEqual(saved.events[oldCount+1].activity,tool.activity);
+  assert.ok(Date.parse(saved.lease.expiresAt)>Date.now());
+  const disk=JSON.parse(await readFile(app.store.file,'utf8'));
+  assert.deepEqual(disk.jobs[0].events,saved.events);
+});
+
+test('compact acknowledgement is opt-in and the server never applies it to evidence or lifecycle transitions',async t=>{
+  const {app,serverUrl}=await appFixture(t), url='/api/v1/jobs/job/events';
+  await app.store.transact(s=>{s.jobs[0].workflow='analysis_review';});
+  const pulse={type:'progress',phase:'codex_working'};
+  const legacy=await controlPost({...config,serverUrl},url,{...body,...pulse});
+  assert.equal(legacy.job.events.length,1);
+  const send=async (event,version='compact-v1')=>{
+    const r=await fetch(serverUrl+url,{method:'POST',headers:{authorization:'Bearer test','content-type':'application/json',
+      'x-agentos-progress-ack':version},body:JSON.stringify({...body,...event})});
+    assert.equal(r.status,200);return (await r.json()).job;
+  };
+  assert.equal((await send(pulse,'future')).events.length,2);
+  assert.equal((await send({...pulse,sourceSnapshot:{policy:'other'}})).events.length,3);
+  assert.equal((await send({...pulse,evidence:{count:1}})).events.length,4);
+  assert.equal((await send({type:'progress',phase:'verification'})).events.length,5);
+  assert.equal((await send({type:'heartbeat',extra:true})).events.length,6);
+  assert.deepEqual(await send(pulse),{id:'job',status:'running'});
+  const terminal=await send({type:'failed',message:'controlled test'});
+  assert.equal(terminal.events.length,8);assert.equal(terminal.status,'failed');
+  await assert.rejects(controlPost({...config,serverUrl},url,{...body,...pulse},{compactProgress:true}),{statusCode:409});
+});
+
+test('startup leaves long histories cold and upgrades only the latest owned legacy card',async t=>{
+  const dir=await temp(t), file=path.join(dir,'state.json'), store=new JsonStore(file);
+  const now=new Date().toISOString();
+  const job=(id,events=[])=>({id,events,status:'running',agentProfile:'demo',stage:'developer',createdAt:now,updatedAt:now,
+    projectId:'test',projectName:'Project',instruction:'Example',taskIntent:'analysis',chatId:'group'});
+  const card=(profile='demo',actionsVersion=1)=>({messageId:'old',destination:{profile},revision:4,actionsVersion});
+  await store.transact(s=>{
+    s.migrations={boundedInvestigationContextV1:now};
+    s.jobs.push(job('long',Array.from({length:6000},(_,i)=>({id:'h-'+i,at:now,type:'heartbeat'}))));
+    s.jobs.push(job('active',[{at:now,type:'started',id:'one'},{at:now,type:'started',id:'two'}]),job('foreign'),job('v2'));
+    s.cardMessages={'job:active:one':card(),'job:active:two':card(),'job:foreign:first':card('other'),
+      'job:v2:first':card('demo',2),'question:ignored':card()};
+  });
+  const opts={dataDir:dir,storeFile:file,projects:{projects:{},chatProjectMap:{}},agents:{agents:{}},
+    feishuClient:{replyCard:async()=>assert.fail('no messages'),updateCard:async()=>assert.fail('no patches')}};
+  for(let i=0;i<2;i++){
+    const app=await createControlPlane(opts);
+    try{
+      assert.equal(app.cards.enabled,true);
+      const current=await app.store.select(s=>({cards:s.cardMessages,count:s.jobs[0].events.length}));
+      assert.equal(current.count,6000);
+      assert.equal(current.cards['job:active:two'].actionsVersion,2);
+      assert.equal(current.cards['job:active:two'].revision,5);
+      for(const key of ['job:active:one','job:foreign:first','job:v2:first','question:ignored'])assert.equal(current.cards[key].revision,4);
+      assert.equal(app.store.readMetrics.full,0);
+      assert.ok(app.store.readMetrics.materializedBranches<500,'unrelated heartbeat drafts should not be constructed');
+    }finally{await app.conversations.stop();await app.cards.stop();}
+  }
+});
+
+test('compact progress keeps the original sender profile and privacy when rich cards are disabled',async t=>{
+  const {app,serverUrl}=await appFixture(t);
+  const calls=[];
+  assert.equal(app.cards.enabled,false);
+  app.cards.feishu.send=async(chat,text,{profile})=>{calls.push({chat,text,profile});return {message_id:'notice'};};
+  const send=async visibility=>{
+    await app.store.transact(s=>{
+      const j=s.jobs[0];j.visibility=visibility;j.chatId='original-chat';j.agentProfile='bot-profile';delete j.progressNoticeAt;
+    });
+    await controlPost({...config,serverUrl},'/api/v1/jobs/job/events',
+      {...body,type:'progress',phase:'codex_working',elapsedSeconds:41,message:'never send private raw content'},{compactProgress:true});
+    for(let i=0;i<6;i++){await new Promise(resolve=>setImmediate(resolve));await app.store.queue;}
+  };
+  await send('requester');assert.equal(calls.length,0);
+  await send('group');assert.equal(calls.length,1);
+  assert.equal(calls[0].chat,'original-chat');assert.equal(calls[0].profile,'bot-profile');
+  assert.match(calls[0].text,/41/);assert.doesNotMatch(calls[0].text,/private raw content/);
+});

@@ -27,6 +27,7 @@ import {HistoryRetention} from './retention.js';
 import {BackupMaintenance} from './maintenance-backups.js';
 import { resolveProjectId, routeAgent } from '../shared/project-scope.js';
 import {ControlReceipts,CONTROL_PROTOCOL,criticalControl,controlDigest,validRequestId} from '../shared/control-receipts.js';
+import {canAcknowledgeProgress,compactProgressVersion,isStoredDisplay} from '../shared/progress-events.js';
 import {ContactChannels} from './contact-channels.js';
 import {isPrivate,cardDestination} from './private-cards.js';
 import {ContactDirectory} from './contact-directory.js';
@@ -116,19 +117,7 @@ export async function createControlPlane(overrides = {}) {
   context.checkinQueue = new CheckinQueue(context);
   context.deliveryMaintenance=new DeliveryMaintenance(context);context.longNotices=new LongInvestigationNotices(context);context.successStickers=new SuccessStickers(context);context.reports=new ReportDelivery(context);context.websiteEvidence=new WebsiteEvidenceDelivery(context);cards.afterRetry=async state=>{await context.reports.retry(state);await context.websiteEvidence.retry();await context.successStickers.retry();};
   context.notifyJobEvent = (result) => notifyJobEvent(context, result);
-  // Upgrade previously sent owned job cards in place; never create or execute a task during migration.
-  if (cards.enabled) await store.transact((state) => {
-    for (const job of state.jobs) {
-      const attempt = job.events.filter((e) => e.type === 'started').at(-1)?.id ?? 'first';
-      const saved = state.cardMessages?.[`job:${job.id}:${attempt}`];
-      if (!saved?.messageId || saved.actionsVersion === 2 || saved.destination.profile !== job.agentProfile) continue;
-      saved.card = jobCard(job);
-      saved.terminal = !['queued', 'running', 'cancelling'].includes(job.status);
-      saved.revision++;
-      saved.actionsVersion = 2;
-      saved.updatedAt = new Date().toISOString();
-    }
-  });
+  if (cards.enabled) await upgradeLegacyJobCards(store);
   const conversations = new ConversationService(context, { ...await loadConversationSettings(config.conversationFile), memorySettings: await loadMemorySettings(config.memoryFile), ...overrides.conversationOptions, decide: overrides.conversationResponder });
   context.conversations = conversations;
   context.prd = new PrdWorkspace(context, overrides.prdSettings ?? await loadPrdWorkspace(config), overrides.prdDependencies);
@@ -193,6 +182,36 @@ export async function createControlPlane(overrides = {}) {
     void Promise.allSettled([context.withdrawals.close(),context.deliveryMaintenance.close(),context.checkinQueue.close(),context.reception.close(),context.longNotices.close(),context.retention.stop(),context.backupMaintenance.stop(), conversations.stop(), cards.stop(), context.reports.close(),context.prd.publisher.close(),context.meetings?.close(),context.successStickers.close(),context.websiteEvidence.close(), context.remoteLoginQr.close(), context.websiteBrowser.close()]).then(()=>context.knowledge.close());
   });
   return { server, config, projects, agents, store, conversations, cards, reception:context.reception, successStickers:context.successStickers,botReadPilot:context.botReadPilot,groupRelay:context.groupRelay };
+}
+
+// Historical event arrays can span many hours of progress. A read-only scan
+// finds owned legacy cards without constructing a writable draft per event.
+// Recheck the current attempt and owner inside the serialized transaction.
+async function upgradeLegacyJobCards(store) {
+  const eligible = card => card?.messageId && card.actionsVersion !== 2;
+  const legacyCard = (state,job) => {
+    const attempt = job.events.findLast(e=>e.type==='started')?.id ?? 'first';
+    const card = state.cardMessages?.[`job:${job.id}:${attempt}`];
+    if (eligible(card) && card.destination && card.destination.profile === job.agentProfile) return card;
+  };
+  const candidates = await store.select(state=>{
+    if (!Object.entries(state.cardMessages??{}).some(([key,card])=>key.startsWith('job:') && eligible(card))) return [];
+    return state.jobs.filter(job=>legacyCard(state,job)).map(job=>job.id);
+  });
+  if (!candidates.length) return;
+  const selected=new Set(candidates);
+  await store.transact(state=>{
+    for (const job of state.jobs) {
+      if (!selected.has(job.id)) continue;
+      const saved=legacyCard(state,job);
+      if (!saved) continue;
+      saved.card=jobCard(job);
+      saved.terminal=!['queued','running','cancelling'].includes(job.status);
+      saved.revision++;
+      saved.actionsVersion=2;
+      saved.updatedAt=new Date().toISOString();
+    }
+  });
 }
 
 export async function repairStaleTerminalQuestionCards(context) {
@@ -407,7 +426,7 @@ async function route(context) {
   if (request.method === 'POST' && controlMatch) {
     requireBearer(request, config.runnerToken, 'runner');
     const body = await readJson(request);
-    const job = await store.getJob(decodeURIComponent(controlMatch[1]));
+    const job = await leaseView(store,decodeURIComponent(controlMatch[1]));
     if (!job?.lease || job.lease.id !== body.leaseId || job.lease.runnerId !== body.runnerId) {
       return json(response, 409, { ok: false, error: 'Stale or foreign Runner lease' });
     }
@@ -594,9 +613,20 @@ async function route(context) {
   if (request.method === 'POST' && eventMatch) {
     requireBearer(request, config.runnerToken, 'runner');
     const body = await readJson(request);
-    const job = await store.getJob(decodeURIComponent(eventMatch[1]));
+    const compact = request.headers['x-agentos-progress-ack'] === compactProgressVersion && canAcknowledgeProgress(body);
+    const id = decodeURIComponent(eventMatch[1]);
+    const job = compact ? await leaseView(store,id) : await store.getJob(id);
     if (!job?.lease?.id || body.leaseId !== job.lease.id || body.runnerId !== job.lease.runnerId) {
       return json(response, 409, { ok: false, error: 'Stale or foreign Runner lease' });
+    }
+    if (compact) {
+      // No handoff, source grants or checkpoints on this allowlisted path.
+      // appendEvent re-checks the lease and commits before the acknowledgement.
+      const committed = await store.appendEvent(id,body,{}, {compactProgress:true});
+      if (body.type==='progress' && (committed.job.chatId || committed.job.replyToMessageId)) {
+        dispatchNotification(context.notifyJobEvent,committed);
+      }
+      return json(response,200,{ok:true,job:{id,status:committed.job.status}});
     }
     if(body.type==='progress'&&body.phase==='prd_body_checkpoint'){
       if(!job.prd?.auto||!job.prd.businessFinal||job.prd.exportRevision!==job.prd.revision||body.prdBody?.format!=='md')
@@ -687,7 +717,7 @@ async function route(context) {
     const result=await commitControl(context,async()=>{committedEvent=await store.appendEvent(job.id,body,routing);return {ok:true,job:committedEvent.job};});
     if(['completed','failed','cancelled'].includes(body.type)&&!body.result?.browserLoginRequired)await context.websiteBrowser.release(job.id);
     context.knowledge.capture(result.job);
-    if(committedEvent)setImmediate(() => notifyJobEvent(context, committedEvent).catch((error) => console.error('[notify]', error)));
+    if(committedEvent)dispatchNotification(context.notifyJobEvent,committedEvent);
     return json(response, 200, { ok: true, job: result.job });
   }
 
@@ -912,6 +942,19 @@ async function createJobFromMessage(context, input) {
   return { ...created, job: await store.getJob(created.job.id) };
 }
 
+function leaseView(store,id) {
+  return stateView(store, s => {
+    const job=s.jobs.find(j=>j.id===id);
+    return job && {id:job.id,lease:job.lease,status:job.status};
+  });
+}
+
+// Use the application callback. Do not retain an HTTP request and its response
+// buffers behind a slow network update.
+function dispatchNotification(notify,committed) {
+  setImmediate(() => notify(committed).catch(error=>console.error('[notify]',error)));
+}
+
 export async function notifyJobEvent(context, { job, event }) {
   if(['completed','failed','cancelled'].includes(event.type))void context.retention?.collectSnapshots?.().catch(()=>{});
   if (!job.chatId && !job.replyToMessageId) return;
@@ -933,6 +976,10 @@ export async function notifyJobEvent(context, { job, event }) {
   if (context.cards?.enabled) {
     if (!['queued', 'started', 'completed', 'failed', 'cancelled', 'cancel_requested', 'progress'].includes(event.type)) return;
     if (event.type === 'progress' && !['codex_waiting', 'codex_working', 'connection_retry', 'model_capacity_retry', 'verification', 'tool_activity', 'prd_prototype_revision', 'prd_independent_review', 'native_image_generation'].includes(event.phase)) return;
+    // Question publication re-reads authoritative state after the previous send.
+    if (job.questionId && isStoredDisplay(event)) {
+      return publishQuestion(context,job.questionId,{progressOnly:true}).then(()=>undefined);
+    }
     // Always re-read authoritative state; HTTP event notifications may arrive out of order.
     const current = await context.store.getJob(job.id);
     if (current.questionId) { await publishQuestion(context, current.questionId); return; }

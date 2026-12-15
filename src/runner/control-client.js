@@ -1,10 +1,13 @@
 import {randomUUID} from 'node:crypto';
 import {CONTROL_PROTOCOL,criticalControl,controlDigest} from '../shared/control-receipts.js';
+import {canAcknowledgeProgress,compactProgressVersion} from '../shared/progress-events.js';
 const pause=(ms,signal)=>new Promise((resolve,reject)=>{if(signal?.aborted)return reject(signal.reason);const timer=setTimeout(done,ms);function done(){signal?.removeEventListener('abort',abort);resolve();}function abort(){clearTimeout(timer);signal.removeEventListener('abort',abort);reject(signal.reason);}signal?.addEventListener('abort',abort,{once:true});});
-export async function controlPost(config,route,body,{signal,timeoutMs=10000,pollMs=500,fetcher=fetch,onRecovery}={}){
+export async function controlPost(config,route,body,{signal,timeoutMs=10000,pollMs=500,fetcher=fetch,onRecovery,compactProgress=false}={}){
  const encoded=JSON.stringify(body);body=JSON.parse(encoded);
  const durable=criticalControl(route,body),id=randomUUID(),digest=controlDigest(route,body),headers={authorization:`Bearer ${config.runnerToken}`,'content-type':'application/json'};
  if(durable)headers['x-agentos-request-id']=id;
+ if(compactProgress && /^\/api\/v1\/jobs\/[^/]+\/events$/.test(route) && canAcknowledgeProgress(body))
+   headers['x-agentos-progress-ack']=compactProgressVersion;
  const request=async(url,options)=>{const timeout=AbortSignal.timeout(timeoutMs),combined=signal?AbortSignal.any([signal,timeout]):timeout;const response=await fetcher(config.serverUrl+url,{...options,signal:combined});const payload=await response.json();if(!response.ok)throw Object.assign(new Error(`${route} failed (${response.status}): ${payload.error??'control request failed'}`),{statusCode:response.status});return payload;};
  let recovering=false,lastFailure;
  const post=()=>request(route,{method:'POST',headers,body:encoded});

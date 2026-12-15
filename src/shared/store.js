@@ -2,6 +2,7 @@ import {requiresTabularFile} from './count-answer.js';
 import {enforceDocumentOutput} from './document-artifacts.js';
 import {encodeState,decodeState,writeEncoding,sameEncoding} from './state-encoding.js';
 import {stateDraft} from './state-draft.js';
+import {canAcknowledgeProgress} from './progress-events.js';
 import {captureRecoveryEvent} from './reception-policy.js';
 import{availableEnvironmentEvidence,canReviewAlternativeSources}from './available-evidence.js';
 import{loadIntegrationProjects,assertTaskReadScope}from './integration-peers.js';
@@ -596,7 +597,7 @@ export class JsonStore {
     });
   }
 
-  async appendEvent(jobId, event, completionRouting = {}) {
+  async appendEvent(jobId, event, completionRouting = {}, {compactProgress=false} = {}) {
     return this.transact((state) => {
       const job = requireJob(state, jobId);
       if(event.type==='completed'&&job.taskIntent==='analysis'&&!job.environmentAccess&&event.result)event={...event,result:enforceDocumentOutput(job,event.result)};
@@ -805,6 +806,12 @@ export class JsonStore {
         state.jobs.push(nextJob); job.context = [];
       }
       captureRecoveryEvent(state,job,this.receptionPolicy,entry);
+      if (compactProgress && canAcknowledgeProgress(event)) {
+        // Select before structuredClone: reading job.events here materializes
+        // every nested draft in a long investigation on every five-second tick.
+        const {id,status,questionId,chatId,replyToMessageId,visibility,agentProfile,stage}=job;
+        return {job:{id,status,questionId,chatId,replyToMessageId,visibility,agentProfile,stage},event:entry,nextJob:null};
+      }
       return { job: structuredClone(job), event: entry, nextJob: nextJob ? structuredClone(nextJob) : null };
     });
   }

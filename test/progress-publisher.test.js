@@ -120,3 +120,27 @@ test('a durable source acknowledgement timeout is reported rather than silently 
  await runner.run({id:'job',lease:{id:'lease'},taskIntent:'analysis'});
  assert.equal(calls.some(x=>x.type==='completed'),false);assert.equal(calls.at(-1).type,'failed');assert.match(calls.at(-1).message,/LOCAL_CONTROL_TIMEOUT/);assert.match(calls.at(-1).message,/尚未确认/);
 });
+
+test('runner negotiates small acknowledgements only for display and heartbeat and accepts a legacy full response',async()=>{
+  const sent=[],original={id:'original',stage:'developer',lease:{id:'test'},status:'running'};
+  const runner=new AgentRunner({runnerId:'r',runnerToken:'local',serverUrl:'http://local'},async(job,config,emit)=>{
+    assert.equal(job.resumeMarker,'from-started');
+    await emit({type:'progress',phase:'tool_activity',activity:{total:8}});
+    await emit({type:'heartbeat'});
+    await emit({type:'progress',phase:'source_ready',sourceSnapshot:{commit:'fixed'}});
+    await emit({type:'progress',phase:'codex_working',evidence:{reviewed:true}});
+    await emit({type:'progress',phase:'prd_body_checkpoint',prdBody:{format:'md'}});
+    return {outcome:'ready',finalMessage:'verified'};
+  });
+  const realPost=runner.post.bind(runner);
+  runner.post=(route,event,options)=>realPost(route,event,{...options,fetcher:async(url,o)=>{
+    const body=JSON.parse(o.body);
+    sent.push({phase:body.phase??body.type??'control',compact:o.headers['x-agentos-progress-ack'],durable:!!o.headers['x-agentos-request-id']});
+    return {ok:true,json:async()=>route.endsWith('/control')?{cancelRequested:false}:{ok:true,job:{...original,
+      status:body.type==='completed'?'completed':'running',resumeMarker:'from-started',events:[]}}};
+  }});
+  await runner.run(original);
+  assert.deepEqual(sent.filter(x=>x.compact==='compact-v1').map(x=>x.phase).sort(),['heartbeat','tool_activity']);
+  assert.deepEqual(sent.filter(x=>x.durable).map(x=>x.phase),['started','completed']);
+  assert.equal(sent.filter(x=>!x.compact).length,6);
+});

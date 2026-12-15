@@ -257,9 +257,17 @@ function sourceVersion(state, id) {
     Object.values(state.environmentEnrollments??{}).filter(e=>e.questionId===id).map(e=>[e.id,e.status,e.credentialReceivedAt,e.loginIssue])])).digest('hex');
 }
 const locks = new WeakMap();
-export function publishQuestion(context, id, {forceRevision=false} = {}) {
+export function publishQuestion(context, id, {forceRevision=false, progressOnly=false} = {}) {
   let queue = locks.get(context.store); if (!queue) { queue = new Map(); locks.set(context.store, queue); }
-  const work = (queue.get(id) ?? Promise.resolve()).catch(() => {}).then(async () => {
+  // A pending refresh reads the newest persisted data when it actually runs.
+  // Once it starts, allow exactly one trailing refresh. All other requests
+  // (notably manual, lifecycle and evidence changes) remain ordered barriers.
+  const prior = queue.get(id);
+  const mergeable = progressOnly && !forceRevision;
+  if (mergeable && prior?.pendingDisplay) return prior.work;
+  const entry = {pendingDisplay:mergeable};
+  const work = (prior?.work ?? Promise.resolve()).catch(() => {}).then(async () => {
+    entry.pendingDisplay = false;
     const snapshot = await stateView(context.store,s=>({questions:{[id]:s.questions[id]},recoveryEvents:Object.fromEntries(Object.entries(s.recoveryEvents??{}).filter(([,e])=>e.questionId===id)),jobs:(s.jobs??[]).filter(j=>j.questionId===id),conversations:(s.conversations??[]).filter(t=>t.questionId===id||t.id===s.questions[id]?.rootTurnId||t.id===s.questions[id]?.latestTurnId),environmentEnrollments:Object.fromEntries(Object.entries(s.environmentEnrollments??{}).filter(([,e])=>e.questionId===id)),reportDeliveries:Object.fromEntries(Object.entries(s.reportDeliveries??{}).filter(([,e])=>e.questionId===id&&(e.attachmentTooLarge||e.workbookLayoutIssue))),cardMessages:{['question:'+id]:s.cardMessages?.['question:'+id]}}));
     if(snapshot.questions[id]?.withdrawnAt||snapshot.questions[id]?.archivedAt)return null;
     const version = sourceVersion(snapshot, id);
@@ -283,6 +291,8 @@ export function publishQuestion(context, id, {forceRevision=false} = {}) {
       questionRound:{generation:view.question.generation,turnId:view.question.latestTurnId}, resultText: view.resultText, terminalMention: view.mention, publicCompletionMention: view.mention?.kind==='directory_completion', generation,
       guard: (state) => { if(state.questions[id]?.withdrawnAt||state.questions[id]?.archivedAt)throw Error('原提问已撤回或归档');if (sourceVersion(state, id) !== version) throw new Error('Question changed during presentation; retry'); } });
   });
-  queue.set(id, work); work.finally(() => { if (queue.get(id) === work) queue.delete(id); }).catch(() => {});
+  entry.work = work;
+  queue.set(id, entry);
+  work.finally(() => { if (queue.get(id) === entry) queue.delete(id); }).catch(() => {});
   return work;
 }
