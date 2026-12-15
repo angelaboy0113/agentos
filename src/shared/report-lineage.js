@@ -11,8 +11,8 @@ function sourceReferences(receipt,item) {
 const text=(value,length)=>typeof value==='string'?value.slice(0,length):null;
 function summarize(receipt,item,jobId,parents) {
  const artifact=receipt.csvArtifact,revision=receipt.revision??receipt.workbookRevision;
- const transformations=artifact?.recipe?.sources?.map(({fileId,filters})=>({fileId,filters}))??
-  (revision?[{fileId:revision.sourceFile?.id,filters:revision.recipe?.filters,sheetNames:revision.recipe?.sheetNames}]:[]);
+ const transformations=artifact?.recipe?.sources?.map(({fileId,filters},i)=>({fileId,filters,enumMappings:artifact.coverage?.[i]?.enumMappings}))??
+  (revision?[{fileId:revision.sourceFile?.id,filters:revision.recipe?.filters,sheetNames:revision.recipe?.sheetNames,enumMappings:revision.enumMappings}]:[]);
 
  return {
   fileId:item.id,sourceJobId:jobId,sha256:item.sha256,verificationHash:item.verificationHash,

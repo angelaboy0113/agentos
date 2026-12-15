@@ -1,6 +1,7 @@
 import {mysqlJsonText} from '../shared/mysql-json-text.js';
 import {reportFile} from '../shared/report-files.js';
 import {nativeInputDataset} from '../shared/feishu-cloud-sheet.js';
+import {enumColumnHelp} from '../shared/report-enum.js';
 import {revisableReportFormat,reviseReportFile} from '../shared/report-revision.js';
 import {deliveredCsvDataset,appendReportFile} from '../shared/report-append.js';
 import {cleanWebsiteText} from '../shared/website-policy.js';
@@ -377,7 +378,7 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.readTaskInput&&adapters.reportJob?.attachments?.some(a=>a.source?.kind==='delivered-report'&&revisableReportFormat(a.source.report)))spec.push({
    tool:'revise_report_file',
    args:{attachmentId:'已交付文件输入ID',requirement:'本次用户修改要求',sheetNames:['仅多工作表XLSX指定实际数据工作表名称'],columns:[{from:'原表头',label:'新表头',format:{kind:'datetime',inputTimeZone:'可选UTC约束',timeZone:'Asia/Shanghai',pattern:'YYYY-MM-DD HH:mm:ss 或 HH:mm:ss'}}],annotations:[{label:'用户原文指定的新备注列名',constant:'用户原文指定的固定文字'}],filters:[{column:'原表头',op:'eq或ne',value:'精确值；CSV用字符串，XLSX按实际单元格类型'}],orderBy:[{column:'原表头',direction:'asc或desc'}]},
-   description:'复用同问题已交付的核验CSV或数据XLSX，保持原格式，选列、改表头、精确筛选和文本排序。CSV可在指定列用可选format把带Z/明确偏移的ISO时间戳转换到指定时区；空值保留，时区不明或非法日期报错。普通列省略format。多数据页XLSX用sheetNames选择数据页，说明页不是记录；保留选中工作表的原始标量值和真空。公式、合并或日期单元格需可核验的值表。可省略columns保留原列；annotations只追加用户原文指定的新固定文字。无查询或最新取数，无业务数值改写，逐格核验并保存可重放来源；之后inspect_report审阅新文件，再按正常交付流程发送。'
+   description:'复用同问题已交付的核验CSV或数据XLSX，保持原格式，选列、改表头、精确筛选和文本排序。CSV可在指定列用可选format把带Z/明确偏移的ISO时间戳转换到指定时区；空值保留，时区不明或非法日期报错。普通列省略format。多数据页XLSX用sheetNames选择数据页，说明页不是记录；保留选中工作表的原始标量值和真空。公式、合并或日期单元格需可核验的值表。可省略columns保留原列；annotations只追加用户原文指定的新固定文字。无查询或最新取数，无业务数值改写，逐格核验并保存可重放来源；之后inspect_report审阅新文件，再按正常交付流程发送。'+enumColumnHelp+' 只改展示时 columns 需按原顺序列全所有 {from,label}，仅目标列带 format。changed=false 时不能视为转换成功，未明确要求更名时不登记等值副本。'
   });
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.reportJob&&adapters.dataDir)spec.push({tool:'append_report_columns',args:{attachmentId:'已交付原CSV输入ID，或本任务finalize_report返回的fileId',datasetRef:'本任务完整补查数据集',leftKey:'原CSV实际关联表头',rightKey:'补查数据集实际唯一键',columns:[{column:'补查字段',label:'追加表头',format:{kind:'month_compact或day_compact',inputType:'civil_datetime或civil_day或month'}}],missing:'error或empty，未匹配',nulls:'error或empty，真实空值',outside:'error或exclude，来源范围外',requirement:'用户补列要求'},description:'来源可为已交付CSV附件，或当前任务刚经finalize_report核验登记的fileId；后者不必先投递给用户，也不必重查原数据。保留原CSV所有列、原行序及重复行，按明确键左关联完整补充数据，追加字段并独立生成核验文件；原件不变，不刷新旧列。先import_task_input只导入所需关联键，collect_dataset_values完整in_set，再仅补查缺少字段，已有完整补查数据直接复用。format可省略保留原字符串；month_compact输出yyyyMM，day_compact输出yyyyMMdd且不允许只有月份时补造日期；明确输入为month、civil_day或无时区civil_datetime，非法日期和时间戳歧义报错。未匹配、真null与范围外分别显式处理；右键重复报错、不静默取第一条、不丢原行、不补假零。新增数值/金额列走既有独立计算核验。生成后仍须按原用户要求审阅并由outbox送达，不把复制旧文件当作新增字段已完成。'});
   const run = async (tool, args = {}) => {

@@ -6,10 +6,12 @@ import path from 'node:path';
 import {ReportDatasets} from '../src/runner/report-datasets.js';
 import {createEnvironmentTools} from '../src/runner/environment-tools.js';
 import {bindReattachedReports,deliveredReportInputs,boundReportInput} from '../src/shared/report-followup.js';
-import {reportCsv,projectReport,reviseReportFile} from '../src/shared/report-revision.js';
+import {reportCsv,projectReport,reviseReportFile,inspectRevision} from '../src/shared/report-revision.js';
 import {inspectReport,reportReviewEvidence} from '../src/shared/report-inspection.js';
 import {recordReportFiles,assessReportDelivery,recordReportReview} from '../src/shared/report-acceptance.js';
 import {reportFile} from '../src/shared/report-files.js';
+import {reportLineage} from '../src/shared/report-lineage.js';
+import {checkEnumSources} from '../src/shared/report-enum.js';
 import {downloadAttachments,taskInputNotice} from '../src/runner/codex-executor.js';
 import {ReportDelivery} from '../src/control-plane/report-delivery.js';
 import {createControlPlane} from '../src/control-plane/server.js';
@@ -191,3 +193,114 @@ test('actual delivered file annotation binds original user literal, version3 rep
 
 test('verified delivered input report permits pending tool continuation, never pretends to be new output or crosses scope',async t=>{const{validateHandoff}=await import('../src/runner/harness.js');const f=await fixture(t),attachment=(await deliveredReportInputs(f.state,f.actor,'one',f.root)).inputs[0],job={...f.job,id:'JOB-input-proof',reportFiles:[],attachments:[attachment],stage:'developer',tabularDelivery:true},result={outcome:'needs_clarification',handoff:{artifacts:[{kind:'report',path:f.item.id}],checks:[{id:'input',required:true,status:'passed',evidence:'实际输入已核验'}],risks:['新文件尚待生成'],returnTo:'none'}};const gate=await validateHandoff(job,result,f.root,{dataDir:f.root});assert.deepEqual(gate.issues,[]);assert.equal(gate.verifiedArtifacts[0].kind,'report-input');assert.ok((await validateHandoff(job,{...result,outcome:'ready'},f.root,{dataDir:f.root})).issues.some(i=>i.includes('仅是输入')));for(const change of [{projectId:'other'},{originProfile:'other'},{sourceEnvironment:'uat'},{chatId:'other'}])assert.ok((await validateHandoff({...job,...change},result,f.root,{dataDir:f.root})).issues.length);});
 test('annotation-only operation defaults to appending after all original columns, not projecting them away',()=>{const input={headers:['客户','金额'],rows:[['001','9007199254740993.01']]},args={requirement:'追加验收标记只读自测',annotations:[{label:'验收标记',constant:'只读自测'}]};const out=projectReport(input,args);assert.deepEqual(out.headers,['客户','金额','验收标记']);assert.deepEqual(out.rows,[['001','9007199254740993.01','只读自测']]);assert.deepEqual(projectReport(input,out.recipe),out);});
+
+const labelRule=(shape,entries)=>({kind:'enum',shape,evidence:'任务环境的字典定义与版本号',entries:entries.map(([code,label])=>({code,label}))});
+test('CSV display revision keeps ordered multi-value labels, precise totals and source bindings, with no empty duplicate registration',async t=>{
+ const values=['["B","A","A",null]','[null]','[]'];
+ const f=await fixture(t,'two','ops','sit',values);
+ const [attachment]=(await deliveredReportInputs(f.state,f.actor,'two',f.root)).inputs;
+ const job={...f.job,id:'JOB-labels',reportFiles:[],attachments:[attachment]};
+ const tools=await createEnvironmentTools({kind:'mysql',projectId:'two',tier:'sit',database:'synthetic'},
+  {mode:'investigate',tables:[],exportMaxRows:'all',maxRows:20,timeoutMs:1000},{},
+  {dataDir:f.root,exportDirectory:path.join(f.root,'exports',job.id),reportJob:job,
+   readTaskInput:async()=>readFile((await boundReportInput({read:async()=>f.state},job,attachment,f.root)).file),
+   connect:()=>{throw Error('must not query');}});
+ t.after(()=>tools.close());
+ const args={attachmentId:attachment.id,requirement:'显示中文说明'};
+ const same=await tools.run('revise_report_file',args);
+ assert.equal(same.changed,false);
+ assert.equal(same.exportFile,undefined);
+ assert.match(same.note,/enum/);
+ const renamed=await reviseReportFile(f.root,{...job,currentQuestion:'文件名改为巡查明细.csv'},attachment,{...args,requirement:'仅改文件名'});
+ assert.equal(renamed.changed,false);
+ assert.equal(renamed.exportFile.sha256,attachment.source.sha256);
+ const format=labelRule('json_array',[['A','待确认'],['B','已登记']]);
+ const columns=[{from:'编号',label:'编号'},{from:'金额',label:'原金额'},{from:'说明',label:'说明',format}];
+ await assert.rejects(reviseReportFile(f.root,{...job,sourceEnvironment:'prd'},attachment,{...args,columns}),/环境/);
+ const result=await tools.run('revise_report_file',{...args,columns});
+ assert.equal(result.revision.version,5);
+ assert.match(tools.spec.find(tool=>tool.tool==='revise_report_file').description,/json_array/);
+ const reopened={...job,reportFiles:[result.exportFile]},fileId=result.exportFile.id;
+ const view=await inspectReport(f.root,reopened,{fileId,section:'rows'});
+ assert.deepEqual(view.items.map(x=>x.values),[
+  ['00001','9007199254740993.01','["已登记","待确认","待确认",null]'],['00002','0.10','[null]'],['00003','0.10','[]']]);
+ assert.equal(view.calculationAudit.checkedCells,9);
+ assert.equal(view.calculationAudit.enumMappings[0].mappedValues,3);
+ assert.equal(view.calculationAudit.enumMappings[0].changedCells,1);
+ assert.equal(view.calculationAudit.enumMappings[0].nullItems,2);
+ assert.deepEqual(reportCsv((await reportFile(f.root,f.job.id,f.item)).content).rows.map(r=>r[2]),values);
+ const next={...attachment,source:{...attachment.source,sourceJobId:job.id,report:result.exportFile,sha256:result.exportFile.sha256}};
+ const proof=await reportFile(f.root,job.id,result.exportFile,{includeReceipt:true});
+ const lineage=await reportLineage(f.root,{...result.exportFile,sourceJobId:job.id},async x=>x);
+ assert.equal(lineage.totalCount,2);
+ assert.equal(JSON.parse(lineage.items[0].transformation)[0].enumMappings[0].mappedValues,3);
+ await assert.rejects(checkEnumSources(f.root,proof.receipt,['原金额'],message=>{throw Error(message);}),/合计|计算/);
+ const forged=structuredClone(proof.receipt);
+ forged.revision.version=4;
+ await assert.rejects(inspectRevision(f.root,job,result.exportFile,forged,{}),/版本/);
+ forged.revision.version=5;
+ forged.revision.enumMappings[0].changedCells++;
+ await assert.rejects(inspectRevision(f.root,job,result.exportFile,forged,{}),/核验记录/);
+ const second=await reviseReportFile(f.root,{...job,id:'later'},next,{...args,columns:[{from:'说明',label:'新名'}]});
+ assert.equal((await inspectReport(f.root,{id:'later',reportFiles:[second.exportFile]},{fileId:second.exportFile.id})).calculationAudit.checkedRows,3);
+ await writeFile(attachment.path,'source changed');
+ await assert.rejects(inspectReport(f.root,reopened,{fileId}));
+});
+
+test('enum and time formats compose after exact raw filters, retaining unmodified cells and numeric string identity',()=>{
+ const format=labelRule('scalar',[['01','在途'],['1','入库']]);
+ const input={headers:['编号','节点','时间'],rows:[['00','1',''],['02','01','2027-01-01T16:00:00Z'],['01','',''],['03','unmapped','']]};
+ const args={requirement:'节点转中文并按时区显示',columns:[{from:'编号',label:'编号'},{from:'节点',label:'阶段',format},
+  {from:'时间',label:'时间',format:{kind:'datetime',timeZone:'Asia/Shanghai',pattern:'HH:mm:ss'}}],
+  filters:[{column:'编号',op:'ne',value:'03'}],orderBy:[{column:'编号',direction:'asc'}]};
+ assert.deepEqual(projectReport(input,args).rows,[['00','入库',''],['01','',''],['02','在途','00:00:00']]);
+ assert.throws(()=>projectReport(input,args,{typed:true}),/CSV/);
+ const invalid={...args,filters:[]};
+ assert.throws(()=>projectReport(input,invalid),e=>e.code==='REPORT_INPUT'&&e.message.includes('节点')&&!e.message.includes('unmapped'));
+});
+
+test('enum revision never guesses unknown values, accepts duplicate label text, rejects duplicate codes, malformed JSON and unsafe labels',()=>{
+ const entries=[['A','申请中'],['B','申请中'],['1','已完成']];
+ const run=(value,format=labelRule('json_array',entries))=>projectReport({headers:['流程'],rows:[[value]]},
+  {requirement:'显示流程',columns:[{from:'流程',label:'节点',format}]}).rows[0][0];
+ assert.equal(run('[1,"A","B","",null]'),'["已完成","申请中","申请中","",null]');
+ assert.equal(run(''),'');
+ assert.equal(run('[9007199254740993]',labelRule('json_array',[['9007199254740993','已确认']])),'["已确认"]');
+ for(const bad of ['[1.00000000000000001]','[1e0]','["missing"]','[{}]','[true]','[[]]','A','null','"[1]"','["A",]','{"A":"B"}']){
+  assert.throws(()=>run(bad),e=>e.code==='REPORT_INPUT');
+ }
+ for(const bad of [[],[['','空']],[[1,'完成']],[['A','完成'],['A','重复']],[['A',' =formula()']],[['A','+test']],[['A','123']],[['A','a\nb']],[['A','']],[['A','A']]]){
+  assert.throws(()=>run('',labelRule('scalar',bad)),e=>e.code==='REPORT_INPUT');
+ }
+ for(const bad of [{evidence:' '},{shape:'guess'},{fallback:'未知'},{entries:[{code:'A',label:'待办',other:true}]}]){
+  assert.throws(()=>run('',{...labelRule('scalar',entries),...bad}),e=>e.code==='REPORT_INPUT');
+ }
+});
+
+test('only the reviewed label revision enters the original thread outbox after a blocked attempt and repeated callbacks',async t=>{
+ const f=await fixture(t,'one','bot','prd',['A','P','']);
+ const [attachment]=(await deliveredReportInputs(f.state,f.actor,'one',f.root)).inputs;
+ const job={...f.job,id:'JOB-label-review',stage:'developer',status:'running',reportFiles:[],reportReviews:{},attachments:[attachment]};
+ const args={attachmentId:attachment.id,requirement:'把代码显示为中文'};
+ const earlier=await reviseReportFile(f.root,job,attachment,{...args,columns:[{from:'说明',label:'代码'}]});
+ recordReportFiles(job,[earlier.exportFile],1);
+ const file=await reviseReportFile(f.root,job,attachment,{...args,columns:[{from:'说明',label:'说明',format:labelRule('scalar',[['A','已通过'],['P','待审']])}]});
+ recordReportFiles(job,[file.exportFile],1);
+ job.reportEvidence=await reportReviewEvidence(f.root,job);
+ const review=assessReportDelivery(job,{outcome:'ready',summary:'原列按字典核对通过',handoffGate:{passed:true},
+  reportAssessment:{fileId:file.exportFile.id,decision:'deliver',coverage:'complete',issues:[]},
+  investigation:{status:'complete',goals:[{id:'original-question',required:true,status:'verified',evidence:'字典、空值和行序均核对'}]}});
+ assert.equal(review.outcome,'ready');
+ f.state.jobs.push(job);job.status='completed';job.result=review;
+ const sent=[];
+ const delivery=new ReportDelivery({store:{read:async()=>structuredClone(f.state),transact:async fn=>fn(f.state)},config:{dataDir:f.root},
+  feishu:{replyFile:async(message,payload)=>{sent.push({message,rows:reportCsv(await readFile(payload)).rows});return {data:{message_id:'only-labels'}};}}});
+ t.after(()=>delivery.close());
+ await delivery.enqueue(job);
+ assert.equal(sent.length,0);
+ recordReportReview(job,review);
+ assert.equal(job.reportReviews[file.exportFile.id].status,'accepted');
+ await delivery.enqueue(job);await delivery.enqueue(job);await delivery.retry();
+ assert.deepEqual(sent,[{message:'origin',rows:[['已通过'],['待审'],['']]}]);
+ assert.equal(f.state.reportDeliveries[job.id+':'+earlier.exportFile.id],undefined);
+});

@@ -109,3 +109,48 @@ test('CSV detail expansion replays aligned lists, original order and only-first-
   await assert.rejects(createDocuments(dir,{...job,reportFiles:[bad]},[{...request,content:JSON.stringify(badSpec)}]),pattern);
  }
 });
+
+test('CSV enum artifact replays a task-local JSON recipe and explicit original values before allowing delivery',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'aos-enum-csv-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const headers=['来源','设备','告警','读数'];
+ const before=[['001','a','["2","1",null]','-14.30'],['002','b','[null]','0.00']];
+ const after=[['001','可用','["待查","已处理",null]','-14.30'],['002','维护中','[null]','0.00']];
+ const a=await source(dir,'parent',headers,before),working=await prepareArtifactWorkspace(dir,job.id);
+ const input={...job,attachments:[{id:'attachment',source:{kind:'delivered-report',sourceJobId:'parent',report:a,sha256:a.sha256,
+  projectId:job.projectId,chatId:job.chatId,originProfile:job.originProfile,sourceEnvironment:job.sourceEnvironment}}]};
+ const mapping=(shape,entries)=>({kind:'enum',shape,evidence:'测试环境中的设备字典 v2',entries:entries.map(([code,label])=>({code,label}))});
+ const columns=[{from:'来源'},{from:'设备',format:mapping('scalar',[['a','可用'],['b','维护中']])},
+  {from:'告警',format:mapping('json_array',[['1','已处理'],['2','待查']])},{from:'读数'}];
+ const spec={headers,sources:[{fileId:'attachment',filters:[],columns}]};
+ const request={format:'csv',title:'设备告警中文表',purpose:'仅转换设备和告警',content:{artifactFile:'output.csv',sourceFile:'recipe.json'}};
+ const generated=path.join(working.directory,'output.csv'),recipe=path.join(working.directory,'recipe.json');
+ const issue=async (payload=spec)=>createDocuments(dir,input,[{...request,content:JSON.stringify({...payload,artifactFile:'output.csv'})}]);
+ await writeFile(recipe,JSON.stringify(spec));
+ for(const rows of [before,after.slice().reverse(),[after[0]],[after[0],['002','维护中','[]','0.00']],[after[0],['002','维护中','[null]','0']]]){
+  await writeFile(generated,encodeReportCsv(headers,rows));
+  await assert.rejects(issue(),/实际CSV/);
+ }
+ await writeFile(generated,encodeReportCsv(headers,after));
+ const [file]=await createDocuments(dir,input,[request]);
+ await validateNewCsvArtifact(dir,input,file);
+ assert.equal((await issue())[0].sha256,file.sha256);
+ await assert.rejects(validateNewCsvArtifact(dir,{...input,chatId:'other'},file),/CSV来源/);
+ await assert.rejects(createDocuments(dir,{...input,sourceEnvironment:'other'},[request]),/CSV来源/);
+ for(const replacement of [{...columns[1],constant:'错误'},{...columns[1],from:'missing'},{from:'设备',format:columns[2].format},
+  {from:'设备',format:{...columns[1].format,entries:columns[1].format.entries.slice(0,1)}}]){
+  const bad=structuredClone(spec);bad.sources[0].columns[1]=replacement;
+  await assert.rejects(issue(bad),e=>e.code==='DOCUMENT_INPUT');
+ }
+ await writeFile(recipe,JSON.stringify({sourceSha256:a.sha256,outputSha256:file.sha256,changedCells:3}));
+ await assert.rejects(createDocuments(dir,input,[request]),/CSV/);
+ await assert.rejects(createDocuments(dir,input,[{...request,content:{...request.content,sourceFile:'../recipe.json'}}]));
+ await rm(generated);await rm(recipe);
+ const restored=await inspectReport(dir,{...input,reportFiles:[file]},{fileId:file.id});
+ assert.equal(restored.calculationAudit.checkedCells,8);
+ assert.deepEqual(restored.calculationAudit.enumMappings.map(c=>c.mappedValues),[2,2]);
+ assert.equal(restored.calculationAudit.enumMappings[1].nullItems,2);
+ const sources=await inspectReport(dir,{...input,reportFiles:[file]},{fileId:file.id,section:'sources'});
+ assert.deepEqual(sources.items[0].enumColumns,columns.slice(1,3));
+ await writeFile(path.join(dir,'exports','parent',a.filename),'changed');
+ await assert.rejects(validateNewCsvArtifact(dir,input,file));
+});

@@ -1,7 +1,10 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdir,writeFile,readFile} from 'node:fs/promises';
+import {mkdir,writeFile} from 'node:fs/promises';
+import {isDeepStrictEqual} from 'node:util';
+import {csvEnumFormatter,checkEnumSources} from './report-enum.js';
 import path from 'node:path';
 import {reportFile} from './report-files.js';
+import {currentUserQuestion} from './user-request-scope.js';
 
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const fail=message=>{throw Object.assign(new Error(message),{code:'REPORT_INPUT'});};
@@ -71,8 +74,15 @@ export function projectReport(input,args,{typed=false}={}){
  const columns=Array.isArray(projected)?[...projected,...(args.annotations??[]).map(a=>({...a,kind:'annotation'}))]:projected;
  const annotation=c=>c?.kind==='annotation';
  if(!Array.isArray(columns)||!columns.length||columns.some(c=>!keys(c,['from','label','kind','constant','format'])||typeof c.label!=='string'||!c.label.trim()||/^[\s\uFEFF]*[=+@-]/.test(c.label)||(annotation(c)?c.format!==undefined||c.from!==undefined||typeof c.constant!=='string'||!c.constant||/^[\s\uFEFF]*[=+@-]/.test(c.constant)||input.headers.includes(c.label)||!args.requirement.includes(c.label)||!args.requirement.includes(c.constant):c.kind!==undefined||c.constant!==undefined||!input.headers.includes(c.from)))||new Set(columns.map(c=>c.label)).size!==columns.length)fail('列须为原文件字段或用户明确给出的新文本备注；不覆盖原列、不执行公式，表头唯一');
- if(typed&&columns.some(c=>c.format!==undefined))fail('时间格式转换仅支持带偏移的CSV时间戳');
- const formatters=columns.map(c=>c.format===undefined?null:csvTimestampFormatter(c.format));
+ if(typed&&columns.some(c=>c.format!==undefined))fail('时间和枚举显示转换仅支持 CSV');
+ const enumMappings=[];
+ const formatters=columns.map(c=>{
+  if(c.format===undefined)return null;
+  if(c.format?.kind!=='enum')return csvTimestampFormatter(c.format);
+  const formatter=csvEnumFormatter(c.format,c.from,c.label,fail);
+  enumMappings.push(formatter.audit);
+  return formatter.apply;
+ });
  const filters=args.filters??[],order=args.orderBy??[];
  const scalar=value=>typeof value==='string'||typed&&(value===null||typeof value==='boolean'||Number.isFinite(value));
  if(!Array.isArray(filters)||filters.some(f=>!keys(f,['column','op','value'])||!input.headers.includes(f.column)||!['eq','ne'].includes(f.op)||!scalar(f.value)))fail('筛选只接受实际列与显式类型的eq/ne；CSV值必须是字符串');
@@ -86,7 +96,8 @@ export function projectReport(input,args,{typed=false}={}){
   const value=row[index.get(column.from)];
   return formatters[i]?formatters[i](value,column.from):value;
  }));
- return {headers:columns.map(c=>c.label),rows,recipe:{columns,filters,orderBy:order,requirement:args.requirement}};
+ return {headers:columns.map(c=>c.label),rows,recipe:{columns,filters,orderBy:order,requirement:args.requirement},
+  ...(enumMappings.length?{enumMappings}:{})};
 }
 
 export async function reviseReportFile(dataDir,job,attachment,args){
@@ -104,7 +115,7 @@ export async function reviseReportFile(dataDir,job,attachment,args){
  // Recompute the original evidence, including any preceding file revision.
  const {inspectReport}=await import('./report-inspection.js');
  await inspectReport(dataDir,{id:job.id,reportFiles:[{...s.report,sourceJobId:s.sourceJobId}]},{fileId:s.report.id});
- const source=await reportFile(dataDir,s.sourceJobId,s.report);
+ const source=await reportFile(dataDir,s.sourceJobId,s.report,{includeReceipt:true});
  let input;
  try{input=reportCsv(source.content);}catch(error){
   if(error.code!=='ERR_ENCODING_INVALID_ENCODED_DATA')throw error;
@@ -112,14 +123,26 @@ export async function reviseReportFile(dataDir,job,attachment,args){
  }
  const output=projectReport(input,args);
  if(input.rows.length!==s.report.rowCount)fail('原文件实际行数与登记不一致');
+ const originalReceipt=source.receipt;
+ const mappings=output.enumMappings;
+ if(mappings)await checkEnumSources(dataDir,originalReceipt,mappings.map(m=>m.from),fail);
+ const changed=!isDeepStrictEqual(input.headers,output.headers)||!isDeepStrictEqual(input.rows,output.rows);
+ // A requested file rename may legitimately keep every cell. It still must
+ // never be treated as evidence of a completed data or display conversion.
+ if(!changed&&!(await import('./report-parts.js')).explicitReportStem(currentUserQuestion(job)))
+  return {changed:false,headers:output.headers,readWindow:originalReceipt.readWindow??null,
+   note:'原文件行列和值均未变，未登记副本。编码转名称请在原列指定 format.kind=enum、shape、entries、evidence。补查新字段用 import_task_input 和 append_report_columns。'};
  const id='report-'+randomUUID(),filename=id+'.csv',bytes=encode(output.headers,output.rows);
- const originalReceipt=JSON.parse(await readFile(path.join(path.dirname(source.file),s.report.id+'.verification.json'),'utf8'));
- const formatsTime=output.recipe.columns.some(c=>c.format!==undefined);
+ const formatsTime=output.recipe.columns.some(c=>c.format?.kind==='datetime');
  const receipt={version:1,status:'verified',file:{id,sha256:hash(bytes)},coverage:{rowCount:output.rows.length},
-  columnRules:output.recipe.columns.map(({label,kind,format})=>({label,definition:format?'原文件时间戳按指定时区及格式显示':kind==='annotation'?'用户明确指定的文本备注；不是新业务取数':'原文件单元格投影；没有新增计算',evidence:s.report.id})),
+  columnRules:output.recipe.columns.map(({label,kind,format})=>format?.kind==='enum'?
+   {label,definition:'原编码按指定字典逐值显示，保留空值和顺序',evidence:format.evidence}:
+   {label,definition:format?'原文件时间戳按指定时区及格式显示':kind==='annotation'?'用户明确指定的文本备注；不是新业务取数':'原文件单元格投影；没有新增计算',evidence:s.report.id}),
   readWindow:originalReceipt.readWindow??null,
-  revision:{version:formatsTime?4:annotations.length?3:1,sourceJobId:s.sourceJobId,sourceFile:s.report,recipe:output.recipe,originalRowCount:input.rows.length,
-   rule:formatsTime?'使用已核验CSV及固定时区配方逐格重放；指定时间列按配方显示，未指定的值保持原样。':'文件重排/筛选/选列，数值逐格来自原始已核验CSV；不证明最新业务数据或新的金额口径。'}};
+  revision:{version:mappings?5:formatsTime?4:annotations.length?3:1,sourceJobId:s.sourceJobId,sourceFile:s.report,recipe:output.recipe,originalRowCount:input.rows.length,
+   ...(mappings?{enumMappings:mappings}:{}),
+   rule:mappings?'按原始编码和指定字典逐值重放，字典业务含义须结合所列依据审阅。未刷新数据或更改金额口径。':
+    formatsTime?'使用已核验CSV及固定时区配方逐格重放；指定时间列按配方显示，未指定的值保持原样。':'文件重排/筛选/选列，数值逐格来自原始已核验CSV；不证明最新业务数据或新的金额口径。'}};
  const receiptBytes=Buffer.from(JSON.stringify(receipt)),directory=path.join(dataDir,'exports',job.id);
  await mkdir(directory,{recursive:true});
  // The trusted task output boundary is checked by the shared file registrar before exposure.
@@ -129,23 +152,30 @@ export async function reviseReportFile(dataDir,job,attachment,args){
  await writeFile(path.join(directory,id+'.verification.json'),receiptBytes,{mode:0o600,flag:'wx'});
  const exportFile={id,filename,sha256:hash(bytes),bytes:bytes.length,rowCount:output.rows.length,verificationHash:hash(receiptBytes),complete:true};
  await reportFile(dataDir,job.id,exportFile,{includeContent:false});
- const changed=!bytes.equals(source.content);
  return {exportFile,changed,headers:output.headers,readWindow:receipt.readWindow,revision:receipt.revision,
-  note:changed?'新版本已生成且与原文件按配方逐格核对，原文件保持不变；等待正常交付审阅和投递，不是新数据库查询。':'配方没有改变原文件内容，不能作为新增字段或其它实质修改已完成的证明；新增字段请使用import_task_input及append_report_columns。'};
+  note:changed?'新版本已生成，原文件保持不变。请用 inspect_report 复核文件和转换依据，按正常流程审阅和投递。':
+   '仅可用于用户明确指定的文件更名。原单元格未变化，不能作为列值转换完成的证明。'};
 }
 
 export async function inspectRevision(dataDir,job,item,receipt,args,visited=new Set()){
  const r=receipt.revision,key=(item.sourceJobId??job.id)+':'+item.id;
- if(visited.has(key)||![1,2,3,4].includes(r?.version))fail('文件修订来源循环或版本无效');visited.add(key);
+ if(visited.has(key)||![1,2,3,4,5].includes(r?.version))fail('文件修订来源循环或版本无效');visited.add(key);
+ const hasEnum=r.recipe?.columns?.some(c=>c.format?.kind==='enum');
+ if(Boolean(hasEnum)!==(r.version===5))fail('枚举配方与文件修订版本不一致');
  if(r.version===1&&r.recipe?.columns?.some(c=>c.kind==='annotation'))fail('旧投影配方不能冒充新文本备注版本');
  if(r.version<4&&r.version!==2&&r.recipe?.columns?.some(c=>c.format!==undefined))fail('旧投影配方不能冒充时间格式转换版本');
- const source=await reportFile(dataDir,r.sourceJobId,r.sourceFile),sourceReceipt=JSON.parse(await readFile(path.join(path.dirname(source.file),r.sourceFile.id+'.verification.json'),'utf8'));
+ const source=await reportFile(dataDir,r.sourceJobId,r.sourceFile,{includeReceipt:true}),sourceReceipt=source.receipt;
  if(sourceReceipt.revision)await inspectRevision(dataDir,{id:r.sourceJobId},r.sourceFile,sourceReceipt,{section:'summary'},visited);
  else {const {inspectReport}=await import('./report-inspection.js');await inspectReport(dataDir,{id:r.sourceJobId,reportFiles:[{...r.sourceFile,sourceJobId:r.sourceJobId}]},{fileId:r.sourceFile.id});}
  const input=reportCsv(source.content),output=r.version===2?await (await import('./report-append.js')).replayReportAppend(dataDir,r,input):projectReport(input,r.recipe),verified=await reportFile(dataDir,item.sourceJobId??job.id,item);
+ if(hasEnum){
+  await checkEnumSources(dataDir,sourceReceipt,output.enumMappings.map(m=>m.from),fail);
+  if(!isDeepStrictEqual(output.enumMappings,r.enumMappings)||input.rows.length!==r.originalRowCount)fail('枚举转换核验记录与重放不一致');
+ }
  if(!encode(output.headers,output.rows).equals(verified.content)||output.rows.length!==item.rowCount)fail('文件修订内容与原文件/保存配方不一致');
  const binding={fileId:item.id,sourceJobId:item.sourceJobId??job.id,sha256:item.sha256,verificationHash:item.verificationHash,rowCount:item.rowCount};
- const audit={status:'passed',checkedRows:output.rows.length,checkedCells:output.rows.length*output.headers.length};
+ const audit={status:'passed',checkedRows:output.rows.length,checkedCells:output.rows.length*output.headers.length,
+  ...(hasEnum?{enumMappings:output.enumMappings}:{})};
  const section=args.section??'summary';
  if(section==='rows'){
   const headers=args.columns??output.headers;
@@ -154,7 +184,7 @@ export async function inspectRevision(dataDir,job,item,receipt,args,visited=new 
   for(let i=offset;i<Math.min(output.rows.length,offset+limit);i++){const entry={rowNumber:i+1,values:headers.map(h=>output.rows[i][output.headers.indexOf(h)])};const n=Buffer.byteLength(JSON.stringify(entry));if(items.length&&size+n>16000)break;items.push(entry);size+=n;}
   return {binding,section,headers,items,totalCount:output.rows.length,nextOffset:offset+items.length<output.rows.length?offset+items.length:null,calculationAudit:audit};
  }
- const all=section==='columns'?receipt.columnRules:section==='sources'?[r]:section==='scope'?[{originalRowCount:r.originalRowCount,rowCount:item.rowCount,filters:r.recipe.filters}]:[];
+ const all=section==='columns'?receipt.columnRules:section==='checks'?[audit]:section==='sources'?[r]:section==='scope'?[{originalRowCount:r.originalRowCount,rowCount:item.rowCount,filters:r.recipe.filters}]:[];
  if(section!=='summary'){const offset=args.offset??0,limit=args.limit??4;return {binding,section,items:all.slice(offset,offset+limit),totalCount:all.length,nextOffset:offset+limit<all.length?offset+limit:null,calculationAudit:audit};}
  return {status:'verified',binding,headers:output.headers,preview:output.rows.slice(0,3),revision:r,readWindow:receipt.readWindow,calculationAudit:audit,note:'原文件派生版本；单元格逐格复算通过，无新查询或金额公式变化。逐行用section=rows分页读取。'};
 }
