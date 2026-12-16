@@ -359,6 +359,8 @@ git pull --ff-only
 
 在 `config/conversation.local.json` 开启 `groupSessions` 与 `questionCards`，使用 Codex 原生持久会话，并让每个新问题维护一张主卡片。不开启时保留现有隔离记忆和卡片行为；不会改变普通成员权限或改建话题群。配置、使用、状态结构、备份及限制见[群共享会话与一问一卡](group-question-cards.md)。
 
+需要让开发 AI 定位卡片时，展开「查看完整技术详情与证据」或「查看消息定位」，复制顶部标识并说明助手名称。参见[如何选择群、话题和消息 ID](card-message-location.md)。
+
 ## 可选：受控 UAT/PRD 查询
 
 按[环境查询部署与权限说明](environment-access.md)在 Mac 本机配置，准备专用只读数据库账号和已审核模板。源码只读沙箱不放宽；PRD 普通成员请求逐次等待指定环境负责人批准。

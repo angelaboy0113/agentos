@@ -1,5 +1,7 @@
 # 问题隔离会话与一问一卡
 
+原提问、本轮补充和机器人回复可能是三条不同消息。展开卡片查看[消息定位](card-message-location.md)。话题 ID 与根消息 ID 分开显示，不根据问题标题猜测。
+
 实现：`question-profile-project-v2` / `question-native-or-sender-extractive-v2` / `question:` 主卡片，2026-09-16。保留普通飞书群，无需切换话题群、增加应用权限或群成员。
 
 ## 开启与使用

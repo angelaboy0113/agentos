@@ -8,19 +8,37 @@ import { handleCardAction } from '../src/control-plane/card-actions.js';
 import { loadProjects, saveProjects } from '../src/control-plane/config.js';
 import { LarkCliFeishuClient } from '../src/control-plane/lark-cli.js';
 import { FeishuClient } from '../src/control-plane/feishu.js';
-async function appFixture(t, topic = true) {
+async function appFixture(t, topic = true, group = 'current') {
  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentos-topic-')); const calls = []; let decisions = 0;
- const client = { replyCard: async (id, card, options) => { calls.push({ kind: 'card', id, options }); return { message_id: `card-${id}` }; },
-  updateCard: async (id, card, options) => { calls.push({ kind: 'update', id, options }); }, reply: async (id, text, options) => { calls.push({ kind: 'mention', id, options }); } };
+ const client = { replyCard: async (id, card, options) => { calls.push({ kind: 'card', id, card, options }); return { message_id: group.startsWith('oc_') ? 'om_card_'+id : `card-${id}` }; },
+  updateCard: async (id, card, options) => { calls.push({ kind: 'update', id, card, options }); }, reply: async (id, text, options) => { calls.push({ kind: 'mention', id, options }); } };
  const app = await createControlPlane({ dataDir: dir, storeFile: path.join(dir, 'state.json'), feishuClient: client,
-  projects: { projects: { demo: {} }, chatProjectMap: { current: 'demo' }, topicChatIds: topic ? ['current'] : [], retiredChatIds: ['old'], ownerOpenIdsByProfile: { owner: ['ou_admin'] } },
+  projects: { projects: { demo: {} }, chatProjectMap: { [group]: 'demo' }, topicChatIds: topic ? [group] : [], retiredChatIds: ['old'], ownerOpenIdsByProfile: { owner: ['ou_admin'] } },
   agents: { agents: { owner_intake: { profile: 'owner', openId: 'ou_bot' } } },
   conversationOptions: { groupSessions: true, questionCards: true },
   conversationResponder: async () => { decisions++; return { action: 'reply', intent: 'none', reply: '测试回答', environmentQuery: null }; } });
  t.after(async () => { await app.conversations.stop(); await app.cards.stop(); await rm(dir, { recursive: true, force: true }); });
- const send = async (id, extra = {}) => { const result = await handleLarkCliEvent(app, { type: 'im.message.receive_v1', message_id: id, chat_id: 'current', chat_type: 'group', sender_id: 'ou_admin', agent_profile: 'owner', agent_role: 'owner_intake', mentions: [{ id: 'ou_bot' }], content: '你好', ...extra }); await app.conversations.idle(); return result; };
+ const send = async (id, extra = {}) => { const result = await handleLarkCliEvent(app, { type: 'im.message.receive_v1', message_id: id, chat_id: group, chat_type: 'group', sender_id: 'ou_admin', agent_profile: 'owner', agent_role: 'owner_intake', mentions: [{ id: 'ou_bot' }], content: '你好', ...extra }); await app.conversations.idle(); return result; };
  return { app, calls, send, decisions: () => decisions };
 }
+test('topic event keeps Feishu thread and root separately from the follow-up message and model thread', async t => {
+ const { app, send, calls, decisions } = await appFixture(t,true,'oc_group');
+ await send('om_first',{thread_id:'omt_discussion'});
+ await send('om_second',{thread_id:'omt_discussion',root_id:'om_first',reply_to:'om_first'});
+ const s=await app.store.read();
+ const turn=s.conversations.find(t=>t.messageId==='om_second');
+ const q=s.questions[turn.questionId];
+ assert.equal(turn.feishuThreadId,'omt_discussion');
+ assert.equal(q.feishuThreadId,'omt_discussion');
+ assert.equal(q.feishuRootId,'om_first');
+ assert.equal(q.messageId,'om_second');
+ const update=calls.findLast(c=>c.kind==='update'&&c.id==='om_card_om_second');
+ const panel=update.card.body.elements.find(e=>e.tag==='collapsible_panel');
+ assert.equal(panel.expanded,false);
+ for(const id of ['oc_group','omt_discussion','om_first','om_second','om_card_om_second'])assert.ok(panel.elements[0].content.includes(id));
+ assert.equal(calls.filter(c=>c.kind==='card').length,2);
+ assert.equal(decisions(),2);
+});
 test('topic questions keep separate cards and thread replies/mentions on the original question', async t => {
  const { app, calls, send } = await appFixture(t); await send('root-one'); await send('root-two'); await send('follow-up', { root_id: 'root-one', reply_to: 'root-one' });
  const s = await app.store.read(); assert.equal(Object.keys(s.questions).length, 3); assert.equal(s.jobs.length, 0);

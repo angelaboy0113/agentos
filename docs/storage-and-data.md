@@ -109,6 +109,8 @@ git check-ignore .env config\projects.local.json config\agents.local.json config
 
 开启问题卡片后，`agentos.json` 新增 `questions` 元数据，新对话与新 Job 带 `questionId`；旧记录不回填。备份应包括已有 `codex-conversations.json` 与 `config/conversation.local.json`，详见[实现与恢复](group-question-cards.md)。
 
+[卡片定位](card-message-location.md)复用原有状态文件。提问和对话可记录 `feishuThreadId`、`feishuRootId`。发件箱可记录 `locationReceipt` 和下次允许按需核对的时间 `locationLookupAfter`。不缓存查询返回的消息正文。群、话题和消息标识随原记录保护，不写入公开仓库。
+
 ## 可选环境查询边界
 
 详见[受控环境查询](environment-access.md)和[只读排查自动授权](read-only-auto-authorization.md)。环境配置仅存在 ignored 的 `config/environments.local.json`，凭据保存在当前运行用户的 AES-GCM 本机加密库；旧 Keychain 只作显式一次迁移来源。UAT/PRD 受控只读查询由策略自动授权，修改操作仍需管理员审批。查询原始结果归属原问题卡片，不注入个人共享记忆；显式启用团队知识后，仅对完成且有证据的分析提炼不含具体案例数据的通用说明，独立保存。真实环境验收须在本机配置后完成。

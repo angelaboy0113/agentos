@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { resultPages,fitResultCard } from './result-presentation.js';
+import { cardLocation, readMissingLocation, receiptLocation, stableCardId, withCardLocation } from './card-message-location.js';
 
 const chatIdOf=value=>{if(!value||typeof value!=='object')return null;if(typeof value.chat_id==='string')return value.chat_id;for(const child of Object.values(value)){const id=chatIdOf(child);if(id)return id;}return null;};
 
@@ -172,7 +173,10 @@ export class LiveCards {
   async deliver(key, force) {
     await this.cleanupPrivate(key);
     if (key.startsWith('question:')) await this.recallPrdReminder(key);
-    let entry = await stateView(this.store,s=>withdrawnCardInert(s,key,s.cardMessages?.[key])?null:s.cardMessages?.[key]);
+    let {entry, location} = await stateView(this.store, s => {
+      const entry = s.cardMessages?.[key];
+      return withdrawnCardInert(s,key,entry) ? {} : {entry, location:cardLocation(s,key,entry)};
+    });
     if(deliveryHeld('cardMessages',entry))return entry.messageId;
     if (entry?.error==='原消息已撤回，停止更新') return entry.messageId;
     if (!entry || (entry.revision === entry.deliveredRevision && (!entry.terminalMention || entry.mentionDelivered))) return entry?.messageId;
@@ -204,29 +208,65 @@ export class LiveCards {
       let messageId = entry.messageId;
       const privateCard=entry.destination.visibility==='requester';
       let privateDeliveryKind=entry.privateDeliveryKind,privateDeliveryChatId=entry.privateDeliveryChatId;
+      // A native ephemeral card is replaced on each update. Its previous
+      // receipt must never appear on the replacement, even in a private view.
+      const editable = !privateCard || privateDeliveryKind === 'dm';
+      let locationReceipt;
+      const lookup = location?.topic && !location.threadId && location.sourceId && this.feishu.getMessage
+        && (messageId || privateCard) && entry.revision !== entry.deliveredRevision && Date.now() >= (entry.locationLookupAfter ?? 0);
+      if (lookup) {
+        locationReceipt = await readMissingLocation(this.feishu, location, !privateCard && entry.destination.replyTo ? messageId : null);
+        // The source may have been recalled or superseded during the read.
+        const valid = await stateView(this.store,s=>{
+          const current=s.cardMessages?.[key];
+          return current?.revision===entry.revision && current.messageId===entry.messageId
+            && current.error!=='原消息已撤回，停止更新' && !withdrawnCardInert(s,key,current) && !deliveryHeld('cardMessages',current)
+            && !(key.startsWith('question:') && s.questions?.[key.slice(9)]?.withdrawnAt);
+        });
+        if (!valid) return messageId;
+        if (locationReceipt) location = {...location,...locationReceipt};
+      }
+      const wire = withCardLocation(entry.card, location, editable ? messageId : undefined);
       if(privateCard){
        if(entry.revision!==entry.deliveredRevision){
         if(typeof this.feishu.sendPrivateCard!=='function'||typeof this.feishu.deletePrivateCard!=='function')throw new Error('Private card transport unavailable');
-        if(privateDeliveryKind==='dm'&&messageId){await this.feishu.updateCard(messageId,entry.card,options);}
-        else {const result=await this.feishu.sendPrivateCard(entry.destination.chatId,entry.destination.openId,entry.card,options);
+        if(privateDeliveryKind==='dm'&&messageId){await this.feishu.updateCard(messageId,wire,options);}
+        else {const result=await this.feishu.sendPrivateCard(entry.destination.chatId,entry.destination.openId,wire,options);
           messageId=messageIdOf(result);if(!messageId)throw new Error('Private card returned no message ID');privateDeliveryKind=result.private_delivery_kind??'ephemeral';privateDeliveryChatId=privateDeliveryKind==='dm'?chatIdOf(result):null;}
        }
       }
       else if (messageId) {
-        if (entry.revision !== entry.deliveredRevision) await this.feishu.updateCard(messageId, entry.card, options);
+        if (entry.revision !== entry.deliveredRevision) await this.feishu.updateCard(messageId, wire, options);
       }
       else {
         const result = entry.destination.replyTo
-          ? await this.feishu.replyCard(entry.destination.replyTo, entry.card, options)
-          : await this.feishu.sendCard(entry.destination.chatId, entry.card, options);
+          ? await this.feishu.replyCard(entry.destination.replyTo, wire, options)
+          : await this.feishu.sendCard(entry.destination.chatId, wire, options);
         messageId = messageIdOf(result);
         if (!messageId) throw new Error('Card send returned no message ID');
+        if (entry.destination.replyTo) locationReceipt = receiptLocation(location,result.data ?? result,messageId);
       }
+      // Record the actual ID before any extra I/O. A first POST leaves one
+      // recoverable PATCH in the same outbox. A newer view can absorb it.
+      const fillId = !entry.messageId && stableCardId(messageId) && location && (!privateCard || privateDeliveryKind === 'dm')
+        && withCardLocation(entry.card,location,messageId) !== entry.card;
+      let noticeRevision = entry.revision;
       await this.store.transact((state) => {
         if(privateCard&&entry.messageId&&entry.messageId!==messageId){state.cardMessages[key].retiredMessageIds=[...new Set([...(state.cardMessages[key].retiredMessageIds??[]),entry.messageId])];}
         Object.assign(state.cardMessages[key], { messageId, ...(privateCard?{privateDeliveryKind,privateDeliveryChatId}:{}), deliveredRevision: entry.revision,
           sentAt: Date.now(), failures: 0, retryAt: 0 });
-        if(state.cardMessages[key].revision===entry.revision)delete state.cardMessages[key].error;
+        const current = state.cardMessages[key];
+        if (locationReceipt) {
+          current.locationReceipt = locationReceipt;
+          delete current.locationLookupAfter;
+        } else if (lookup) {
+          // A denied read must not slow every progress update or cause polling.
+          current.locationLookupAfter = Date.now() + 60_000;
+        }
+        if (current.revision === entry.revision) {
+          delete current.error;
+          if (fillId) noticeRevision = ++current.revision;
+        }
       });
       if(privateCard)await this.cleanupPrivate(key);
       const {latest,questionReady,suppressPrdNotice}=await stateView(this.store,fresh=>{
@@ -237,9 +277,9 @@ export class LiveCards {
       });
       if (suppressPrdNotice && !entry.mentionDelivered) await this.store.transact(state => {
         const current=state.cardMessages[key];
-        if (current?.revision===entry.revision) current.terminalMention=null;
+        if (current?.revision===noticeRevision) current.terminalMention=null;
       });
-      if (!suppressPrdNotice && (!privateCard || entry.publicCompletionMention) && entry.terminalMention && !entry.mentionDelivered && latest.revision === entry.revision && (questionReady || entry.terminalMention.kind==='prd_preview') && (entry.terminalMention.kind!=='clarification'||await stateView(this.store,s=>{const jobs=(s.jobs??[]).filter(j=>key.startsWith('question:')?j.questionId===key.slice(9):j.id===entry.terminalMention.jobId),j=jobs.at(-1);const m=entry.terminalMention,q=key.startsWith('question:')?s.questions?.[key.slice(9)]:null;if(m.requestKey?.startsWith('prd:')){const version=q?.prd?.intake?.version??(q?.prd&&needsPrdAnswer(j)?String(q.generation):null);return (j?.id??null)===m.jobId&&version!==null&&m.requestKey==='prd:'+version&&!s.cardMessages[key]?.prdReminders?.[m.requestKey]?.submitted;}return j?.id===m.jobId&&jobTerminalMention(j)?.requestKey===m.requestKey;}))) {
+      if (!suppressPrdNotice && (!privateCard || entry.publicCompletionMention) && entry.terminalMention && !entry.mentionDelivered && latest.revision === noticeRevision && (questionReady || entry.terminalMention.kind==='prd_preview') && (entry.terminalMention.kind!=='clarification'||await stateView(this.store,s=>{const jobs=(s.jobs??[]).filter(j=>key.startsWith('question:')?j.questionId===key.slice(9):j.id===entry.terminalMention.jobId),j=jobs.at(-1);const m=entry.terminalMention,q=key.startsWith('question:')?s.questions?.[key.slice(9)]:null;if(m.requestKey?.startsWith('prd:')){const version=q?.prd?.intake?.version??(q?.prd&&needsPrdAnswer(j)?String(q.generation):null);return (j?.id??null)===m.jobId&&version!==null&&m.requestKey==='prd:'+version&&!s.cardMessages[key]?.prdReminders?.[m.requestKey]?.submitted;}return j?.id===m.jobId&&jobTerminalMention(j)?.requestKey===m.requestKey;}))) {
         if(entry.publicCompletionMention)await this.authorizeDestination?.(entry.destination,entry);
         const notice = await this.feishu.reply(entry.terminalMention.replyTo, entry.terminalMention.text, {
           profile: entry.terminalMention.profile, replyInThread: entry.terminalMention.replyInThread ?? entry.destination.replyInThread,
@@ -258,6 +298,11 @@ export class LiveCards {
       }
       // Long reports stay in the same card. Never resume legacy plaintext overflow on restart.
       await this.store.transact(s=>{const c=s.cardMessages[key];if(c&&deliveryFingerprint('cardMessages',c)===deliveryFingerprint('cardMessages',entry))delete c.deliveryRetry;});
+      if (fillId && !this.closed) {
+        // Re-read the latest view, holds, withdrawal and authorization. Never
+        // replay the POST or report failure of a successfully delivered reply.
+        try { await this.deliver(key,true); } catch { /* PATCH retry is durable. */ }
+      }
       return messageId;
     } catch (error) {
       const withdrawn = /(?:\b230011\b|message was withdrawn)/i.test(String(error?.message ?? error));

@@ -22,7 +22,7 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.165.1** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.166.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 无权使用的网站可由维护者[排除并改查其他已授权来源](docs/website-exclusions.md)。
 
@@ -329,6 +329,8 @@ Codex 可执行文件解析顺序为显式执行器配置、`CODEX_BIN`、本地
 验证：`scripts/use-node22.ps1 npm run check`；`scripts/use-node22.ps1 node scripts/preview-message-cards.mjs` 仅本地 dry-run。只有获得群消息发送授权后，才添加 `--send-preview`，向唯一绑定 TPM 的团队群发送一张明确标记的演示卡。
 
 详见 `docs/live-message-cards.spec.md`。这项改动不更换 Codex 模型、不改审批权限、不推送或部署业务项目。
+
+展开回复卡的「查看完整技术详情与证据」或「查看消息定位」，可以复制群 ID、话题 ID、提问和卡片各自的消息 ID。给开发人员定位追问时请一并提供本轮补充消息 ID。见[消息定位说明](docs/card-message-location.md)。
 
 分析前 origin 同步的配置、权限、证据和升级操作见 [源码同步规范](docs/source-sync.spec.md)。升级后先配置 analysisRepositories，再空闲重启；不自动重跑历史任务。
 

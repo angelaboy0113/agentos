@@ -1,3 +1,4 @@
+import { feishuLocationFields } from './card-message-location.js';
 import {currentDesignReview} from '../shared/prd-design-review.js';
 import { needsPrdAnswer, prdDelivered, prdFormVersion } from '../shared/prd-workspace.js';
 import { prdDeliveryLink, previousPrdDelivery, prdRevisionColorNotice } from '../shared/prd-revision.js';
@@ -47,6 +48,7 @@ export function attachQuestion(state, turn, event, projects) {
   const relatedTurn=mayContinue&&state.conversations.find(t=>t.id===continuation.latestTurnId);
   const q=mayContinue&&(activeQuestionJob(questionJob(state,continuation.id))||pendingSetup||(relatedTurn&&(pending(relatedTurn)||relatedTurn.setupPending||relatedTurn.outcome?.contactCandidates?.length)))?continuation:null;
   const question = q ?? { id: turn.reservedQuestionId ?? createId('QST'), rootTurnId: turn.id, messageId: turn.messageId, chatId: turn.chatId,
+    ...(!turn.sourceChatId ? feishuLocationFields({thread_id:turn.feishuThreadId ?? event.thread_id,root_id:turn.feishuRootId ?? event.root_id}) : {}),
     ...(turn.directoryChannel?{directoryChannel:structuredClone(turn.directoryChannel)}:{}), ...(turn.visibility?{visibility:turn.visibility}:{}), threadRootId: event.root_id ?? (related?.archivedAt ? related.threadRootId : null) ?? turn.messageId, projectId: turn.projectId, profile: turn.profile, senderId: turn.senderId, createdAt: turn.createdAt,
     ...(turn.replyInThread ? { replyInThread: true } : {}),
     ...(related ? { parentQuestionId: related.id } : {}),

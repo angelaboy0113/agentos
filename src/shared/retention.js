@@ -169,6 +169,7 @@ const jobRecordKeys=['id','questionId','missionId','stage','workflow','status','
  'isMaintenanceTest','nextJobId','reportFiles'];
 const resultRecordKeys=['outcome','summary','finalMessage','model','reasoningEffort','timing'];
 const turnRecordKeys=['id','questionId','messageId','parentId','rootId','chatId','chatType','senderId','senderName','profile','projectId','role','visibility',
+ 'feishuThreadId','feishuRootId','sourceChatId','replyInThread',
  'directoryChannel','content','response','responseIds','feedbackMessageId','status','createdAt','updatedAt','completedAt','aiCompletedAt','timing','outcome','credentialSubmission','isMaintenanceTest'];
 const turnDecisionKeys=['action','intent','reply','reason','jobId','sourceEnvironment','responseStyle','receptionIntent'];
 

@@ -102,8 +102,8 @@ export class FeishuClient {
 
   async chatInfo(chatId){const response=await fetch(`${OPEN_API}/im/v1/chats/${encodeURIComponent(chatId)}?user_id_type=open_id`,{headers:{authorization:`Bearer ${await this.tenantToken()}`},signal:AbortSignal.timeout(15000)});const r=await response.json();if(!response.ok||r.code!==0)throw new Error('Chat information unavailable');return r.data;}
   async uploadImage(file){const form=new FormData();form.set('image_type','message');form.set('image',new Blob([await readFile(file)],{type:'image/png'}),path.basename(file));const response=await fetch(`${OPEN_API}/im/v1/images`,{method:'POST',headers:{authorization:`Bearer ${await this.tenantToken()}`},body:form,signal:AbortSignal.timeout(30000)});const r=await response.json();if(!response.ok||r.code!==0)throw new Error('Image upload failed');return r;}
-  async getMessage(messageId){
-    const response=await fetch(OPEN_API+'/im/v1/messages/'+encodeURIComponent(messageId)+'?user_id_type=open_id',{headers:{authorization:'Bearer '+await this.tenantToken()},signal:AbortSignal.timeout(15000)});
+  async getMessage(messageId,{timeoutMs=15000}={}){
+    const response=await fetch(OPEN_API+'/im/v1/messages/'+encodeURIComponent(messageId)+'?user_id_type=open_id',{headers:{authorization:'Bearer '+await this.tenantToken()},signal:AbortSignal.timeout(timeoutMs)});
     const r=await response.json();if(!response.ok||r.code!==0)throw Error('Native message read failed');return r.data?.items?.find(m=>m.message_id===messageId)??null;
   }
   async replySticker(messageId,fileKey,options={}){

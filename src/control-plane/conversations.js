@@ -1,3 +1,4 @@
+import { feishuLocationFields } from './card-message-location.js';
 import{jointInquiry,jointInquiryFromAcceptedTurns,sameTrustedHuman}from '../shared/inquiry-execution.js';
 import {directSocial} from '../shared/reception-policy.js';
 import {requesterMentionText} from './requester-mention.js';
@@ -137,6 +138,7 @@ export class ConversationService {
         senderId: event.sender_id, profile, role: event.agent_role ?? 'owner_intake', chatType: privateReply?'group':event.chat_type ?? null,
         projectId: resolveProjectId(this.context.projects, routedChatId, profile),
         parentId: event.reply_to ?? event.root_id ?? null,
+        ...(event.chat_type === 'group' ? feishuLocationFields(event) : {}),
         ...(this.context.projects.topicChatIds?.includes(event.chat_id) || event.thread_id ? { replyInThread: true } : {}),
         ...(event.owner_status_channel?{ownerStatusChannel:true}:{}),
         ...(coordination?{inquiryCoordination:coordination}:{}),
