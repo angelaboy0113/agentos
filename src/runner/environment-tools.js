@@ -24,6 +24,10 @@ import { databaseEndpoints, schedulerConfiguration,configurationValues } from '.
 const secretName = /password|passwd|secret|token|credential|private.?key|身份证|手机号|银行卡/i;
 const ident = x => typeof x === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(x);
 const numericTypes = new Set(['tinyint','smallint','mediumint','int','integer','bigint','decimal','numeric','float','double','real']);
+// mysql2 decodes FLOAT/DOUBLE to JS numbers even with bigNumberStrings.
+// Preserve the server's representation at the result boundary only. This
+// neither rounds to an invented scale nor makes an approximate source exact.
+const floatingTypes = new Set(['float','double','real']);
 const integerTypes = new Set(['tinyint','smallint','mediumint','int','integer','bigint']);
 function safeStructured(value,depth=0,seen=new WeakSet()){
  if(value===null||value===undefined)return null;
@@ -155,7 +159,10 @@ const aggregateExpression = (item, tables, types, q, aliases = new Map()) => {
   const column = checkedColumn(tables,table,item.column,q);
   if (['sum','avg'].includes(item.op) && !numericTypes.has(types.get(table)?.get(column))) throw new QueryInputError('NUMERIC_FIELD','sum/avg只能使用schema确认的数值字段。');
   const target=`${alias ? `\`${alias}\`.` : ''}\`${column}\``;
-  return item.op==='count_distinct'?`COUNT(DISTINCT ${target})`:`${item.op.toUpperCase()}(${target})`;
+  if(item.op==='count_distinct')return `COUNT(DISTINCT ${target})`;
+  const expression=`${item.op.toUpperCase()}(${target})`;
+  return item.op!=='count'&&floatingTypes.has(types.get(table)?.get(column))
+    ? `CAST(${expression} AS CHAR)` : expression;
 };
 function checkedAggregates(aggregates,tables,types,q,aliases){
   if(!Array.isArray(aggregates)||!aggregates.length)throw new QueryInputError('QUERY_INPUT','aggregates须为非空数组，例如[{op:"count",as:"record_count"}]。读取完整原始行时按实际唯一主键及所需列分组并带count；不要传空数组，也不要用预览代替完整读取。');
@@ -214,11 +221,19 @@ export function groupedDatasetStatement(args,tables,types,q,valueSets=new Map(),
  if(!Array.isArray(groups)||!groups.length)throw new QueryInputError('QUERY_INPUT','groupColumns必须包含实际分组字段的非空列表。');
  const groupNames=groups.map(g=>linked?g?.column:g);
  if(new Set(groupNames).size!==groupNames.length)throw new QueryInputError('QUERY_INPUT','分组输出字段不能重名');
- const quoted=groups.map(g=>{
+ const fields=groups.map(g=>{
   const table=linked?g?.table:args.table,column=linked?g?.column:g;
   if(linked&&![args.leftTable,args.rightTable].includes(table))throw new QueryInputError('QUERY_INPUT','分组字段必须指定已关联的左表或右表');
-  checkedColumn(tables,table,column,q);return `${linked?(table===args.leftTable?'`l`.':'`r`.'):''}\`${column}\``;
+  checkedColumn(tables,table,column,q);
+  const ref=`${linked?(table===args.leftTable?'`l`.':'`r`.'):''}\`${column}\``;
+  if(!floatingTypes.has(types.get(table)?.get(column)))return {select:ref,source:ref};
+  // ORDER BY accepts output aliases. Qualify the source to avoid sorting
+  // converted strings ('10' before '2') across page boundaries.
+  const source=linked?ref:'`'+table+'`.'+ref;
+  return {select:'CAST('+ref+' AS CHAR) AS `'+column+'`',source};
  });
+ const projection=fields.map(f=>f.select).join(', ');
+ const quoted=fields.map(f=>f.source);
  const base=linked?linkedAggregateStatement(args,tables,types,q,valueSets):aggregateStatement(args,tables,types,q,valueSets);
  if(base.columns.some(c=>groupNames.includes(c))||new Set(base.columns).size!==base.columns.length)throw new QueryInputError('QUERY_INPUT','分组字段与指标别名不能重复');
  if(args.rowKey!==undefined&&(!ident(args.rowKey)||['__proto__','constructor','prototype'].includes(args.rowKey)||secretName.test(args.rowKey)||[...groupNames,...base.columns].includes(args.rowKey)))throw new QueryInputError('QUERY_INPUT','rowKey必须是不与输出列重名的非敏感普通字段名。');
@@ -237,7 +252,7 @@ export function groupedDatasetStatement(args,tables,types,q,valueSets=new Map(),
   if(!numericTypes.has(type)||integerTypes.has(type)){
    const alias=singletonOwner===args.leftTable?'`l`':'`r`';
    const order=alias+'.`'+key+'`';
-   const projected=base.sql.replace(/^SELECT .*? FROM /,`SELECT ${quoted.join(', ')}, ${base.columns.map(name=>'1 AS `'+name+'`').join(', ')} FROM `);
+   const projected=base.sql.replace(/^SELECT .*? FROM /,`SELECT ${projection}, ${base.columns.map(name=>'1 AS `'+name+'`').join(', ')} FROM `);
    // Keep optimizer freedom for filtered joins. An unfiltered scan can drive from
    // the ordered primary key, with one lookup per row and no repeating filesort.
    const from=`FROM \`${args.leftTable}\` \`l\` JOIN \`${args.rightTable}\` \`r\``;
@@ -269,11 +284,21 @@ export function groupedDatasetStatement(args,tables,types,q,valueSets=new Map(),
  }
  const singleton=cursor&&(!linked||(owner===args.rightTable&&(args.join?.type??'inner')==='inner'&&primaryKeys.get(args.leftTable)?.length===1&&primaryKeys.get(args.leftTable)[0]===args.join.leftColumn));
  const rawProjection=singleton&&args.aggregates.every(a=>a.op==='count'&&(a.column==null||a.column===pk[0]&&(!linked||a.table===owner)));
- const projected=rawProjection?base.sql.replace(/^SELECT .*? FROM /,`SELECT ${quoted.join(', ')}, ${base.columns.map(name=>'1 AS `'+name+'`').join(', ')} FROM `):null;
+ const projected=rawProjection?base.sql.replace(/^SELECT .*? FROM /,`SELECT ${projection}, ${base.columns.map(name=>'1 AS `'+name+'`').join(', ')} FROM `):null;
  // A verified unique cursor already totally orders these rows/groups. Extra
  // projected fields defeat index ordering on MySQL and repeat a wide filesort per page.
  const order=cursor?cursor.expressions:quoted;
- return {...base,...(cursor?{cursor,batchSize:50}:groupNames.length>12?{batchSize:Math.max(5,Math.floor(1000/(groupNames.length+base.columns.length)))}:{}),sql:projected?projected+` ORDER BY ${order.join(', ')}`:base.sql.replace(/^SELECT /,`SELECT ${quoted.join(', ')}, `)+` GROUP BY ${quoted.join(', ')} ORDER BY ${order.join(', ')}`,columns:[...groupNames,...base.columns],jsonColumns:groups.filter(g=>types.get(linked?g.table:args.table)?.get(linked?g.column:g)==='json').map(g=>linked?g.column:g),...(args.rowKey?{rowKey:{column:args.rowKey,fields:groupNames}}:{}),numericColumns:args.aggregates.filter(a=>['sum','avg','count','count_distinct'].includes(a.op)||numericTypes.has(types.get(a.table??args.table)?.get(a.column))).map(a=>a.as)};
+ const numericColumns=base.columns.filter((_,index)=>{
+  const metric=args.aggregates[index];
+  const table=linked?metric.table:args.table;
+  return ['sum','avg','count','count_distinct'].includes(metric.op)||numericTypes.has(types.get(table)?.get(metric.column));
+ });
+ const sql=projected?projected+` ORDER BY ${order.join(', ')}`:
+  base.sql.replace(/^SELECT /,`SELECT ${projection}, `)+` GROUP BY ${quoted.join(', ')} ORDER BY ${order.join(', ')}`;
+ return {...base,...(cursor?{cursor,batchSize:50}:groupNames.length>12?{batchSize:Math.max(5,Math.floor(1000/(groupNames.length+base.columns.length)))}:{}),
+  sql,columns:[...groupNames,...base.columns],numericColumns,
+  jsonColumns:groups.filter(g=>types.get(linked?g.table:args.table)?.get(linked?g.column:g)==='json').map(g=>linked?g.column:g),
+  ...(args.rowKey?{rowKey:{column:args.rowKey,fields:groupNames}}:{})};
 }
 
 export function phaseReportRegistry(job){const view={...(job??{id:'none'}),reportFiles:[...(job?.reportFiles??[])]};return{view,register(result){const file=result?.exportFile;if(file?.id&&!view.reportFiles.some(item=>item.id===file.id))view.reportFiles.push(file);return result;}};}
