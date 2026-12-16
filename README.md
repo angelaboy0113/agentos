@@ -22,9 +22,11 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.163.4** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.164.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 维护备份登记、空闲自动去重及恢复见[维护备份整理](docs/maintenance-backups.md)。
+
+按卡片最后活动时间清理本地导出、保留可用回退点的独立开关见[本机文件到期清理](docs/local-retention.md)。
 
 已交付CSV追加数据库字段、显式年月转换与原列保持见[报表补列](docs/report-append.md)。
 

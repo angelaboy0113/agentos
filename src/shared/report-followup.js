@@ -1,3 +1,4 @@
+import {expiredExport} from './local-retention.js';
 import {reportDeliveryItems,reportFile} from './report-files.js';
 import {hashFile} from './file-digest.js';
 import {stateView,questionStateView} from './state-view.js';
@@ -22,6 +23,10 @@ export async function deliveredReportInputs(state,actor,projectId,dataDir,{attac
   if(attachmentId&&id!==attachmentId)continue;
   const job=jobs.find(j=>j.id===entry.sourceJobId),item=job.reportFiles?.find(f=>f.id===entry.item.id&&f.sha256===entry.item.sha256&&f.verificationHash===entry.item.verificationHash);
   if(!item)continue;
+  if(await expiredExport(dataDir,job.id)){
+   unavailable.push({fileId:item.id,sourceJobId:job.id,reason:'这份导出的本地副本已到期清理。请从原飞书消息打开文件。继续加工原数据时，可把原附件发回当前话题。'});
+   continue;
+  }
   if(job.archivedAt){
    unavailable.push({fileId:item.id,sourceJobId:job.id,reason:'本地交付缓存已归档。原文件仍可从飞书投递消息打开；需要按当前数据重查时请发起新调查。'});
    continue;

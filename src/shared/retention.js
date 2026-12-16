@@ -15,7 +15,7 @@ export function retentionPolicy(days=0){
  if(!Number.isInteger(days)||days<0||days>3650)throw new Error('Invalid retentionDays');
  return {enabled:days>0,days,intervalMs:DAY};
 }
-function expiredHistory(state,cutoff,{busyJobs=new Set(),busyCards=new Set(),archive=false}={}){
+function expiredHistory(state,cutoff,{busyJobs=new Set(),busyCards=new Set(),archive=false,exportCache=false}={}){
  // Connected records are retained together: stages, supplements, enrollments and cross-job evidence.
  const nodes=[...(state.jobs??[]),...(state.conversations??[]),...values(state.questions),...values(state.environmentEnrollments)];
  const parent=new Map(nodes.map(x=>[x.id,x.id]));
@@ -26,9 +26,68 @@ function expiredHistory(state,cutoff,{busyJobs=new Set(),busyCards=new Set(),arc
   // Parent question is a historical navigation link, not a requirement to keep every old topic forever.
   for(const [key,value] of Object.entries(x))if(!['parentQuestionId','parentId','questionId','rootTurnId','latestTurnId','turnId'].includes(key))visit(value,id=>join(x.id,id));
  }
+ if(exportCache){
+  // A new reply can reuse an ancestor's file even when its job ID is not yet known.
+  const topics=new Map();
+  for(const q of [...values(state.questions),...(state.conversations??[])]){
+   join(q.id,q.parentQuestionId);join(q.id,q.parentId);
+   if(q.threadRootId){
+    const key=JSON.stringify([q.chatId,q.threadRootId]);
+    join(q.id,topics.get(key));topics.set(key,q.id);
+   }
+  }
+  for(const x of nodes)visit(x,value=>{
+   if(value.includes('/exports/JOB-'))join(x.id,value.split('/exports/').at(-1).split('/')[0]);
+  });
+  for(const d of values(state.reportDeliveries)){
+   join(d.sourceJobId,d.questionId);
+   for(const item of d.items??[])join(d.sourceJobId,item.sourceJobId);
+  }
+ }
  const retained=new Set();
  const keep=id=>{if(parent.has(id))retained.add(root(id));};
- for(const x of nodes)if(!old(x,cutoff)||!archive&&x.archivedAt)keep(x.id);
+ for(const x of nodes)if(!old(x,cutoff)||!archive&&!exportCache&&x.archivedAt)keep(x.id);
+ if(exportCache){
+  // Files referenced by another subsystem outlive the owning job. Delivery
+  // metadata is handled separately below, so a sent receipt does not pin itself.
+  const connected=new Set(['jobs','questions','conversations','environmentEnrollments','reportDeliveries']);
+  for(const [field,records] of Object.entries(state)){
+   if(!connected.has(field))visit(records,value=>{
+    if(value.startsWith('/')&&value.includes('/exports/JOB-'))keep(value.split('/exports/').at(-1).split('/')[0]);
+   });
+  }
+  const fresh=x=>recordTime(x)>=cutoff||date(x?.sentAt)>=cutoff||date(x?.diagnosedAt)>=cutoff;
+  for(const j of state.jobs??[]){
+   const q=state.questions?.[j.questionId],card=state.cardMessages?.['question:'+j.questionId];
+   if(!q||q.id!==j.questionId||q.prd||j.prd||j.lease||j.result?.browserLoginRequired||
+     ['needs_approval','needs_clarification'].includes(j.result?.outcome)||
+     !card?.terminal||!card.messageId||card.error||!Number.isInteger(card.revision)||fresh(card)||
+     ![card.sentAt,card.updatedAt].some(v=>Number.isFinite(date(v))))keep(j.id);
+   if(q?.sequenceDocument&&!['delivered','completed','failed','cancelled'].includes(q.sequenceDocument.phase))keep(j.id);
+  }
+  for(const e of values(state.recoveryEvents)){
+   if(fresh(e)||['queued','diagnosing'].includes(e.status)){keep(e.jobId);keep(e.questionId);}
+  }
+  for(const e of values(state.receptionInbox)){
+   if(fresh(e)||['queued','waiting','reconciliation_required'].includes(e.status))keep(e.questionId);
+  }
+  const receipt=(source,f)=>JSON.stringify([source,f.id,f.sha256,f.verificationHash]);
+  const delivered=new Set();
+  for(const d of values(state.reportDeliveries)){
+   const missingPart=d.partCount!=null&&d.partCount!==d.parts?.length;
+   if(!d.superseded&&(fresh(d)||missingPart||d.parts?.some(part=>!part.messageId||fresh(part)))){
+    keep(d.sourceJobId);keep(d.questionId);continue;
+   }
+   if(d.superseded||!d.messageId||!Number.isFinite(date(d.deliveredAt)))continue;
+   for(const {sourceJobId,item} of d.items??[d]){
+    if(item?.id&&item.sha256)delivered.add(receipt(sourceJobId,item));
+   }
+  }
+  for(const j of state.jobs??[]){
+   if(j.reportFiles?.length&&!j.reportFiles.some(f=>delivered.has(receipt(f.sourceJobId??j.id,f))))keep(j.id);
+  }
+  for(const c of state.conversations??[])if(c.prdDraftReading)keep(c.id);
+ }
  if(archive){
   for(const q of values(state.questions))if(q.prd)keep(q.id);
   for(const t of state.conversations??[])if(t.outcome?.contactCandidates?.length||t.prdDraftReading)keep(t.id);
@@ -49,6 +108,11 @@ function expiredHistory(state,cutoff,{busyJobs=new Set(),busyCards=new Set(),arc
  }
  for(const e of [...values(state.reportDeliveries),...values(state.websiteEvidenceDeliveries),...values(state.stickerDeliveries),...values(state.longInvestigationNotices)])if(!e.messageId&&!e.superseded) {keep(e.sourceJobId);keep(e.questionId);}
  return new Set(nodes.filter(x=>!retained.has(root(x.id))).map(x=>x.id));
+}
+// Select only. Never archive or otherwise rewrite conversations to expire a file.
+export function exportCandidates(state,cutoff,{busyJobs,busyCards}={}){
+ const eligible=expiredHistory(state,cutoff,{busyJobs,busyCards,exportCache:true});
+ return new Set((state.jobs??[]).filter(j=>eligible.has(j.id)).map(j=>j.id));
 }
 function referencedPaths(state){
  const paths=new Set();

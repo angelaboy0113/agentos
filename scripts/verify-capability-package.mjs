@@ -33,7 +33,7 @@ required.unshift('test/instance-vault-start.test.js');
 required.unshift('src/shared/maintenance-backups.js','src/shared/backup-content-store.js','src/shared/backup-clone-dedup.js','src/shared/clone-file.js','test/backup-clone-dedup.test.js','src/control-plane/maintenance-backups.js','scripts/maintenance-backups.mjs','scripts/restore-backup-content.mjs','config/maintenance-cleanup.example.json','test/maintenance-backups.test.js','test/backup-content-store.test.js','test/source-retired-reference.test.js','docs/maintenance-backups.md');
 required.unshift('src/shared/state-draft.js','src/shared/state-encoding.js','src/shared/state-view.js','test/state-draft.test.js','test/empty-memory-exit.test.js','docs/state-memory.md');
 required.unshift('test/scoped-runtime-reads.test.js','test/state-copy.test.js','test/runtime-config-override.test.js');
-required.unshift('src/shared/retention.js','src/control-plane/retention.js','test/retention.test.js');
+required.unshift('src/shared/local-retention.js','test/local-retention.test.js','docs/local-retention.md','src/shared/retention.js','src/control-plane/retention.js','test/retention.test.js');
 required.unshift('src/shared/progress-events.js','test/control-recovery.test.js','test/questions.test.js');
 required.unshift('src/shared/memory-admission.js','scripts/instance-memory.mjs','test/memory-admission.test.js','docs/memory-admission.md','config/instance-memory.example.json');
 required.unshift('src/shared/document-design.js','src/shared/presentation-renderer.js','test/document-design.test.js','docs/document-design.md','config/design-skills/upstream.json');

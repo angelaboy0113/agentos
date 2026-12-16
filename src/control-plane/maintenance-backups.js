@@ -1,12 +1,23 @@
+import {LocalRetention} from '../shared/local-retention.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {atomicJson,compactBackups,dueKey,maintenanceBusy,referenced,validateRegistry} from '../shared/maintenance-backups.js';
 const VERSION=JSON.parse(await fs.readFile(new URL('../../package.json',import.meta.url))).version;
 export class BackupMaintenance {
- constructor(context,{file,now=()=>new Date(),openCheck}={}){this.context=context;this.runtime=context.config.runtimeDir;this.file=file??(this.runtime?path.join(this.runtime,'maintenance-cleanup.local.json'):null);this.now=now;this.openCheck=openCheck;this.lastRun=null;}
- start(){if(!this.file)return;this.timer=setInterval(()=>this.tick().catch(()=>{}),60000);this.timer.unref();}
- async stop(){this.closed=true;clearInterval(this.timer);await this.running;}
+ constructor(context,{file,now=()=>new Date(),openCheck}={}){this.context=context;this.localRetention=new LocalRetention(context);this.runtime=context.config.runtimeDir;this.file=file??(this.runtime?path.join(this.runtime,'maintenance-cleanup.local.json'):null);this.now=now;this.openCheck=openCheck;this.lastRun=null;}
+ start(){
+  if(!this.file||this.timer)return;
+  this.timer=setInterval(()=>this.cycle().catch(()=>{}),60000);
+  this.timer.unref();
+ }
+ async cycle(){
+  if(this.closed)return;
+  // Keep export expiry independent from the global legacy maintenance gate.
+  if(!this.context.retention?.running)await this.localRetention.tick().catch(()=>{});
+  if(!this.closed)await this.tick();
+ }
+ async stop(){this.closed=true;clearInterval(this.timer);await Promise.allSettled([this.running,this.localRetention.stop()]);}
  async inboundPending(){
   const root=path.join(this.context.config.dataDir,'lark-cli-events');let profiles;try{profiles=await fs.readdir(root);}catch(e){if(e.code==='ENOENT')return false;throw e;}
   for(const p of profiles)for(const dir of ['pending-card-actions','pending-stickers']){try{if((await fs.readdir(path.join(root,p,dir))).some(n=>n.endsWith('.json')))return true;}catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')throw e;}}return false;
