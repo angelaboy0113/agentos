@@ -22,7 +22,7 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.165.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.165.1** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 无权使用的网站可由维护者[排除并改查其他已授权来源](docs/website-exclusions.md)。
 

@@ -215,3 +215,35 @@ test('a removed entry stays inaccessible and a login refresh does not invent a n
   await assert.rejects(prepareWebsiteQuery(local,base,{url:site,tier:'prd',purpose:'读取报表'}),excluded);
   assert.equal((await loadEnvironments()).environments.report,undefined);
 });
+
+test('a reply to a deleted excluded login never reaches another login or ordinary chat',async()=>{
+  const c=cfg(),plan=planQuery(c,request('report'),'demo',actor),allowed=planQuery(c,request('other'),'demo',actor);
+  delete c.environments.report;
+  Object.assign(c,policy);
+  const paused=(id,p,url)=>({...base,id,chatId:'group',questionId:id,status:'awaiting_clarification',
+    result:{browserLoginRequired:true,loginUrl:url},environmentAccess:p});
+  const state={jobs:[paused('old',plan,site),paused('valid',allowed,other)],
+    questions:{old:{messageId:'old-root'},valid:{messageId:'new-root'}},
+    cardMessages:{'question:old':{messageId:'old-card',destination:{profile:'helper',chatId:'group'}}}};
+  const sent=[],access=[];
+  const cred=new WebsiteCredentialService({store:{read:async()=>state},feishu:{reply:async(_id,m)=>sent.push(m)},
+    websiteBrowser:{submitCredentials:async()=>{access.push('submit');return {authenticated:true};}}},
+    {load:async()=>c,save:async()=>access.push('save')});
+  const evt={chat_type:'group',chat_id:'group',reply_to:'old-card',agent_profile:'helper',sender_id:'ou_admin'};
+  for(const change of [
+    {content:'sample / synthetic-only'},
+    {content:'账号 sample 密码 synthetic-only',root_id:'old-root'},
+    {content:'账号 sample 密码 synthetic-only',chat_type:'p2p',reply_to:null,root_id:'old-root'}
+  ]){
+    assert.equal((await cred.handle({...evt,...change}))?.credentialMessage,true);
+    assert.match(sent.at(-1),/已跳过/);
+    assert.doesNotMatch(sent.at(-1),/sample|synthetic-only|other\.example|回复对应/);
+  }
+  assert.deepEqual(access,[]);
+  for(const content of ['换个来源，继续核对原数据','按事业部 / 经销商汇总','2026/06/01 至 2026/12/15','2026/6/1','PRD 2026/06/01','账号密码重置页面在哪里？']){
+    assert.equal(await cred.handle({...evt,content}),null,content);
+  }
+  assert.equal(sent.length,3);
+  await cred.handle({...evt,reply_to:null,root_id:'new-root',content:'sample / synthetic-only'});
+  assert.deepEqual(access,['save','submit']);
+});

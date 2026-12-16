@@ -89,31 +89,49 @@ export class WebsiteCredentialService {
       return { credentialMessage: true };
     };
     const config = await this.load();
-    const {contextual,jobs} = await stateView(this.context.store, state => {
-      let candidates = state.jobs.filter((job) => job.status === 'awaiting_clarification'
+    const {contextual,jobs,denied} = await stateView(this.context.store, state => {
+      const waiting = state.jobs.filter((job) => job.status === 'awaiting_clarification'
         && job.result?.browserLoginRequired === true && job.result?.browserActionRequired !== 'automation'
         && job.environmentAccess?.kind === 'website').map((job) => ({ job, environment: config.environments[job.environmentAccess.environmentId] }))
-        .filter(({ job,environment }) => environment?.kind === 'website' && (job.originProfile??job.agentProfile)===profile && (event.chat_type!=='group'||job.chatId===event.chat_id) && isEnvironmentOwner(environment, { profile, senderId: event.sender_id }));
+        .filter(({job}) => (job.originProfile??job.agentProfile)===profile && (event.chat_type!=='group'||job.chatId===event.chat_id));
       const replyIds = [event.reply_to, event.root_id, event.thread_id].filter(Boolean);
       const relatedKeys = new Set(Object.entries(state.cardMessages ?? {}).filter(([, card]) => replyIds.includes(card.messageId)
         && card.destination?.profile === profile && (!card.destination.chatId || card.destination.chatId === event.chat_id)).map(([key]) => key));
-      const related = candidates.filter(({ job }) => {
+      const isReply = ({job}) => {
         const question = state.questions?.[job.questionId];
         return relatedKeys.has(`question:${job.questionId}`)
           || [...relatedKeys].some((key) => key.startsWith(`job:${job.id}:`))
           || job.notificationIds?.some((id) => replyIds.includes(id))
           || [question?.messageId, question?.threadRootId].some((id) => replyIds.includes(id));
-      });
+      };
+      // A retired login link may only veto credential intake. It cannot
+      // reconstruct a deleted environment, identify an owner or grant access.
+      if (config.excludedWebsiteHosts?.length && waiting.some(({job,environment})=>{
+        if(!isReply({job}))return false;
+        const targets=[environment?.baseUrl,job.environmentAccess.websiteTarget,job.result?.loginUrl]
+          .filter(value=>typeof value==='string'&&URL.canParse(value));
+        return websiteExcluded(config,environment??job.environmentAccess,...targets);
+      }))return {denied:true,jobs:[]};
+      let candidates=waiting.filter(({environment})=>environment?.kind==='website'&&
+        isEnvironmentOwner(environment,{profile,senderId:event.sender_id}));
+      const related=candidates.filter(isReply);
       const contextual = related.length > 0;
       if (contextual) candidates = related;
       else if (event.chat_type === 'group') candidates = candidates.filter(({ job }) => job.chatId === event.chat_id && job.agentProfile === profile);
       return {contextual, jobs:candidates.map(({job})=>job)};
     });
     let candidates=jobs.map(job=>({job,environment:config.environments[job.environmentAccess.environmentId]}));
-    const parsed = parseWebsiteCredentialMessage(stripCredentialMentions(event.content, event.mentions), { allowLoose: contextual && candidates.length === 1 });
+    const skipped=()=>reply('该网页来源已被排除，已跳过登录。未保存或提交这条信息。');
+    const text=stripCredentialMentions(event.content,event.mentions);
+    if(denied){
+      // Ordinary follow-ups may contain commas, dates and slashes.
+      const pair=/^[A-Za-z0-9_.@+\-]+(?:\s*[/／|｜,，;；]\s*|\s+)[\x21-\x7e]+$/.test(text)
+        && !/(?:^|\s)\d{4}[/.-]\d{1,2}[/.-]\d{1,2}(?:$|\s)/.test(text);
+      return parseWebsiteCredentialMessage(text,{allowLoose:pair}) ? skipped() : null;
+    }
+    const parsed = parseWebsiteCredentialMessage(text,{allowLoose:contextual&&candidates.length===1});
     if (!parsed) return null;
     // Resolve the reply first. Never retarget a secret to an unrelated waiting login.
-    const skipped=()=>reply('该网页来源已被排除，已跳过登录。未保存或提交这条信息。');
     const usable=({job,environment})=>!websiteExcluded(config,environment,environment.baseUrl,job.environmentAccess.websiteTarget);
     if(candidates.some(candidate=>!usable(candidate))){
       if(!parsed.url||contextual)return skipped();
