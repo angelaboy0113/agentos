@@ -12,12 +12,17 @@ import {productionReadStatus} from '../src/shared/production-read-slots.js';
 // The stub has no business tables or external authentication.
 test('MySQL sockets quit and are closed before a slot changes owners',{timeout:15000},async t=>{
   const dataDir=await mkdtemp(path.join(os.tmpdir(),'aos-wire-'));
-  const clients=new Set();
+  const clients=new Set(),allClosed=[];
   let count=0,peak=0,quits=0,rollbacks=0;
   const server=mysql.createServer(c=>{
-    clients.add(c);peak=Math.max(peak,clients.size);
+    clients.add(c);
+    // A server socket can already be closed when Node accepts the next
+    // connection but its 'close' callback is still pending. Count the whole
+    // live session including the delay between QUIT and server shutdown.
+    const live=[...clients].filter(x=>!x.stream.writableEnded&&!x.stream.destroyed);
+    peak=Math.max(peak,live.length);
     c.on('error',()=>{});
-    c.stream.on('close',()=>clients.delete(c));
+    allClosed.push(new Promise(resolve=>c.stream.once('close',()=>{clients.delete(c);resolve();})));
     c.serverHandshake({protocolVersion:10,serverVersion:'8.0.0',connectionId:++count,characterSet:45,
       statusFlags:2,capabilityFlags:0x00088201,authPluginName:'mysql_native_password',
       authCallback:(_,accept)=>{accept();c._resetSequenceId();}});
@@ -74,8 +79,10 @@ test('MySQL sockets quit and are closed before a slot changes owners',{timeout:1
     }));
     assert.equal(count,12);assert.equal(rollbacks,12);assert.equal(quits,12);
     assert.equal(workers,6);assert.equal(exited,workers);
+    await Promise.all(allClosed);
+    assert.equal(clients.size,0);
     assert.equal((await productionReadStatus(dataDir)).active,0);
-    assert(peak<=2,'slot must not be reused before the previous socket closes');
+    assert(peak<=2,'slot must not be reused before the previous server session shuts down');
   } finally {await Promise.all(readers.map(r=>r.close()));}
 });
 
