@@ -1,3 +1,4 @@
+import {applicationActor} from "../shared/app-inquiry-scope.js";
 import {readFile} from 'node:fs/promises';
 
 const clean = value => typeof value === 'string' && value.length <= 80 && !/[<>\[\]{}\r\n\u0000-\u001f]/.test(value) ? value.normalize('NFKC').trim() : '';
@@ -58,6 +59,7 @@ export class ReplyAddressing {
   constructor(context,{file=context.config.replyAddressingFile,settings,now=Date.now,lookupMs=2000}={}){this.context=context;this.file=file;this.fixed=settings;this.now=now;this.lookupMs=lookupMs;this.cache=new Map();this.flights=new Map();}
   async settings(){if(this.fixed)return addressingSettings(this.fixed);try{return addressingSettings(JSON.parse(await readFile(this.file,'utf8')));}catch{return addressingSettings();}}
   async forTurn(turn){
+    if(applicationActor(turn))return '';
     const settings=await this.settings(),profile=turn?.profile??turn?.originProfile;
     for(const [key,value] of this.cache)if(this.now()-value.at>900000)this.cache.delete(key);
     if(!settings.enabled||!settings.profiles.includes(profile)||!settings.chatIds.includes(turn?.chatId)||!turn?.senderId

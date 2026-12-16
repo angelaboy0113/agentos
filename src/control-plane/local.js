@@ -53,6 +53,7 @@ async function main() {
     receptionOwners: projects.humanIdentities?.[app.reception.policy.humanId]??{},
     editedMentions: (await loadConversationSettings(config.conversationFile)).editedMentions,
     botReadPilot: app.botReadPilot,
+    botInquiries: app.botInquiries,
     watchedChatIds: [...new Set([...Object.keys(projects.chatProjectMap ?? {}), ...Object.keys(projects.chatProfileProjectMap ?? {})])].filter(id=>!projects.retiredChatIds?.includes(id)),
     cliEntry: config.feishu.cliEntry,
     larkConfigFile: process.env.AGENTOS_LARK_CONFIG_FILE,
@@ -70,6 +71,7 @@ async function main() {
   const runnerRunning = Promise.all(localRunners.map((runner) => runner.start()));
   const stop = () => {
     app.botReadPilot?.stop();
+    app.botInquiries?.stop();
     for (const { source } of eventSources) source.stop();
     for (const runner of localRunners) runner.stop();
     server.close();

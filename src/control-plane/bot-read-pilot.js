@@ -63,7 +63,8 @@ export async function pilotLookup(pilot,material,{load=loadEnvironments,readCred
 }
 
 export class BotReadPilot {
- constructor(config,{dataDir,feishu,lookup=pilotLookup}){
+ constructor(config,{dataDir,feishu,lookup=pilotLookup,claim}){
+  this.claim=claim;
   this.config=config;this.feishu=feishu;this.lookup=lookup;
   this.root=path.join(dataDir,'bot-read-pilot');
   this.active=new Map();this.stopped=false;
@@ -89,6 +90,7 @@ export class BotReadPilot {
   const material=row&&pilotQuestion(row,p);
   if(!material||row.message_id!==id||id!==p.seedMessageId&&!(Number(row.create_time)>=Date.parse(p.acceptAfter)))return;
   if(saved&&saved.material!==material)return;
+  if(this.claim&&!await this.claim(id))return;
   let receipt=saved;
   if(!receipt){
    const result=await this.lookup(p,material);

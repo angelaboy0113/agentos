@@ -1,3 +1,4 @@
+import {applicationActor} from "../shared/app-inquiry-scope.js";
 import {isAdministrator} from './authorization.js';
 const cleanName=x=>typeof x==='string'&&!/[<>\r\n\x00-\x1f]/.test(x)&&x.length<=100?x.trim():'';
 const keyOf=t=>JSON.stringify([t.profile,t.chatId,t.senderId]);
@@ -88,6 +89,7 @@ export function adminUsage(state,query={}, {projects={},names=new Map(),now=Date
  const observedNames=new Map();
  const seen=new Set(),rows=[],excluded={private:0,duplicate:0,sensitive:0,administrator:0,nonBusiness:0,invalid:0};
  for(const t of [...(state.conversations??[])].sort((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt)))){
+  if(applicationActor(t))continue;
   if(t.visibility==='private'||t.chatType==='p2p'||state.questions?.[t.questionId]?.visibility==='private'){excluded.private++;continue;}
   if(!t.senderId||!t.profile||!t.messageId||!Number.isFinite(Date.parse(t.createdAt))){excluded.invalid++;continue;}
   const dedup=JSON.stringify([t.profile,t.chatId,t.messageId]);if(seen.has(dedup)){excluded.duplicate++;continue;}seen.add(dedup);

@@ -1,6 +1,8 @@
 import {productionReadStatus} from '../shared/production-read-slots.js';
 import {reportScreenshotMode,saveReportFigure} from '../shared/report-figures.js';
 import {readFile} from 'node:fs/promises';
+import { createBotInquiries } from './bot-inquiries.js';
+import { applicationActor, appId } from '../shared/app-inquiry-scope.js';
 import { BotReadPilot, validateBotReadPilot } from './bot-read-pilot.js';
 import { MeetingPilot, loadMeetingPilot, meetingSettingsForAssistants } from './meeting-pilot.js';
 import { screenshotAvailable } from '../shared/browser-tool-input.js';
@@ -99,7 +101,8 @@ export async function createControlPlane(overrides = {}) {
   if(process.env.AGENTOS_BOT_READ_PILOT_FILE){
     if(config.feishu.transport!=='lark-cli')throw new Error('机器人只读试点需要飞书CLI');
     const pilot=validateBotReadPilot(JSON.parse(await readFile(process.env.AGENTOS_BOT_READ_PILOT_FILE,'utf8')),{agents,projects});
-    context.botReadPilot=new BotReadPilot(pilot,{dataDir:config.dataDir,feishu});
+    context.botReadPilot=new BotReadPilot(pilot,{dataDir:config.dataDir,feishu,
+      claim:id=>context.botInquiries?.claimPilot(pilot.chatId,id)??true});
   }
   context.runnerConcurrency=overrides.runnerConcurrency??Number(process.env.AGENTOS_RUNNER_CONCURRENCY??3);
   if(!Number.isInteger(context.runnerConcurrency)||context.runnerConcurrency<1||context.runnerConcurrency>8)throw Error('Invalid global Runner concurrency');
@@ -119,8 +122,11 @@ export async function createControlPlane(overrides = {}) {
   context.deliveryMaintenance=new DeliveryMaintenance(context);context.longNotices=new LongInvestigationNotices(context);context.successStickers=new SuccessStickers(context);context.reports=new ReportDelivery(context);context.websiteEvidence=new WebsiteEvidenceDelivery(context);cards.afterRetry=async state=>{await context.reports.retry(state);await context.websiteEvidence.retry();await context.successStickers.retry();};
   context.notifyJobEvent = (result) => notifyJobEvent(context, result);
   if (cards.enabled) await upgradeLegacyJobCards(store);
-  const conversations = new ConversationService(context, { ...await loadConversationSettings(config.conversationFile), memorySettings: await loadMemorySettings(config.memoryFile), ...overrides.conversationOptions, decide: overrides.conversationResponder });
+  const conversationSettings={...await loadConversationSettings(config.conversationFile),...overrides.conversationOptions};
+  const conversations = new ConversationService(context, {memorySettings:await loadMemorySettings(config.memoryFile),...conversationSettings,decide:overrides.conversationResponder});
   context.conversations = conversations;
+  try {context.botInquiries=await createBotInquiries(context,conversationSettings,overrides.botInquiriesFile);}
+  catch {context.botInquiryConfigError=true;console.error('[bot-inquiries] 应用提问已停用，请核对本机范围、群扫描和问题卡片配置');}
   context.prd = new PrdWorkspace(context, overrides.prdSettings ?? await loadPrdWorkspace(config), overrides.prdDependencies);
   const meetingSettings = await loadMeetingPilot(config);
   const sequenceOrigin=process.env.AGENTOS_SEQUENCE_DOCUMENT_ORIGIN??meetingSettings?.documentOrigin;
@@ -178,11 +184,12 @@ export async function createControlPlane(overrides = {}) {
   server.once('close', () => {
     void context.groupRelay?.close().catch(()=>console.error('[group-relay] 退出未完成'));
     context.botReadPilot?.stop();
+    context.botInquiries?.stop();
     context.memoryAdmission.stop?.();
     context.capacityRecoveryStopped=true;clearInterval(context.capacityRecoveryTimer);
     void Promise.allSettled([context.withdrawals.close(),context.deliveryMaintenance.close(),context.checkinQueue.close(),context.reception.close(),context.longNotices.close(),context.retention.stop(),context.backupMaintenance.stop(), conversations.stop(), cards.stop(), context.reports.close(),context.prd.publisher.close(),context.meetings?.close(),context.successStickers.close(),context.websiteEvidence.close(), context.remoteLoginQr.close(), context.websiteBrowser.close()]).then(()=>context.knowledge.close());
   });
-  return { server, config, projects, agents, store, conversations, cards, reception:context.reception, successStickers:context.successStickers,botReadPilot:context.botReadPilot,groupRelay:context.groupRelay };
+  return { server, config, projects, agents, store, conversations, cards, reception:context.reception, successStickers:context.successStickers,botReadPilot:context.botReadPilot,botInquiries:context.botInquiries,groupRelay:context.groupRelay };
 }
 
 // Historical event arrays can span many hours of progress. A read-only scan
@@ -361,8 +368,9 @@ async function route(context) {
   if (request.method === 'GET' && url.pathname === '/health') {
     return json(response, 200, { ok: true, adminUsageExports:context.adminUsageExports??0, service: 'agentos-control-plane', conversationEngine: 'codex', conversationProtocol: 3,
       meetingAssistants:context.meetings?.profiles ?? [],
+      botInquiries:context.botInquiries?.health()??{mode:context.botInquiryConfigError?'blocked':'disabled'},
       groupRelay:context.groupRelay?.health()??{mode:context.relayConfigError?'blocked':'disabled'},
-      conversationScope: 'question-profile-project-v2',receptionProtocol:context.reception?.enabled?'durable-topic-reception-v1':'disabled',receptionBusy:Boolean(context.reception?.running||context.botReadPilot?.active.size||context.groupRelay?.active.size||context.groupRelay?.scanning),
+      conversationScope: 'question-profile-project-v2',receptionProtocol:context.reception?.enabled?'durable-topic-reception-v1':'disabled',receptionBusy:Boolean(context.reception?.running||context.botReadPilot?.active.size||context.botInquiries?.active.size||context.groupRelay?.active.size||context.groupRelay?.scanning),
       questionCards: context.conversations.questionCards, environmentAccessPolicy: 'scoped-read-auto-v2',
       investigationConvergence: 'evidence-progress-v1', stateStorage: 'bounded-context-json-v1', historyRetention: { ...context.retention.policy, lastRun: context.retention.lastRun }, backupMaintenance: {enabled:context.backupMaintenance.enabled??false,lastRun:context.backupMaintenance.lastRun,localRetention:context.backupMaintenance.localRetention.lastRun??null},
       controlRequestProtocol: CONTROL_PROTOCOL, stateReadPolicy:'lazy-json-transaction-v2', stateProjectionPolicy:'detached-select-singleflight-v1',stateReads:store.readMetrics,memoryAdmission:context.memoryAdmission.check(),processMemory:{rssBytes:process.memoryUsage().rss,heapUsedBytes:process.memoryUsage().heapUsed,heapTotalBytes:process.memoryUsage().heapTotal,heapLimitBytes:getHeapStatistics().heap_size_limit,externalBytes:process.memoryUsage().external,arrayBuffersBytes:process.memoryUsage().arrayBuffers}, pendingControlRequests:context.controlReceipts.pending.size+(context.remoteLoginQr?.workers?.size??0), stateTransaction:store.lastTransaction??null,
@@ -637,6 +645,10 @@ async function route(context) {
       [body.prdBody]=await validateReportFiles(config.dataDir,job.id,[body.prdBody]);
     }else if(body.prdBody)throw Error('Unexpected PRD body checkpoint');
     let routing = agentRouting(context, nextStage(job.workflow, job.stage), job.originProfile ?? job.agentProfile);
+    if(body.type==='completed'&&applicationActor(job)&&body.result?.environmentSetup){
+      const message='机器人只读提问不能申请新的环境接入，未修改配置。请由同事本人确认所需数据源。';
+      body.result={...body.result,environmentSetup:null,environmentQuery:null,websiteQuery:null,outcome:'blocked',summary:message,finalMessage:message};
+    }
     if(body.type==='completed'&&body.result?.environmentSetup){
       if(job.taskIntent!=='analysis'||!job.questionId||job.environmentAccess||!['developer','owner_report'].includes(job.stage)
         ||body.result.outcome!=='needs_clarification'||body.result.environmentQuery||body.result.websiteQuery)throw new Error('当前阶段不能申请环境接入');
@@ -815,7 +827,9 @@ function casualTopicReply(text, addressed) {
 }
 
 export async function handleLarkCliEvent(context, event) {
-  if (event.type !== 'im.message.receive_v1' || ['bot', 'app'].includes(event.sender_type)) return null;
+  if (event.type !== 'im.message.receive_v1') return null;
+  if (['bot','app'].includes(event.sender_type)) return context.botInquiries?.signal(event)??null;
+  if (appId(event.sender_id)) return null;
   if (context.projects.retiredChatIds?.includes(event.chat_id)) return { ignored: true, reason: 'retired_group' };
   const messageId = event.message_id ?? event.id;
   const role = event.agent_role ?? 'owner_intake';

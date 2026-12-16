@@ -1,3 +1,4 @@
+import {applicationActor} from "../shared/app-inquiry-scope.js";
 import{deliveryHeld,deliveryFailure,deliveryFingerprint}from'../shared/delivery-retry.js';
 import {inspectReport} from '../shared/report-inspection.js';
 import {FEISHU_FILE_PART_BYTES,prepareReportAttachment,prepareReportParts,explicitReportStem,reportDisplayStem,verifiedReportStem} from '../shared/report-parts.js';
@@ -14,7 +15,7 @@ import {currentUserQuestion} from '../shared/user-request-scope.js';
 export class ReportDelivery {
  constructor(context){this.context=context;this.workers=new Map();this.closed=false;}
  async enqueue(job){
-  if(!job||job.prd||job.nextJobId||job.status!=='completed'||!reportDeliveryReady(job))return;
+  if(!job||applicationActor(job)||job.prd||job.nextJobId||job.status!=='completed'||!reportDeliveryReady(job))return;
   if(!await stateView(this.context.store,s=>s.jobs.some(j=>(job.questionId?j.questionId===job.questionId:j.id===job.id)&&j.reportFiles?.length)))return;
   await this.context.store.transact(state=>{
    const current=state.jobs.find(j=>j.id===job.id);if(current?.status!=='completed'||!reportDeliveryReady(current))return;

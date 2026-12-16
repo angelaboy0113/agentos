@@ -106,7 +106,10 @@ export class LarkEventSource {
       await rename(`${file}.tmp`, file);
       return this.deliverCallback(file);
     }
-    if (event.type !== 'im.message.receive_v1' || event.sender_type === 'bot') return;
+    if (event.type !== 'im.message.receive_v1') return;
+    if (event.sender_type==='app'||event.sender_type==='bot') {
+      return this.config.botInquiries?.signal({...event,agent_profile:this.config.profile});
+    }
     if(event.message_type==='sticker'){
       if(!this.config.successStickers||event.chat_type!=='p2p'||event.sender_type!=='user')return;
       const payload=Object.fromEntries(['type','message_id','id','chat_id','chat_type','sender_id','sender_type','message_type'].map(k=>[k,event[k]]));

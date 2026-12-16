@@ -1,5 +1,7 @@
 # AgentOS 文件、数据与日志位置
 
+[群应用提问](bot-inquiries.md)的私有策略存放在实例的 `runtime/bot-inquiries.local.json`。主状态 `botInquiryReceipts` 保存按群与原消息散列的处理记录，`botInquiryPending` 只保存路由摘要与待读消息 ID。两项随主状态备份恢复，避免重启重接相同消息。
+
 数据目录下的 `database-read-slots/` 用于[生产取数并发控制](production-database-connections.md)。服务运行期间不可清理该目录。旧绑定只含摘要，占用以本机文件锁为准。
 
 排除主机保存在私有环境配置。旧任务被安全接续时只保留原证据和排除事件，清除旧网页授权和浏览器检查点。不会删除原始报表或修改账号。见[排除网页来源和接续验证](website-exclusions.md)。

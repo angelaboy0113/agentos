@@ -66,6 +66,7 @@ export class EditedMentionWatcher {
           this.seen.set(key,{hash,lastSeenAt:Date.now()});
         }
         if(!this.stopped){
+          await this.source.config.botInquiries?.observe(rows,chat,this.source.config.profile);
           await this.source.config.botReadPilot?.observe(rows,chat,this.source.config.profile);
           this.baselined.add(chat);
         }

@@ -1,5 +1,7 @@
 # 从 GitHub 到飞书 Agent 团队：小白完整教程
 
+若需接收其他机器人提问，在群绑定、问题卡片、消息读取和编辑补查运行正常后再配置[应用只读接入](bot-inquiries.md)。默认关闭。
+
 生产数据库默认按需建连。核对启动器、控制面和执行器使用同一个本地数据目录，空闲时检查 [生产库连接状态](production-database-connections.md) 中的 `productionReads.active` 应为 0。
 
 配置私有环境时，可填写顶层 `excludedWebsiteHosts`。先核对已登记的主机名。无需尝试登录无法访问的站点。见[排除网页来源和接续验证](website-exclusions.md)。

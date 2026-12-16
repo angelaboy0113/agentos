@@ -20,11 +20,13 @@
 
 无发生额仍需单列的明确展示分组见[显式报表维度补全](docs/dimension-extension.md)。
 
+在指定群里，可以让[同租户的其他机器人直接 @ 系统助手做只读排查](docs/bot-inquiries.md)。接收助手回读原消息核实身份，结果留在原话题。
+
 群接待、管理员共享公开状态和受控故障接续见[群接待说明](docs/group-reception.md)。
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.167.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.168.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 无权使用的网站可由维护者[排除并改查其他已授权来源](docs/website-exclusions.md)。
 

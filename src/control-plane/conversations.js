@@ -1,3 +1,5 @@
+import { botInquiryInput, constrainBotDecision } from './bot-inquiries.js';
+import { appId } from '../shared/app-inquiry-scope.js';
 import { feishuLocationFields } from './card-message-location.js';
 import{jointInquiry,jointInquiryFromAcceptedTurns,sameTrustedHuman}from '../shared/inquiry-execution.js';
 import {directSocial} from '../shared/reception-policy.js';
@@ -119,19 +121,23 @@ export class ConversationService {
     return accepted;
   }
 
-  async enqueue(event) {
+  async enqueue(event, botInquiry=null) {
+    // A flag inside an HTTP event never grants app intake.
+    if(!botInquiry&&(event.sender_type==='app'||event.sender_type==='bot'||appId(event.sender_id)))return {ignored:true,reason:'unverified_app'};
     if (!event.message_id || !event.chat_id || !event.sender_id) throw new Error('Missing message identity');
     const profile = event.agent_profile ?? null;
-    const coordination=!requestsPrivateCard(event.content??'')?jointInquiry(event,this.context.agents,this.context.projects):null;
-    const directoryChannel=await this.context.contactChannels?.resolve(event.chat_id,profile,event.sender_id);
+    const coordination=!botInquiry&&!requestsPrivateCard(event.content??'')?jointInquiry(event,this.context.agents,this.context.projects):null;
+    const directoryChannel=botInquiry?null:await this.context.contactChannels?.resolve(event.chat_id,profile,event.sender_id);
     const accepted = await this.context.store.transact((state) => {
       state.conversations ??= [];
-      const existing = state.conversations.find((turn) => turn.messageId === event.message_id && turn.profile === profile);
+      if(botInquiry&&state.botInquiryReceipts?.[botInquiry.key])return {conversation:true,duplicate:true};
+      const existing = state.conversations.find((turn) => turn.messageId === event.message_id && (turn.profile === profile || botInquiry&&turn.chatId===event.chat_id));
       if (existing) return { conversation: true, turnId: existing.id, duplicate: true };
       if(Object.values(state.questions??{}).some(q=>q.withdrawnAt&&q.profile===profile&&q.chatId===event.chat_id&&[event.root_id,event.reply_to].filter(Boolean).some(id=>id===q.messageId||id===q.threadRootId)))return {ignored:true,reason:'source_topic_withdrawn'};
       const privateReply=event.chat_type==='p2p'&&Object.values(state.cardMessages??{}).find(c=>c.destination.visibility==='requester'&&c.privateDeliveryKind==='dm'&&c.privateDeliveryChatId===event.chat_id&&c.destination.openId===event.sender_id&&c.destination.profile===profile&&c.messageId===event.reply_to);
       const routedChatId=privateReply?.destination?.chatId??event.chat_id;
       const turn = {
+        ...(botInquiry?{botInquiry,replyInThread:true}:{}),
         ...(directoryChannel?{directoryChannel,visibility:'requester'}:{}),
         ...(privateReply?{sourceChatId:event.chat_id}:{}),
         id: createId('CHAT'), messageId: event.message_id, chatId: routedChatId,
@@ -147,6 +153,16 @@ export class ConversationService {
         sessionKey: JSON.stringify([routedChatId, event.sender_id, profile, event.agent_role ?? 'owner_intake',
           resolveProjectId(this.context.projects, routedChatId, profile)]),
       };
+      if(botInquiry){
+        if(!this.context.botInquiries?.permits(turn)||!this.questionCards||!this.context.cards?.enabled)throw Error('应用提问绑定无效');
+        attachQuestion(state,turn,event,this.context.projects);
+        state.conversations.push(turn);
+        // Persist the receipt together with the turn. Also deduplicate across
+        // receiver profiles if a sender subsequently changes the mention.
+        state.botInquiryReceipts??={};
+        state.botInquiryReceipts[botInquiry.key]=turn.createdAt;
+        return {conversation:true,turnId:turn.id,duplicate:false};
+      }
       const privateParent=Object.values(state.questions??{}).find(q=>q.visibility==='requester'&&q.chatId===turn.chatId&&q.profile===turn.profile&&q.senderId===turn.senderId&&q.projectId===turn.projectId&&[event.reply_to,event.root_id].filter(Boolean).some(id=>id===q.messageId||id===state.cardMessages?.[`question:${q.id}`]?.messageId||state.conversations.some(t=>t.questionId===q.id&&t.messageId===id)));
       if(turn.chatType==='group'&&(requestsPrivateCard(turn.content)||privateParent))turn.visibility='requester';
       if ((this.questionCards||turn.visibility==='requester') && turn.chatType === 'group' && this.context.cards?.enabled){
@@ -221,7 +237,7 @@ export class ConversationService {
   }
 
   scheduleFeedback(turn) {
-    if(this.context.reception?.enabled&&!turn.directoryChannel){
+    if(this.context.reception?.enabled&&!turn.directoryChannel&&!turn.botInquiry){
       // Receipt only: do not create a speculative social/business card.
       if(turn.status==='queued'&&!turn.queueNotice?.messageId&&(this.workers.size>=this.concurrency||this.context.memoryAdmission?.check().allowed===false)&&!this.feedback.has(turn.id)){
         const entry={};entry.timer=setTimeout(()=>{entry.running=(this.queueReceipts??Promise.resolve()).catch(()=>{}).then(()=>this.sendQueueReceipt(turn.id));this.queueReceipts=entry.running.catch(()=>{});entry.running.catch(()=>{});},Math.max(0,this.feedbackMs-(Date.now()-Date.parse(turn.createdAt))));entry.timer.unref();this.feedback.set(turn.id,entry);
@@ -316,13 +332,14 @@ export class ConversationService {
               if (event === 'error') this.update(turn.id, { connectionRetryAt: new Date().toISOString(), connectionWillRetry: info.willRetry }).catch(() => {});
             } }));
           signal.throwIfAborted();
+          if(turn.botInquiry)decision=constrainBotDecision(turn,decision,this.context);
           if (decision.definitionUpdates?.length) {
             try { decision.definitionReceipts=await recordBusinessDefinitions({dataDir:this.context.config.dataDir,file:this.context.config.knowledgeFile,actor:turn,projectId:input.project?.id,updates:decision.definitionUpdates});
               if(decision.definitionReceipts.length)decision.reply+=`\n已保存团队口径：${decision.definitionReceipts.map(r=>`${r.title}（${r.environment}，第${r.version}版）`).join('、')}。后续同范围提问沿用该版本，实时数据重新查询。`;
             }
             catch { decision.definitionSaveFailed=true;decision.reply+='\n本次口径尚未成功保存为共享版本，不能声称已记住；仍保留原问题继续处理。'; }
           }
-          if (this.context.knowledge&&!decision.definitionUpdates?.length) decision = await this.context.knowledge.reuse(turn, input.project?.id, decision, input);
+          if (!turn.botInquiry&&this.context.knowledge&&!decision.definitionUpdates?.length) decision = await this.context.knowledge.reuse(turn, input.project?.id, decision, input);
           if (input.diagramDelivery && decision.action==='reply') {
             decision={...decision,action:'create_task',intent:'analysis',jobId:'',reply:'',
               knowledgeReceipt:null,instruction:turn.content};
@@ -334,7 +351,7 @@ export class ConversationService {
           if (this.stopped) { await this.update(turn.id, { status: 'queued' }); return; }
           console.error(`[conversation:${turn.id}] AI failed:`, error.message);
           await this.update(turn.id, { status: 'ready', error: error.message.slice(0, 4000),
-            response: conversationFailure(error), ...(this.context.reception?.enabled&&!turn.directoryChannel?{displayMode:'direct',questionId:turn.receptionParentQuestionId??null}:{}), ...(error.contextBudget?{contextBudget:error.contextBudget}:{}),
+            response: conversationFailure(error), ...(this.context.reception?.enabled&&!turn.directoryChannel&&!turn.botInquiry?{displayMode:'direct',questionId:turn.receptionParentQuestionId??null}:{}), ...(error.contextBudget?{contextBudget:error.contextBudget}:{}),
             timing: error.timing ?? { aiMs: Date.now() - aiStarted }, aiFailed: true });
         }
         finally{this.turnAborts.delete(turn.id);}
@@ -411,6 +428,10 @@ export class ConversationService {
   }
 
   async buildInput(turn) {
+    if(turn.botInquiry){
+      if(!this.context.botInquiries?.permits(turn))throw Error('应用提问的接收配置已失效');
+      return botInquiryInput(turn,this.context.projects.projects[turn.projectId]);
+    }
     const { projects, store } = this.context;
     const state = await questionStateView(store,{...turn,projectId:resolveProjectId(projects, turn.chatId, turn.profile)});
     const persistedTurn=state.conversations?.find(item=>item.id===turn.id);
@@ -508,6 +529,10 @@ export class ConversationService {
     if(turn.directoryChannel&&!['lookup_contact','reply'].includes(turn.decision.action))throw new Error('本群仅支持按姓名或工号查人，不执行开发、环境或数据库任务');
     const { store, projects } = this.context;
     let decision = turn.decision;
+    if(turn.botInquiry){
+      decision=constrainBotDecision(turn,decision,this.context);
+      if(decision.action!=='create_task'&&turn.decision.action!=='reply')throw Error('应用提问范围已发生变化，未执行任务');
+    }
     const projectId = resolveProjectId(projects, turn.chatId, turn.profile);
     if(turn.directoryChannel){if(decision.action==='lookup_contact'){const result=await this.context.contacts.lookup(turn,decision.contactLookup);return result.contactImage?{...result,notice:'已核实联系人资料，图片结果仅本次提问者和群主可见。'}:result;}return {notice:'本群专用于查人，请提供同事姓名或完整工号；不执行开发、数据库或环境排查。'};}
     if (decision.knowledgeReceipt && this.context.knowledge) {
@@ -645,6 +670,7 @@ export class ConversationService {
       if (route.workflow === 'continuous_analysis' && !routing.agentProfile) throw new Error('代码分析需要配置开发机器人 profile；本次未创建任务。');
       await store.transact(s => { const t = (s.conversations ?? []).find(x=>x.id===turn.id); if(t) t.decision=structuredClone(decision); });
       const created = await store.createJob({
+        ...(turn.botInquiry?{botInquiry:turn.botInquiry}:{}),
         projectId, projectName: projects.projects[projectId].displayName ?? projectId,
         ...(turn.setupSourceJobId?{context:turn.investigationContext??[],missionId:turn.resumeMissionId}:{}),
         chatId: turn.chatId, senderId: turn.senderId, originProfile: turn.profile,

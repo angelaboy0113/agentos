@@ -1,3 +1,4 @@
+import {applicationActor} from '../shared/app-inquiry-scope.js';
 import {stateView} from '../shared/state-view.js';
 import {receptionKey,receptionScope,topicQuestion,prdTopic,receptionIdentity,publicOwnerStatus,validateOwnerStatus,captureRecoveryEvent,recoveryDiagnosis,receptionSensitive} from '../shared/reception-policy.js';
 import {isAdministrator} from './authorization.js';
@@ -98,7 +99,7 @@ export class ReceptionService{
   try{const r=await this.context.feishu.reply(notice.replyTo,notice.text,{profile:e.profile,replyInThread:true,idempotencyKey:notice.idempotencyKey}),id=messageIdOf(r);if(!id)throw Error('No receipt');await this.patchInbox(e.key,{status:'sent',notice:{...notice,messageId:id,deliveredAt:iso(this.now())}});}catch(error){if(/(?:\b230011\b|message was withdrawn)/i.test(String(error?.message??'')))await this.patchInbox(e.key,{status:'cancelled',cancelReason:'reply_target_withdrawn',error:'原回复目标已撤回，停止接待重试'});else await this.patchInbox(e.key,{retryAt:this.now()+15000,error:'接待投递失败，仅重试同一消息'});}
  }
  async recoveryNotice(e,diagnosis,resumed){
-  const state=await this.view(),job=state.jobs.find(j=>j.id===e.jobId);if(!job||!this.valid(state,e)||state.questions[e.questionId]?.prd)return;
+  const state=await this.view(),job=state.jobs.find(j=>j.id===e.jobId);if(!job||applicationActor(job)||!this.valid(state,e)||state.questions[e.questionId]?.prd)return;
   const key=receptionKey(['recovery',e.profile,e.questionId,e.failureGeneration??e.generation,diagnosis.kind]);
   if(state.receptionInbox?.[key])return;
   const text=this.text('recovery',key)+'\n'+diagnosis.message+(resumed?'\n已接回原任务继续执行。':diagnosis.action==='maintenance_required'?'\n这次已登记为待维护复核，尚未声称修复完成。':'');

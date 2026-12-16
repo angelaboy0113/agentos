@@ -16,6 +16,7 @@ required.unshift('src/control-plane/group-relay.js','src/control-plane/relay-pol
  'test/relay-evidence.test.js','test/relay-service.test.js');
 required.unshift('src/shared/report-lineage.js','test/report-lineage.test.js');
 required.unshift('src/shared/report-csv-stream.js','src/control-plane/report-cloud-delivery.js','test/report-csv-stream.test.js','test/report-cloud-delivery.test.js');
+required.unshift('src/control-plane/bot-inquiries.js','src/shared/app-inquiry-scope.js','config/bot-inquiries.example.json','docs/bot-inquiries.md','test/bot-inquiries.test.js');
 required.unshift('src/control-plane/bot-read-pilot.js','test/bot-read-pilot.test.js','config/bot-read-pilot.example.json','docs/bot-read-pilot.md');
 required.unshift('src/control-plane/checkin.js','test/checkin.test.js','docs/daily-checkin.md');
 required.unshift('test/website-policy.test.js','test/website-read-time-flow.test.js');

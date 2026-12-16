@@ -1013,6 +1013,7 @@ export function createJobRecord(state, input) {
     replyToMessageId: input.replyToMessageId ?? input.sourceMessageId ?? null,
     originMessageId: input.originMessageId ?? input.replyToMessageId ?? input.sourceMessageId ?? null,
     senderId: input.senderId ?? null,
+    ...(input.botInquiry?{botInquiry:structuredClone(input.botInquiry)}:{}),
     agentRole: input.agentRole ?? input.stage ?? null,
     agentProfile: input.agentProfile ?? null,
     requestedAgentRole: input.requestedAgentRole ?? input.agentRole ?? input.stage ?? null,

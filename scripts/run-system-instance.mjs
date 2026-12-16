@@ -45,6 +45,15 @@ const projects = await loadProjects(path.join(configDir, 'projects.local.json'))
 const { agents } = await loadAgents(path.join(configDir, 'agents.local.json'));
 if (!Object.keys(agents).length) throw new Error('没有已发布并完成接入的系统助手，拒绝启动');
 const pending = [];
+if(mode==='--check'&&await access(path.join(runtime,'bot-inquiries.local.json')).then(()=>true,e=>e.code!=='ENOENT')){
+  try{
+    const {readBotInquiries}=await import('../src/control-plane/bot-inquiries.js');
+    const {loadConversationSettings}=await import('../src/control-plane/conversation-settings.js');
+    const options=await loadConversationSettings(path.join(configDir,'conversation.local.json'));
+    const routes=await readBotInquiries(runtime,{projects,agents:{agents},watch:options.editedMentions});
+    if(routes.size&&!options.questionCards)pending.push('机器人提问需要启用问题卡片');
+  }catch{pending.push('机器人提问的群、身份、只读范围或消息补查配置未通过核对');}
+}
 if(mode==='--check'&&await access(path.join(runtime,'group-relay.local.json')).then(()=>true,e=>e.code!=='ENOENT')){
   try{
     const {readRelayConfig}=await import('../src/control-plane/relay-service.js');

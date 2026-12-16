@@ -1,3 +1,4 @@
+import {applicationActor} from './app-inquiry-scope.js';
 // Fixed tool arguments are checked before touching the page. Never accept model JS or selectors.
 export class BrowserInputError extends Error {
  constructor(code,message){super(message);this.name='BrowserInputError';this.code=code;this.statusCode=400;}
@@ -34,6 +35,6 @@ export function websitePageRoute(value){
  return {mode:hashRoute?'hash':'history',queryKeys:keys(u.searchParams),hashQueryKeys:route?keys(route.searchParams):[],queryValuesRedacted:true,note:'仅显示参数名称；url字段已脱敏，不能据此认定参数丢失。'};
 }
 
-export const screenshotRequested=job=>{const text=String(job.originalQuestion??job.instruction??'');return /截图|screenshot/i.test(text)&&!/(?:不要|无需|不需要|禁止|不能|不允许|不必).{0,8}截图|(?:no|without|don.t).{0,12}screenshots?/i.test(text);};
+export const screenshotRequested=job=>{if(applicationActor(job))return false;const text=String(job.originalQuestion??job.instruction??'');return /截图|screenshot/i.test(text)&&!/(?:不要|无需|不需要|禁止|不能|不允许|不必).{0,8}截图|(?:no|without|don.t).{0,12}screenshots?/i.test(text);};
 
 export const screenshotAvailable = job => !!job.prd?.auto || screenshotRequested(job);

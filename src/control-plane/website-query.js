@@ -1,3 +1,4 @@
+import {applicationActor} from '../shared/app-inquiry-scope.js';
 import {assertWebsiteAllowed,websiteExcluded} from '../shared/website-exclusions.js';
 import {failureDetails} from '../shared/failure-diagnostic.js';
 import {cloudSheetTarget,readCloudSheet} from '../shared/feishu-cloud-sheet.js';
@@ -38,6 +39,7 @@ export function prepareWebsiteQuery(context,job,request){
   const baseUrl=application?websiteUrl(application.entry.baseUrl):known?websiteUrl(known[1].baseUrl):requestedUrl,environmentId=application?.environmentId??known?.[0]??websiteKey(job.projectId,request.tier,baseUrl);
   if(cfg.environments[environmentId] && websiteUrl(cfg.environments[environmentId].baseUrl)!==baseUrl)throw new Error('网页入口登记冲突，未复用其他页面');
   if(!cfg.environments[environmentId]){
+   if(applicationActor(job))throw new Error('应用提问仅可在已登记的成员只读网页排查，不能新增网页入口');
    const owners=context.projects.ownerOpenIdsByProfile??{};
    if(!(owners[job.originProfile]??[]).length)throw new Error('本项目没有配置管理员身份');
    cfg.environments[environmentId]={projectId:job.projectId,tier:request.tier,kind:'website',baseUrl,credentialRef:environmentId,ownerOpenIdsByProfile:owners,membersRead:request.tier==='uat',queries:{investigate:{mode:'investigate',reviewed:true,description:'按原问题查看业务网页、查询与日志；不执行修改、启动或停止',maxRows:20,timeoutMs:10000,parameters:[{name:'purpose',type:'string',maxLength:200}],browser:true}}};

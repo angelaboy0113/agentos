@@ -1,3 +1,4 @@
+import {applicationActor} from "../shared/app-inquiry-scope.js";
 // Trusted local configuration only. Display names and callback-provided identity claims are never authority.
 export function validateHumanIdentities(identities = {}) {
   if (!identities || typeof identities !== 'object' || Array.isArray(identities)) throw new Error('humanIdentities must be an object');
@@ -15,7 +16,7 @@ export function validateHumanIdentities(identities = {}) {
 }
 
 export function isAdministrator(projects, actor) {
-  if (!actor.senderId) return false;
+  if (!actor.senderId||applicationActor(actor)) return false;
   const scoped = projects.ownerOpenIdsByProfile?.[actor.profile];
   return (scoped ?? projects.ownerOpenIds ?? []).includes(actor.senderId);
 }
@@ -32,7 +33,7 @@ export function canContinueTask(projects, job, actor) {
 }
 
 export function isTaskCreator(projects, record, actor) {
-  if (!record?.senderId || !actor?.senderId) return false;
+  if (!record?.senderId || !actor?.senderId || applicationActor(record) || applicationActor(actor)) return false;
   const origin = record.originProfile ?? record.agentProfile ?? record.profile;
   if (origin === actor.profile) return record.senderId === actor.senderId;
   if (!origin || !actor.profile) return false;

@@ -1,3 +1,4 @@
+import {applicationActor} from "../shared/app-inquiry-scope.js";
 import { KnowledgeSource } from './knowledge-source.js';
 import { stateView } from '../shared/state-view.js';
 import { isSourceBackedOperationGuidance } from '../shared/investigation-review.js';
@@ -167,7 +168,7 @@ export class TeamKnowledgeService {
   capture(job){
     // Only completed results are ingestible. A queued pulse must not retain its
     // entire history or claim the id just as the final result arrives.
-    if(job?.status!=='completed')return;
+    if(job?.status!=='completed'||applicationActor(job))return;
     if(job?.visibility==='requester')return; // Private answers do not seed team knowledge.
     if(this.closed||this.inflight.has(job.id))return;
     this.inflight.add(job.id);

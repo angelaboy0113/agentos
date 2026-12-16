@@ -1,3 +1,4 @@
+import {applicationActor} from '../shared/app-inquiry-scope.js';
 import { feishuLocationFields } from './card-message-location.js';
 import {currentDesignReview} from '../shared/prd-design-review.js';
 import { needsPrdAnswer, prdDelivered, prdFormVersion } from '../shared/prd-workspace.js';
@@ -225,7 +226,7 @@ export function questionView(state, questionId, projects = {}) {
     }
   }
   if (!q.prd) mention=failureNotice(mention,{card,terminal,profile:q.profile,chatType:root.chatType,visibility:q.visibility,occurredAt:useJob?job.updatedAt:turn.completedAt??turn.aiCompletedAt??turn.createdAt},projects);
-  if (sequence?.phase==='pending') mention=null;
+  if (sequence?.phase==='pending'||applicationActor(q)) mention=null;
   if (mention && q.replyInThread) mention.replyInThread = true;
   const currentResult=useJob ? shown.result?.finalMessage ?? '' : shown.response ?? '';
   const priorJobs=state.jobs.filter(j=>j.questionId===q.id && j.id!== (useJob?job.id:null) && j.result?.finalMessage);

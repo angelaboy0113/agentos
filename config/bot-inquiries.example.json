@@ -1,0 +1,21 @@
+{
+  "enabled": false,
+  "routes": [
+    {
+      "chatId": "oc_examplegroup",
+      "tenantKey": "exampletenant",
+      "senderAppIds": [
+        "cli_samplebot",
+        "cli_anotherbot"
+      ],
+      "profiles": [
+        "your-sales-profile",
+        "your-finance-profile"
+      ],
+      "tiers": [
+        "uat"
+      ],
+      "acceptAfter": "2026-12-16T18:00:00+08:00"
+    }
+  ]
+}

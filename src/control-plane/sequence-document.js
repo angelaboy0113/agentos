@@ -1,3 +1,4 @@
+import {applicationActor} from "../shared/app-inquiry-scope.js";
 import { runLarkCli } from './lark-cli.js';
 import { createHash } from 'node:crypto';
 import { resolveProjectId } from '../shared/project-scope.js';
@@ -187,7 +188,7 @@ export class SequenceDocumentDelivery {
     const job = state.jobs.find(item => item.id===jobId);
     const q = state.questions?.[job?.questionId];
     const artifact=narrativeDocumentArtifact(job);
-    if (!q || q.withdrawnAt || q.closedAt || q.archivedAt || q.prd || job.prd || job.status!=='completed'
+    if (!q || applicationActor(job) || q.withdrawnAt || q.closedAt || q.archivedAt || q.prd || job.prd || job.status!=='completed'
       || job.taskIntent!=='analysis' || !job.result?.handoffGate?.passed
       || !(artifact || job.result.outcome==='ready'&&diagramDocumentRequested(currentUserQuestion(job)))
       || state.jobs.findLast(item=>item.questionId===q.id)?.id!==jobId
