@@ -58,7 +58,7 @@ function topologyOptions(c){if(c.replicaSet!==undefined&&(typeof c.replicaSet!==
 async function main(){
  let client,db,scope,queue=Promise.resolve();const cursors=new Map(),readline=require('node:readline'),rl=readline.createInterface({input:process.stdin,crlfDelay:Infinity});const send=x=>process.stdout.write(JSON.stringify(x)+'\n');
  async function page(token){const x=cursors.get(token);if(!x)fail('MONGO_CURSOR');const rows=[];for(let i=0;i<500&&await x.cursor.hasNext();i++){const row=await x.cursor.next();for(const item of x.args.aggregates??[])if(item.op==='sum'){if(Number(row[item.as+'__null_count']??0)>0)fail('MONGO_NULL_AMOUNT');if((row[item.as+'__types']??[]).some(t=>!['double','int','long','decimal'].includes(t)))fail('MONGO_AMOUNT_TYPE');}rows.push(normalize(row));}const complete=!await x.cursor.hasNext();if(complete){await x.cursor.close();cursors.delete(token);}return {rows,complete,nextCursor:complete?null:token};}
- rl.on('line',line=>{queue=queue.then(async()=>{let x;try{x=JSON.parse(line);if(!db){const c=x.connection;if(!c||!Array.isArray(c.collections)||!c.collections.length)fail('MONGO_CONNECTION_CONFIG');scope=c;client=new MongoClient('mongodb://'+c.host+':'+c.port,{auth:{username:c.username,password:c.password},authSource:c.authSource,tls:c.tls===true,connectTimeoutMS:c.timeoutMs,serverSelectionTimeoutMS:c.timeoutMs,socketTimeoutMS:c.timeoutMs,retryReads:false,retryWrites:false,...topologyOptions(c),promoteLongs:false});await client.connect();db=client.db(c.database);const info=await db.command({connectionStatus:1,showPrivileges:true});checkPrivileges(info,c.accountPolicy);send({id:x.id,ok:true,rows:{connected:true}});return;}
+ rl.on('line',line=>{queue=queue.then(async()=>{let x;try{x=JSON.parse(line);if(!db){const c=x.connection;if(!c||!Array.isArray(c.collections)||!c.collections.length)fail('MONGO_CONNECTION_CONFIG');scope=c;client=new MongoClient('mongodb://'+c.host+':'+c.port,{auth:{username:c.username,password:c.password},authSource:c.authSource,tls:c.tls===true,connectTimeoutMS:c.timeoutMs,serverSelectionTimeoutMS:c.timeoutMs,socketTimeoutMS:c.timeoutMs,retryReads:false,retryWrites:false,minPoolSize:0,maxPoolSize:1,maxConnecting:1,...topologyOptions(c),promoteLongs:false});await client.connect();db=client.db(c.database);const info=await db.command({connectionStatus:1,showPrivileges:true});checkPrivileges(info,c.accountPolicy);send({id:x.id,ok:true,rows:{connected:true}});return;}
  const a=x.args??{},timeout=x.timeout;if(!Number.isSafeInteger(timeout)||timeout<100)fail('MONGO_TIMEOUT');let result;
  if(x.op==='connection'){let hello;try{hello=await db.command({hello:1});}catch(error){if(error.code!==59)throw error;hello=await db.command({isMaster:1});}const policy=checkPrivileges(await db.command({connectionStatus:1,showPrivileges:true}),scope.accountPolicy);result={...policy,serverTime:normalize(hello.localTime),topology:{mode:scope.replicaSet?'replica-set':'direct',replicaSet:hello.setName??null,writablePrimary:hello.isWritablePrimary??hello.ismaster??null,secondary:hello.secondary??false,readPreference:'primary'},maxWireVersion:hello.maxWireVersion,transport:'ssh-remote-execution',readConcern:scope.readConcern??'local',sameTransactionSnapshot:false};}
  else if(x.op==='collections'){const list=await db.listCollections({},{nameOnly:true,authorizedCollections:true,maxTimeMS:timeout}).toArray();result={collections:list.map(x=>x.name).filter(n=>permitted(n,scope.collections)).sort(),complete:true};}
@@ -71,6 +71,14 @@ async function main(){
  else fail('MONGO_READONLY_OPERATION');}
  const reply={id:x.id,ok:true,rows:result};if(Buffer.byteLength(JSON.stringify(reply))>24000000)fail('REMOTE_PAGE_TOO_LARGE');send(reply);
  }catch(error){send({id:x?.id,ok:false,...diagnostics(error),errno:Number.isInteger(error.code)?error.code:undefined});}});});
- rl.on('close',()=>queue.finally(async()=>{for(const x of cursors.values())await x.cursor.close().catch(()=>{});await client?.close();}));process.on('SIGTERM',()=>{client?.close().finally(()=>process.exit(0));});
+ function stop(){
+   const force=setTimeout(()=>process.exit(0),1000);
+   queue.finally(async()=>{
+     for(const x of cursors.values())await x.cursor.close().catch(()=>{});
+     await client?.close().catch(()=>{});
+     clearTimeout(force);
+   });
+ }
+ rl.on('close',stop);process.on('SIGTERM',stop);
 }
 module.exports={topologyOptions,field,permitted,scalar,filters,scopedArgs,pipeline,normalize,validateArgs,checkPrivileges};if(require.main===module)main();

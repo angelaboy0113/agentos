@@ -19,5 +19,20 @@ rl.on('line',line=>{queue=queue.then(async()=>{
  const reply={id:x.id,ok:true,rows:result[0]};if(Buffer.byteLength(JSON.stringify(reply))>24000000)send({id:x.id,ok:false,code:'REMOTE_PAGE_TOO_LARGE'});else send(reply);
  }catch(e){send({id:x?.id,ok:false,code:/^[A-Z0-9_]+$/.test(e.code??'')?e.code:'REMOTE_MYSQL_ERROR',errno:e.errno,sqlState:e.sqlState});}
  });});
-rl.on('close',()=>{queue.finally(async()=>{if(conn){try{await conn.rollback();}catch{}conn.destroy();}});});
+// Normal completion already rolled back. On a lost parent, force-close
+// the data connection even if a request is still pending in the queue.
+rl.on('close',()=>{
+ const force=setTimeout(()=>{conn?.destroy();process.exit(0);},1000);
+ queue.finally(async()=>{
+   try {
+     if(!conn?.end)return;
+     const stream=conn.connection?.stream;
+     if(!stream || stream.destroyed)return;
+     const closed=new Promise(resolve=>stream.once('close',resolve));
+     await conn.end();
+     await closed;
+   } catch { /* Peer already gone. */ }
+   finally {clearTimeout(force);conn?.destroy();}
+ });
+});
 process.on('SIGTERM',()=>{conn?.destroy();process.exit(0);});

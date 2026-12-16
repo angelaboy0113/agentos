@@ -1,4 +1,5 @@
 import {sshMysqlConnection} from './ssh-mysql.js';
+import {DatabaseReadSession,openLocalMysql} from './database-read-session.js';
 import { accountGrantsStatement, accountMode } from '../shared/database-account-policy.js';
 import { safeExecutionError } from '../shared/failure-diagnostic.js';
 import { databaseEndpoints } from './config-endpoints.js';
@@ -30,21 +31,23 @@ export function checkAccountGrants(e, rows) {
   else if(!Array.isArray(rows) || !rows.length || rows.some(r=>!/^GRANT /i.test(String(Object.values(r)[0])))) throw new Error('无法核验业务账号权限信息');
 }
 export async function mysqlRead(e, q, parameters, cred, adapters = {}) {
-  const mysql = adapters.mysql ?? await import('mysql2/promise');
-  let connection, timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; connection?.destroy(); }, q.timeoutMs);
+  const session=new DatabaseReadSession(e,adapters);
+  let timer;
   try {
-    connection = e.transport ? await sshMysqlConnection(e,q,cred,adapters) : await mysql.createConnection({ host: e.host, port: e.port, database: e.database, user: cred.username, password: cred.password,
+    const connection=await session.open(signal=>{
+      timer=setTimeout(()=>session.stop.abort(Object.assign(new Error('timeout'),{code:'ETIMEDOUT'})),q.timeoutMs);
+      return e.transport ? sshMysqlConnection(e,q,cred,{...adapters,signal}) : openLocalMysql({ host: e.host, port: e.port, database: e.database, user: cred.username, password: cred.password,
       connectTimeout: q.timeoutMs, multipleStatements: false, enableCleartextPlugin: false,
       supportBigNumbers: true, bigNumberStrings: true,
-      ...(e.tls ? { ssl: { rejectUnauthorized: true } } : {}) });
-    if (timedOut) throw new Error('timeout');
+      ...(e.tls ? { ssl: { rejectUnauthorized: true } } : {}) },signal,adapters.mysql);
+    });
     const [grants] = await connection.query(accountGrantsStatement(e)); checkAccountGrants(e, grants);
     await connection.query(`SET SESSION MAX_EXECUTION_TIME=${q.timeoutMs}`);
     await connection.query('START TRANSACTION READ ONLY');
     const [rows] = await connection.execute({ sql: `SELECT * FROM (${q.sql}) AS agentos_read_scope LIMIT ${q.maxRows + 1}`, timeout: q.timeoutMs }, parameters);
+    session.signal.throwIfAborted();
     return { truncated: rows.length > q.maxRows, rows: rows.slice(0, q.maxRows).map((row) => Object.fromEntries(q.outputColumns.map((key) => [key, clean(row[key], [cred.password, cred.username])])) ) };
-  } finally { clearTimeout(timer); if (connection) { try { await connection.rollback(); } finally { connection.destroy(); } } }
+  } finally { clearTimeout(timer); await session.close(); }
 }
 export async function boundedFetch(url, options, maxBytes = 1024 * 1024) {
   const response = await fetch(url, { ...options, redirect: 'error' });
@@ -75,7 +78,11 @@ export async function readEnvironment(plan, adapters = {}) {
   try {
     const cred = await (adapters.credential ?? credential)(e.credentialRef);
     if (typeof cred.username !== 'string' || typeof cred.password !== 'string') throw new Error('credential');
-    const result = await (e.kind === 'mysql' ? mysqlRead : nacosRead)(e, q, ...(e.kind === 'mysql' ? [plan.parameters, cred, adapters] : [cred, adapters]));
+    const result = e.kind==='mysql' ? await mysqlRead(e,q,plan.parameters,cred,{...adapters,authorize:async()=>{
+      await adapters.authorizeTaskScope?.();
+      verifyApprovedPlan(adapters.config??await loadEnvironments(),plan);
+      await adapters.authorize?.();
+    }}) : await nacosRead(e,q,cred,adapters);
     while (Buffer.byteLength(JSON.stringify(result.rows)) > 24000) { result.rows.pop(); result.truncated = true; }
     return { ...result, evidence: { environmentId: plan.environmentId, queryId: plan.queryId, scopeHash: plan.scopeHash,
       readAt: new Date().toISOString(), rowCount: result.rows.length, resultHash: fingerprint(result.rows) } };

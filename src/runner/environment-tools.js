@@ -1,3 +1,4 @@
+import {DatabaseReadSession,openLocalMysql} from './database-read-session.js';
 import {mysqlJsonText} from '../shared/mysql-json-text.js';
 import {reportFile} from '../shared/report-files.js';
 import {nativeInputDataset} from '../shared/feishu-cloud-sheet.js';
@@ -307,19 +308,26 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
   if(e.kind==='cnb')return createCnbTools(e,q,cred,adapters);
   if(e.kind==='tct')return createTctTools(e,q,cred,adapters);
   if(e.kind==='tsf'){const tools=await createTsfTools(e,q,cred,adapters);return {...tools,async run(tool,args){try{return await tools.run(tool,args);}catch(error){if(['REPORT_INPUT','TSF_LOG_QUERY'].includes(error.code))throw new QueryInputError(error.code,error.message);throw error;}}};}
-  const secrets = [cred.username, cred.password]; let conn, token, active = true;
+  const secrets = [cred.username, cred.password]; let token, active = true;
+  const session=new DatabaseReadSession(e,adapters);
   const configs = new Map(), tables = new Map(), columnTypes = new Map(), tableEngines=new Map(), primaryKeys=new Map(), valueSets = new Map();
   const datasets=new ReportDatasets({deploymentScope:{projectId:adapters.reportJob?.projectId,environment:adapters.reportJob?.sourceEnvironment??e.tier},reuseQueries:true,dataBudgetBytes:q.exportDataBudgetBytes??Number.MAX_SAFE_INTEGER,snapshotWindowMs:q.exportSnapshotWindowMs??null,originalQuestion:adapters.originalQuestion,datasetScopes:adapters.datasetScopes,scope:createHash('sha256').update(JSON.stringify(e)).digest('hex'),secrets,maxRows:q.exportMaxRows,previewRows:q.maxRows,directory:adapters.exportDirectory,authorize:adapters.authorize,active:()=>active,onProgress:adapters.onProgress});
   // The controller persists exportFiles after this tool phase returns. Keep a
   // phase-local view as well so a freshly finalized file can be inspected in
   // the very next tool call without weakening the cross-job file boundary.
   const reportRegistry=phaseReportRegistry(adapters.reportJob),reportView=reportRegistry.view,registerReport=result=>reportRegistry.register(result);
-  const mongo=e.kind==='mongodb'?createMongoBackend(e,q,cred,{...adapters,datasets,valueSets}):null;
+  const mongo=e.kind==='mongodb'?createMongoBackend(e,q,cred,{...adapters,datasets,valueSets,session}):null;
   const request = adapters.fetch ?? boundedFetch;
   const readCache = new Map(); let readCacheBytes = 0;
   // Only one live MySQL readonly transaction. Never import results from another task or snapshot.
-  async function read(connection, statement, parameters) {
+  async function read(inRefresh,statement,parameters) {
     checkPreparedBindings(parameters.length);
+    const connection=await mysql();
+    if(session.production && !inRefresh){
+      const value=await connection.execute(statement,parameters);
+      await session.finish();
+      return value;
+    }
     const key=JSON.stringify([statement.sql,parameters]);
     if(readCache.has(key))return structuredClone(readCache.get(key));
     const value=await connection.execute(statement,parameters);
@@ -340,17 +348,17 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
     return request(url, options);
   }
   async function mysql() {
-    if (!conn) {
-      const driver = adapters.mysql ?? await import('mysql2/promise');
-      conn = e.transport ? await sshMysqlConnection(e,q,cred,adapters) : await driver.createConnection({ host: e.host, port: e.port, database: e.database, user: cred.username, password: cred.password, connectTimeout: q.timeoutMs, multipleStatements: false, enableCleartextPlugin: false,
+    if (!session.client) {
+      const conn=await session.open(signal=>e.transport ? sshMysqlConnection(e,q,cred,{...adapters,signal}) : openLocalMysql({ host: e.host, port: e.port, database: e.database, user: cred.username, password: cred.password, connectTimeout: q.timeoutMs, multipleStatements: false, enableCleartextPlugin: false,
         // Business IDs frequently exceed Number.MAX_SAFE_INTEGER. Keep BIGINT/DECIMAL values lossless so a value returned by one read can be used by the next read unchanged.
         supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, jsonStrings:true,
-        ...(e.tls ? { ssl: { rejectUnauthorized: true } } : {}) });
-      if (!active) { conn.destroy(); conn = null; throw new Error('连接已超时'); }
+        ...(e.tls ? { ssl: { rejectUnauthorized: true } } : {}) },signal,adapters.mysql));
+      if (!active) { await session.finish(true); throw new Error('连接已超时'); }
+      if(session.production){datasets.newSnapshot();readCache.clear();readCacheBytes=0;}
       try { const [g] = await conn.query({sql:accountGrantsStatement(e),timeout:q.timeoutMs}); checkAccountGrants(e, g); await conn.query({sql:`SET SESSION MAX_EXECUTION_TIME=${q.timeoutMs}`,timeout:q.timeoutMs}); await conn.query({sql:'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',timeout:q.timeoutMs}); await conn.query({sql:'START TRANSACTION READ ONLY',timeout:q.timeoutMs}); }
-      catch (error) { conn.destroy(); conn = null; throw error; }
+      catch (error) { await session.finish(true); throw error; }
     }
-    return conn;
+    return session.client;
   }
   const spec = e.kind === 'nacos' ? [
     { tool: 'connection', args: {}, description: '测试固定 Nacos 入口的 HTTP 登录，凭据留在本机' },
@@ -406,7 +414,27 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
    description:'复用同问题已交付的核验CSV或数据XLSX，保持原格式，选列、改表头、精确筛选和文本排序。CSV可在指定列用可选format把带Z/明确偏移的ISO时间戳转换到指定时区；空值保留，时区不明或非法日期报错。普通列省略format。多数据页XLSX用sheetNames选择数据页，说明页不是记录；保留选中工作表的原始标量值和真空。公式、合并或日期单元格需可核验的值表。可省略columns保留原列；annotations只追加用户原文指定的新固定文字。无查询或最新取数，无业务数值改写，逐格核验并保存可重放来源；之后inspect_report审阅新文件，再按正常交付流程发送。'+enumColumnHelp+' 只改展示时 columns 需按原顺序列全所有 {from,label}，仅目标列带 format。changed=false 时不能视为转换成功，未明确要求更名时不登记等值副本。'
   });
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.reportJob&&adapters.dataDir)spec.push({tool:'append_report_columns',args:{attachmentId:'已交付原CSV输入ID，或本任务finalize_report返回的fileId',datasetRef:'本任务完整补查数据集',leftKey:'原CSV实际关联表头',rightKey:'补查数据集实际唯一键',columns:[{column:'补查字段',label:'追加表头',format:{kind:'month_compact或day_compact',inputType:'civil_datetime或civil_day或month'}}],missing:'error或empty，未匹配',nulls:'error或empty，真实空值',outside:'error或exclude，来源范围外',requirement:'用户补列要求'},description:'来源可为已交付CSV附件，或当前任务刚经finalize_report核验登记的fileId；后者不必先投递给用户，也不必重查原数据。保留原CSV所有列、原行序及重复行，按明确键左关联完整补充数据，追加字段并独立生成核验文件；原件不变，不刷新旧列。先import_task_input只导入所需关联键，collect_dataset_values完整in_set，再仅补查缺少字段，已有完整补查数据直接复用。format可省略保留原字符串；month_compact输出yyyyMM，day_compact输出yyyyMMdd且不允许只有月份时补造日期；明确输入为month、civil_day或无时区civil_datetime，非法日期和时间戳歧义报错。未匹配、真null与范围外分别显式处理；右键重复报错、不静默取第一条、不丢原行、不补假零。新增数值/金额列走既有独立计算核验。生成后仍须按原用户要求审阅并由outbox送达，不把复制旧文件当作新增字段已完成。'});
-  const run = async (tool, args = {}) => {
+  const reload=async(recipe,source={})=>{
+    if(source.scope && source.scope!==datasets.scope){
+      if(!adapters.reloadDataset)throw new ReportInputError('跨来源刷新需要当前授权路由，不能在错误数据库重放');
+      if(session.production)await session.finish();
+      return adapters.reloadDataset(recipe,source,session.signal);
+    }
+    if(recipe.tool==='mongo_dataset'){
+      if(!mongo)throw new ReportInputError('Mongo来源必须由其授权入口刷新');
+      return mongo.reload(recipe.args);
+    }
+    if(!['group_dataset','linked_group_dataset'].includes(recipe.tool)||mongo)throw new ReportInputError('当前来源不能刷新该查询');
+    for(const table of [recipe.args.table,recipe.args.leftTable,recipe.args.rightTable,...inQueryTables(recipe.args)].filter(Boolean)){
+      let cursor;
+      do {
+        const page=await execute('schema',{table,...(cursor!==undefined?{cursor}:{})},true);
+        cursor=page.nextCursor;
+      } while(cursor!==null && cursor!==undefined);
+    }
+    return execute(recipe.tool,structuredClone(recipe.args),true);
+  };
+  const execute = async (tool, args = {}, inRefresh=false) => {
     if (!active) throw new Error('工具执行已结束');
     if (!spec.some(x => x.tool === tool) || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('不支持的工具或参数');
     if (tool.startsWith('browser_')) { if (!browser) throw new Error('当前范围未启用浏览器'); return browser.run(tool,args); }
@@ -506,8 +534,14 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
         if(tool==='inspect_dataset')return datasets.inspect(args);
         if(tool==='finalize_report')return registerReport(await datasets.finalize(args));
         if(tool==='refresh_report')return registerReport(await datasets.refresh(args,{
-         begin:async()=>{if(mongo){mongo.close();return;}const c=await mysql();await adapters.authorize?.();await c.rollback();readCache.clear();readCacheBytes=0;await c.query('START TRANSACTION READ ONLY');},
-         reload:async(recipe,source)=>{if(source.scope&&source.scope!==createHash('sha256').update(JSON.stringify(e)).digest('hex')){if(!adapters.reloadDataset)throw new ReportInputError('跨来源刷新需要当前授权路由，不能在错误数据库重放');return adapters.reloadDataset(recipe,source);}if(recipe.tool==='mongo_dataset'){if(!mongo)throw new ReportInputError('Mongo来源必须由其授权入口刷新');return mongo.reload(recipe.args);}for(const table of [recipe.args.table,recipe.args.leftTable,recipe.args.rightTable,...inQueryTables(recipe.args)].filter(Boolean)){let cursor;do{const page=await run('schema',{table,...(cursor!==undefined?{cursor}:{})});cursor=page.nextCursor;}while(cursor!==null&&cursor!==undefined);}return run(recipe.tool,structuredClone(recipe.args));}
+         begin:async()=>{
+           if(session.production)return;
+           if(mongo){await session.finish();return;}
+           const c=await mysql();await adapters.authorize?.();await c.rollback();
+           readCache.clear();readCacheBytes=0;await c.query('START TRANSACTION READ ONLY');
+         },
+         finishSql:session.production&&!mongo?()=>session.finish():undefined,
+         reload
         }));
         if(mongo)return mongo.run(tool,args);
         if(tool==='indexes'){tableColumns(tables,args.table,q);const c=await mysql();const [rows]=await c.execute({sql:'SHOW INDEX FROM `'+args.table+'`',timeout:q.timeoutMs},[]);return {rows,stage:'只读索引元数据；用于选择查询条件，不证明业务结果'};}
@@ -519,19 +553,18 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
           checkPreparedBindings(statement.params.length);
           const c=await mysql();const [rows]=await c.execute({sql:'EXPLAIN '+statement.sql,timeout:q.timeoutMs},statement.params);return {rows,stage:'只读执行计划；不是业务数据，不执行ANALYZE或模型SQL'};
         }
-        const c = await mysql();
-        if(tool==='group_dataset'||tool==='linked_group_dataset'){for(const name of [args.table,args.leftTable,args.rightTable,...inQueryTables(args)].filter(Boolean))if(tableEngines.get(name)!=='innodb')throw new QueryInputError('SNAPSHOT_REQUIRED','完整分页要求已读取schema且所有参与表使用InnoDB；未知或非事务引擎不能声称一致快照。');const statement=groupedDatasetStatement(args,tables,columnTypes,q,valueSets,primaryKeys);return datasets.collect({...statement,recipe:{tool,args:structuredClone(args)}},(s,p)=>{checkPreparedBindings(p.length);return c.execute({...s,timeout:q.timeoutMs},p);});}
-        if (tool === 'connection') return { stage: '数据库连接、账号策略和只读事务已验证' };
+        if(tool==='group_dataset'||tool==='linked_group_dataset'){for(const name of [args.table,args.leftTable,args.rightTable,...inQueryTables(args)].filter(Boolean))if(tableEngines.get(name)!=='innodb')throw new QueryInputError('SNAPSHOT_REQUIRED','完整分页要求已读取schema且所有参与表使用InnoDB；未知或非事务引擎不能声称一致快照。');const statement=groupedDatasetStatement(args,tables,columnTypes,q,valueSets,primaryKeys);const c=await mysql();return datasets.collect({...statement,recipe:{tool,args:structuredClone(args)}},(s,p)=>{checkPreparedBindings(p.length);return c.execute({...s,timeout:q.timeoutMs},p);},session.production&&!inRefresh?()=>session.finish():undefined);}
+        if (tool === 'connection') {await mysql();return { stage: '数据库连接、账号策略和只读事务已验证' };}
         if(tool==='database_clock'){
           if(Object.keys(args).length)throw new QueryInputError('QUERY_INPUT','database_clock不接受参数或SQL');
-          const [rows]=await c.execute({sql:"SELECT DATABASE() AS database_name, DATE_FORMAT(CURRENT_TIMESTAMP(6), '%Y-%m-%d %H:%i:%s.%f') AS database_time, DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%d %H:%i:%s.%f') AS `utc_time`, TIMESTAMPDIFF(MINUTE, UTC_TIMESTAMP(), CURRENT_TIMESTAMP()) AS utc_offset_minutes, @@session.time_zone AS session_time_zone, @@system_time_zone AS system_time_zone",timeout:q.timeoutMs},[]);
+          const [rows]=await (await mysql()).execute({sql:"SELECT DATABASE() AS database_name, DATE_FORMAT(CURRENT_TIMESTAMP(6), '%Y-%m-%d %H:%i:%s.%f') AS database_time, DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%d %H:%i:%s.%f') AS `utc_time`, TIMESTAMPDIFF(MINUTE, UTC_TIMESTAMP(), CURRENT_TIMESTAMP()) AS utc_offset_minutes, @@session.time_zone AS session_time_zone, @@system_time_zone AS system_time_zone",timeout:q.timeoutMs},[]);
           const columns=['database_name','database_time','utc_time','utc_offset_minutes','session_time_zone','system_time_zone'];
           return {clock:Object.fromEntries(columns.map(k=>[k,bounded(rows[0]?.[k],secrets)])),observedAtUtc:new Date().toISOString(),stage:'已读取当前数据库会话时间与时区；业务字段时区仍按源码和字段类型核对'};
         }
         if (tool === 'tables') {
           const offset=args.cursor===undefined?0:Number(args.cursor);
           if(!Number.isInteger(offset)||offset<0||offset>100000)throw new Error('结构分页参数无效');
-          const [rows]=await read(c,{sql:`SELECT TABLE_NAME AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME LIMIT 101 OFFSET ${offset}`,timeout:q.timeoutMs},[e.database]);
+          const [rows]=await read(inRefresh,{sql:`SELECT TABLE_NAME AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME LIMIT 101 OFFSET ${offset}`,timeout:q.timeoutMs},[e.database]);
           return {tableNames:rows.slice(0,100).map(r=>r.table_name).filter(t=>ident(t)&&(q.tables.includes('*')||q.tables.includes(t))),truncated:rows.length>100,nextCursor:rows.length>100?offset+100:null};
         }
         if (tool === 'schema') {
@@ -545,7 +578,7 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
           const searchClause=args.search!==undefined?' AND (LOCATE(?,c.COLUMN_NAME)>0 OR LOCATE(?,c.COLUMN_COMMENT)>0 OR LOCATE(?,c.TABLE_NAME)>0 OR LOCATE(?,t.TABLE_COMMENT)>0)':'';
           const scopeClause=q.tables.includes('*')?'':` AND c.TABLE_NAME IN (${q.tables.map(()=>'?').join(',')})`;
           const columnClause = requestedColumns ? ` AND c.COLUMN_NAME IN (${requestedColumns.map(() => '?').join(', ')})` : '';
-          const [rows] = await read(c,{ sql: "SELECT c.TABLE_SCHEMA AS database_name,c.TABLE_NAME AS table_name,c.COLUMN_NAME AS column_name,c.DATA_TYPE AS data_type,c.COLUMN_TYPE AS column_type,c.IS_NULLABLE AS is_nullable,c.CHARACTER_MAXIMUM_LENGTH AS character_maximum_length,c.NUMERIC_PRECISION AS numeric_precision,c.NUMERIC_SCALE AS numeric_scale,c.COLUMN_COMMENT AS column_comment,t.TABLE_COMMENT AS table_comment,t.ENGINE AS engine,c.COLUMN_KEY AS column_key,(SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE k WHERE k.TABLE_SCHEMA=c.TABLE_SCHEMA AND k.TABLE_NAME=c.TABLE_NAME AND k.CONSTRAINT_NAME='PRIMARY') AS primary_key_count FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME WHERE c.TABLE_SCHEMA=? AND t.TABLE_TYPE='BASE TABLE' AND c.EXTRA NOT LIKE '%GENERATED%'" + (args.table ? " AND c.TABLE_NAME=?" : "") + columnClause + scopeClause + searchClause + ` ORDER BY c.TABLE_NAME,c.ORDINAL_POSITION LIMIT 101 OFFSET ${requestedColumns ? 0 : offset}`, timeout: q.timeoutMs }, [e.database, ...(args.table ? [args.table] : []), ...(requestedColumns ?? []),...(q.tables.includes('*')?[]:q.tables),...(args.search!==undefined?[args.search,args.search,args.search,args.search]:[])]);
+          const [rows] = await read(inRefresh,{ sql: "SELECT c.TABLE_SCHEMA AS database_name,c.TABLE_NAME AS table_name,c.COLUMN_NAME AS column_name,c.DATA_TYPE AS data_type,c.COLUMN_TYPE AS column_type,c.IS_NULLABLE AS is_nullable,c.CHARACTER_MAXIMUM_LENGTH AS character_maximum_length,c.NUMERIC_PRECISION AS numeric_precision,c.NUMERIC_SCALE AS numeric_scale,c.COLUMN_COMMENT AS column_comment,t.TABLE_COMMENT AS table_comment,t.ENGINE AS engine,c.COLUMN_KEY AS column_key,(SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE k WHERE k.TABLE_SCHEMA=c.TABLE_SCHEMA AND k.TABLE_NAME=c.TABLE_NAME AND k.CONSTRAINT_NAME='PRIMARY') AS primary_key_count FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME WHERE c.TABLE_SCHEMA=? AND t.TABLE_TYPE='BASE TABLE' AND c.EXTRA NOT LIKE '%GENERATED%'" + (args.table ? " AND c.TABLE_NAME=?" : "") + columnClause + scopeClause + searchClause + ` ORDER BY c.TABLE_NAME,c.ORDINAL_POSITION LIMIT 101 OFFSET ${requestedColumns ? 0 : offset}`, timeout: q.timeoutMs }, [e.database, ...(args.table ? [args.table] : []), ...(requestedColumns ?? []),...(q.tables.includes('*')?[]:q.tables),...(args.search!==undefined?[args.search,args.search,args.search,args.search]:[])]);
           const visible = new Map(),columnMetadata=[];
           for (const r of rows.slice(0,100)) if (ident(r.table_name) && ident(r.column_name) && !secretName.test(r.column_name) && (q.tables.includes('*') || q.tables.includes(r.table_name))) {
             const metadata={};for(const key of ['database_name','table_name','column_name','data_type','column_type','is_nullable','character_maximum_length','numeric_precision','numeric_scale','column_comment','table_comment'])if(r[key]!==undefined)metadata[key]=r[key]===null?null:cleanWebsiteText(bounded(r[key],secrets));columnMetadata.push(metadata);
@@ -561,29 +594,29 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
         }
         if (tool === 'count') {
           const statement = countStatement(args, tables, q,valueSets);
-          const [rows] = await read(c,{ sql: statement.sql, timeout: q.timeoutMs }, statement.params);
+          const [rows] = await read(inRefresh,{ sql: statement.sql, timeout: q.timeoutMs }, statement.params);
           return { table: args.table, rows: [{ total: String(rows[0].total), countMode: args.distinctColumns?.length ? 'distinct' : 'rows', distinctColumns: (args.distinctColumns ?? []).join(',') }], truncated: false };
         }
         if(tool==='group_count'){
           const statement=groupCountStatement(args,tables,q,valueSets);
-          const [rows]=await read(c,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
+          const [rows]=await read(inRefresh,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
           const result={table:args.table,rows:rows.slice(0,q.maxRows).map(row=>Object.fromEntries([...statement.groupColumns,'duplicate_count'].map(key=>[key,bounded(row[key],secrets)]))),truncated:rows.length>q.maxRows,groupColumns:statement.groupColumns};
           if(Buffer.byteLength(JSON.stringify(result))>12000)return {table:args.table,...await datasets.captureRows(result.rows,[...statement.groupColumns,'duplicate_count'],{complete:!result.truncated,queryDefinition:{sql:statement.sql,params:statement.params}}),truncated:result.truncated};
           return result;
         }
         if(tool==='collect_values'){
-          const statement=collectValuesStatement(args,tables,q,valueSets);const [rows]=await read(c,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
+          const statement=collectValuesStatement(args,tables,q,valueSets);const [rows]=await read(inRefresh,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
           const values=[...new Set(rows.flatMap(row=>statement.columns.map(column=>row[column])).filter(value=>value!==null&&value!==undefined&&['string','number','bigint'].includes(typeof value)).map(String))];
           const setRef=`set-${valueSets.size+1}`;valueSets.set(setRef,{values,truncated:false});
           return {table:args.table,setRef,valueCount:values.length,sample:values.slice(0,Math.min(q.maxRows,20)),truncated:false,stage:`已收集 ${values.length} 个去重值供本轮关联汇总`};
         }
         if(tool==='aggregate'||tool==='linked_aggregate'){
           const statement=tool==='aggregate'?aggregateStatement(args,tables,columnTypes,q,valueSets):linkedAggregateStatement(args,tables,columnTypes,q,valueSets);
-          const [rows]=await read(c,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
+          const [rows]=await read(inRefresh,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
           return {rows:rows.slice(0,1).map(row=>Object.fromEntries(statement.columns.map(key=>[key,bounded(row[key],secrets)]))),truncated:false,stage:tool==='aggregate'?'已完成单表汇总':'已完成受控关联汇总'};
         }
         const statement = selectStatement(args, tables, q,valueSets);
-        const [rows] = await read(c,{ sql: statement.sql, timeout: q.timeoutMs }, statement.params);
+        const [rows] = await read(inRefresh,{ sql: statement.sql, timeout: q.timeoutMs }, statement.params);
         const result={ table: args.table, rows: rows.slice(0,q.maxRows).map(r=>Object.fromEntries(statement.columns.map(k=>[k,bounded(r[k],secrets)]))),truncated:rows.length>q.maxRows };
         if(Buffer.byteLength(JSON.stringify(result))>12000)return {table:args.table,...await datasets.captureRows(result.rows,statement.columns,{complete:!result.truncated,queryDefinition:{sql:statement.sql,params:statement.params}}),truncated:result.truncated};
         return result;
@@ -594,5 +627,24 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
 
   };
   const visibleSpec=mongo?spec.filter((item,index)=>item.tool!=='linked_group_dataset'&&spec.findIndex(x=>x.tool===item.tool)===index):spec;
-  return { spec:visibleSpec, run, close: async ({ abort = false } = {}) => { active = false; mongo?.close(); token = null; readCache.clear(); datasets.clear(); await browser?.close(); if (conn) { try { if (!abort) await conn.rollback(); } catch { /* Readonly teardown: a disconnected session cannot rollback; destroy still releases it. */ } finally { conn.destroy(); conn = null; } } } };
+  // Serialize outer operations only. A nested refresh shares the current
+  // source transaction and must never queue behind its own card.
+  let tail=Promise.resolve();
+  function perform(operation){
+    if(!session.production)return operation();
+    const current=tail.then(async()=>{
+      session.signal.throwIfAborted();
+      try {return await operation();}
+      finally {await session.finish();readCache.clear();readCacheBytes=0;}
+    });
+    tail=current.catch(()=>{});
+    return current;
+  }
+  return {spec:visibleSpec,run:(tool,args)=>perform(()=>execute(tool,args)),
+    reload:recipe=>perform(()=>reload(recipe)),
+    close:async({abort=false}={})=>{
+      active=false;token=null;readCache.clear();datasets.clear();
+      try {await session.close(abort);}
+      finally {await browser?.close();}
+    }};
 }

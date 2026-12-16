@@ -1,5 +1,7 @@
 # 环境工具排查规格与实现记录
 
+[生产连接验收](production-database-connections.md)覆盖固定查询、交互查询和跨库刷新。同一卡、同一地址、同一实例分别最多占用 1、2、4 个取数名额。分页读完、查询异常或取消均须释放。
+
 2026-09-15。兼容固定模板；新增明确 opt-in 的 `queries.<id>.mode=investigate`。实现与使用说明以 environment-access.md 为准。
 
 ## 问题与结果

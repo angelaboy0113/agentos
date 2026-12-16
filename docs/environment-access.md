@@ -1,5 +1,7 @@
 # 环境只读排查：Codex 选工具，AgentOS 检查权限
 
+生产 MySQL 与 MongoDB 使用[共享连接限制](production-database-connections.md)。等待额度后重新检查原有授权，保留直连和远端执行边界。
+
 私有环境目录中的 `excludedWebsiteHosts` 优先于网页登记和旧授权。命中时改查原环境中能独立核验授权的来源。见[排除网页来源和接续验证](website-exclusions.md)。
 
 1.52.0长任务与查询规则见[完整查询与大结果接续](long-query-continuity.md)：原范围自动复核续期、无整批查询截止、历史数据不按24小时失效、大结果保存续读；不改变只读权限及完整文件核验。

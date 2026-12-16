@@ -1,5 +1,7 @@
 # AgentOS 文件、数据与日志位置
 
+数据目录下的 `database-read-slots/` 用于[生产取数并发控制](production-database-connections.md)。服务运行期间不可清理该目录。旧绑定只含摘要，占用以本机文件锁为准。
+
 排除主机保存在私有环境配置。旧任务被安全接续时只保留原证据和排除事件，清除旧网页授权和浏览器检查点。不会删除原始报表或修改账号。见[排除网页来源和接续验证](website-exclusions.md)。
 
 [群答疑私聊试运行](group-relay.md)单独使用实例的 `runtime/group-relay.local.json`、`runtime/relay-lark/` 和 `数据目录/group-relay/preview.sqlite`。按北京时间跨日清理已完成的问题、成员和投递记录，未完成的工作保留到处理完毕。不要把该库复制到长期历史、对话记忆或发布包。飞书会话里的消息遵循飞书自己的留存规则。

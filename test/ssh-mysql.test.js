@@ -15,12 +15,12 @@ test('SSH transport accepts only remote execution and forbids configurable shell
 test('remote connection protocol keeps credentials out of argv/env and preserves exact decimal values without local fallback',async t=>{
  const dir=await mkdtemp(path.join(os.tmpdir(),'ssh-mysql-test-'));t.after(()=>rm(dir,{recursive:true,force:true}));const hosts=path.join(dir,'hosts');await writeFile(hosts,'pinned-host');
  let observed,requests=[],buffer=Buffer.alloc(0),packLength=null;
- const child=new EventEmitter();child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();child.kill=()=>{queueMicrotask(()=>child.emit('close',0));};
+ const child=new EventEmitter();child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();child.kill=()=>assert.fail('正常回收不需要终止进程');child.stdin.on('end',()=>{queueMicrotask(()=>child.emit('close',0));});
  child.stdin.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);if(packLength===null){const end=buffer.indexOf(10);if(end<0)return;packLength=Number(buffer.subarray(0,end));buffer=buffer.subarray(end+1);}if(packLength>0){if(buffer.length<packLength)return;buffer=buffer.subarray(packLength);packLength=0;}let end;while((end=buffer.indexOf(10))>=0){const r=JSON.parse(buffer.subarray(0,end));buffer=buffer.subarray(end+1);requests.push(r);queueMicrotask(()=>child.stdout.write(JSON.stringify({id:r.id,ok:true,rows:r.connection?undefined:[{amount:'12345678901234567890.01'}]})+'\n'));}});
  const c=await sshMysqlConnection({host:'db.example',port:3306,database:'business',transport:{...transport,knownHostsFile:hosts}},{timeoutMs:1000},{username:'business',password:'DB_SENTINEL'},{archive:async()=>Buffer.from('package'),credential:async()=>({username:'ubuntu',password:'SSH_SENTINEL'}),spawn:(cmd,args,options)=>{observed={cmd,args,options};return child;}});
  assert.equal((await c.execute({sql:'SELECT amount FROM business',timeout:1000},[]))[0][0].amount,'12345678901234567890.01');
  assert.doesNotMatch(JSON.stringify(observed),/DB_SENTINEL|SSH_SENTINEL/);assert.ok(observed.args.includes('ClearAllForwardings=yes'));assert.ok(observed.args.includes('StrictHostKeyChecking=yes'));assert.ok(observed.args.includes('/dev/null'));assert.ok(!observed.args.some(a=>/^-[LRD]$/.test(a)));
- assert.equal(requests[0].connection.password,'DB_SENTINEL');assert.equal(requests[1].method,'execute');await c.rollback();c.destroy();await assert.rejects(c.query('SELECT 1'),/结束/);
+ assert.equal(requests[0].connection.password,'DB_SENTINEL');assert.equal(requests[1].method,'execute');await c.rollback();await c.destroy();await c.destroy();await assert.rejects(c.query('SELECT 1'),/结束/);
 });
 test('remote worker rejects writes, stored procedures and SQL file access even when the database account has EXECUTE',async t=>{
  const dir=await mkdtemp(path.join(os.tmpdir(),'ssh-worker-'));t.after(()=>rm(dir,{recursive:true,force:true}));

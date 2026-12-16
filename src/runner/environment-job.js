@@ -46,7 +46,8 @@ export async function executeEnvironmentJob(job, config, emit, {planner} = {}) {
       return response.json();
     },readTaskInput:async id=>{if(!subjectJob.attachments?.some(x=>x.id===id))throw new Error('Foreign input');const response=await fetch(`${config.serverUrl}/api/v1/jobs/${encodeURIComponent(job.id)}/attachments/${encodeURIComponent(id)}`,{headers:{authorization:`Bearer ${config.runnerToken}`}});if(!response.ok)throw new Error('Task input read failed');return Buffer.from(await response.arrayBuffer());},authorizeTaskScope:plan.projectId!==job.projectId?authorizeTaskScope:null,capacityCheckpoint:job.modelCheckpoint?.stage==='environment'?job.modelCheckpoint:null,renewPlan,reportJob:subjectJob,dataDir:config.dataDir??path.dirname(config.worktreeRoot),exportDirectory:path.join(config.dataDir??path.dirname(config.worktreeRoot),'exports',job.id),investigationContext:{...reportInvestigationContext(subjectJob),requestingProjectId:job.projectId,subjectProjectId:plan.projectId,scopeNote:plan.projectId!==job.projectId?'关联系统独立只读取证：本轮表结构和口径以目标系统真实来源核验，不能把原系统源码或字段含义套用到此库。':''},sourceQueryContext:plan.projectId===job.projectId?sourceQueryContext:null,...(environment.kind==='website'?{tools:async()=>websiteTools(job,config,environment),checkpoint:job.browserCheckpoint}:{})};
     if(planner)adapters.planner=planner;
-    result=environment?.queries[plan.queryId]?.mode==='investigate'?await investigateEnvironment(plan,emit,adapters):await readEnvironment(plan);
+    adapters.onDatabaseWait=()=>emit({type:'progress',phase:'tool_activity',activity:{current:'正在等待生产库空闲连接，排队期间不占用数据库连接',total:1,completed:0,recent:[]}});
+    result=environment?.queries[plan.queryId]?.mode==='investigate'?await investigateEnvironment(plan,emit,adapters):await readEnvironment(plan,adapters);
   }
   catch (error) {
     const diagnostic = failureDiagnostic(error);

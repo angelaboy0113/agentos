@@ -62,6 +62,7 @@ const rules = [
  ['CODEX_TURN_FAILED', /Codex turn failed/, '模型分析与结果返回', '模型执行返回失败，但未提供可确认的更具体原因。', '维护者核对该轮模型接口记录，不把执行失败解释为业务故障。'],
  ['CODEX_RESULT_INVALID', /Codex result invalid|Missing valid outcome/, '模型结果解析', '模型返回内容未通过结果格式校验，未将其记为完整结论。', '保留已有证据，维护者检查结果协议与模型返回；无需据此缩小业务查询范围。'],
  ['LOCAL_FILE_UNAVAILABLE', /\bENOENT\b/, '本机文件或程序读取', '执行需要的本机文件或程序不存在，当前步骤未完成。', '维护者核对本机安装、配置与任务文件，保留现有成果。'],
+ ['DB_ADMISSION_UNAVAILABLE', /DB_ADMISSION_UNAVAILABLE/, '生产库连接保护', '本机生产库并发保护暂不可用，本次未建立新连接。', '检查本机数据目录可用空间、权限和 SQLite 支持，恢复后在原问题接续。无需重发账号密码。'],
  ['SSH_EXECUTION', /SSH_(?:EXECUTION|STDIN|PROTOCOL|RESPONSE)/, 'SSH远程数据库通道', '跳板机远程执行通道未能完成，未回退本机数据库连接或转发。', '维护者核对跳板机网络、固定主机密钥、钥匙串凭据及远端运行时；不要重复提供数据库密码或建立隧道。'],
  ['SSH_REMOTE_POLICY', /REMOTE_READONLY_SQL/, '远端只读SQL校验', '远端拒绝了非固定只读语句，未执行写入或存储过程。', '仅使用已提供的受控基础表查询与报表工具，不提交任意SQL。'],
   ['CODEX_RPC_TIMEOUT', /CODEX_RPC_TIMEOUT|Codex RPC timed out/, '本机Codex接口等待', '本机Codex接口返回超时，或未在显式请求等待期内返回；不能据此判断数据库或查询范围有问题。', '检查本机Codex进程与接口状态，保留原问题；无需缩小业务查询范围。'],

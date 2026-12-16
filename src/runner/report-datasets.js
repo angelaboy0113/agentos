@@ -31,7 +31,8 @@ export class ReportDatasets {
   const ref='dataset-'+randomUUID(),saved=await this.storage.save(ref,data,this.snapshotId);await this.check();this.remember(ref,{...data,snapshotId:saved.snapshotId,readAt:saved.readAt});this.sourceScopes.set(ref,this.scope);
   return {datasetRef:ref,kind:'input',columns:data.columns,rowCount:data.rows.length,readAt:saved.readAt,dataHash:saved.dataHash,complete:true,inputEvidence:data.inputEvidence,preview:preview(data.rows,this.previewRows),note:'原始用户输入，不是SQL查询、独立金额基准或同事务快照；没有自动表头、去重或补零。用collect_dataset_values完整生成in_set，再从当前已批准数据库取证。'};
  }
- async collect(statement,execute){
+ newSnapshot(){this.snapshotId=randomUUID();this.collected.clear();}
+ async collect(statement,execute,onCollected){
   await this.check();
   const queryHash=createHash('sha256').update(JSON.stringify([statement.sql,statement.params])).digest('hex');
   const signature=hash([queryHash,statement.columns,statement.numericColumns??[],statement.rowKey??null]);
@@ -76,6 +77,7 @@ export class ReportDatasets {
    if(keyset&&page.length)cursor=next;
    if(statement.batchSize&&page.length){const average=Buffer.byteLength(JSON.stringify(page))/page.length;batch=Math.max(1,Math.min(statement.cursor?5000:500,Math.floor(2000000/Math.max(1,average*1.5))));}
   }
+  await onCollected?.();
   await progress('collected');
   // A short final page proves completion; exactly-at-cap requires one look-ahead.
   const ref=`dataset-${randomUUID()}`,data={rows,columns:[...statement.columns,...(statement.rowKey?[statement.rowKey.column]:[])],complete,numericColumns:statement.numericColumns??[],...(statement.jsonColumns?.length?{columnEncoding:Object.fromEntries(statement.jsonColumns.map(c=>[c,'mysql-json-text-v1']))}:{}),queryHash,queryDefinition:{sql:statement.sql,params:statement.params.map(v=>this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),String(v)))}};
@@ -471,7 +473,7 @@ export class ReportDatasets {
   await this.check();if(this.storage)await this.storage.save(ref,data,snapshotId,readAt);await this.check();this.remember(ref,{...data,readAt,snapshotId});
   return {datasetRef:ref,dataHash:hash({rows,columns,numericColumns}),readAt,snapshotId,complete:true,rowCount:rows.length,columns,lookupChecks,preview:preview(rows,this.previewRows),stage:'主对象完整保留，维度字段已组合；未匹配和多时点不代表业务数据已验收'};
  }
- async refresh(args,{begin,reload}){
+ async refresh(args,{begin,reload,finishSql}){
   await this.check();if(!Array.isArray(args.checks)||typeof args.populationRef!=='string')throw new ReportInputError('refresh_report需要与finalize_report相同的范围、列定义及独立基准参数');
   const root=await this.restore(args.datasetRef);if(!root?.reportDraft)throw new ReportInputError('refresh_report需要已有草稿引用');
   const graph=new Map(),visiting=new Set();
@@ -494,9 +496,18 @@ export class ReportDatasets {
   };
   await visit(args.populationRef);for(const c of args.checks){if(!c||typeof c.referenceRef!=='string')throw new ReportInputError('checks缺少referenceRef');await visit(c.referenceRef);}await visit(args.datasetRef);
   // Finish the entire dependency check before touching the live connection.
-  await this.check();await begin();await this.check();this.snapshotId=randomUUID();this.collected.clear();
+  await this.check();await begin();await this.check();this.newSnapshot();
+  // Replayable SQL leaves have no dataset dependencies (in_set was rejected
+  // above). Read them in one transaction before switching source or doing
+  // local work. Keep the dependency order for every other node, e.g. cohorts.
+  const localSql=new Set();
+  if(finishSql)for(const [ref,d] of graph){
+    if(!d.reportDraft&&!d.derivation && ['group_dataset','linked_group_dataset'].includes(d.recipe?.tool)
+      && (this.sourceScopes.get(ref)??this.scope)===this.scope)localSql.add(ref);
+  }
+  const order=[...localSql,...[...graph.keys()].filter(ref=>!localSql.has(ref))];
   const mapped=new Map();let rawCount=0;
-  for(const [ref,d] of graph){await this.check();let output;
+  for(const ref of order){const d=graph.get(ref);await this.check();let output;
    if(d.reportDraft){output=await this.compose({sources:d.reportDraft.sources.map(x=>({...x,datasetRef:mapped.get(x.datasetRef)})),columns:d.reportDraft.columns,...(d.reportDraft.rowOrder?{rowOrder:d.reportDraft.rowOrder}:{}),...(ref===args.datasetRef?{population:{datasetRef:mapped.get(args.populationRef),keyColumn:args.populationKey}}:d.reportDraft.population?{population:{...d.reportDraft.population,datasetRef:mapped.get(d.reportDraft.population.datasetRef)}}:{})});}
    else if(['dataset_summary','dataset_transform','dimension_extension'].includes(d.derivation?.kind))output=await this[d.derivation.kind==='dataset_summary'?'summarize':d.derivation.kind==='dimension_extension'?'extendDimension':'transform']({...d.derivation.args,datasetRef:mapped.get(d.derivation.args.datasetRef)});
    else if(d.derivation?.kind==='dataset_relation')output=await this.relate({...d.derivation.args,datasetRef:mapped.get(d.derivation.args.datasetRef),joins:d.derivation.args.joins.map(j=>({...j,datasetRef:mapped.get(j.datasetRef)}))});
@@ -505,10 +516,11 @@ export class ReportDatasets {
    else if(d.derivation?.kind==='left_lookup')output=await this.enrich({...d.derivation,datasetRef:mapped.get(d.derivation.datasetRef),lookups:d.derivation.lookups.map(x=>({...x,datasetRef:mapped.get(x.datasetRef)}))});
    else {const recipe=structuredClone(d.recipe);if(recipe.tool==='mongo_dataset'&&recipe.args.cohort)recipe.args.cohort.datasetRef=mapped.get(recipe.args.cohort.datasetRef);output=await reload(recipe,{scope:this.sourceScopes.get(ref)??this.scope});rawCount++;if(!output?.complete)throw new ReportInputError('集中刷新返回不完整来源，不能定稿');}
    mapped.set(ref,output.datasetRef);
+   if(localSql.delete(ref)&&!localSql.size)await finishSql();
   }
   const refreshedDatasetRef=mapped.get(args.datasetRef);
   const final=await this.finalize({...args,datasetRef:refreshedDatasetRef,populationRef:mapped.get(args.populationRef),checks:args.checks.map(c=>({...c,referenceRef:mapped.get(c.referenceRef)}))});
-  return {...final,refreshedDatasetRef,refresh:{sourceCount:rawCount,mode:graph.size&&[...graph.values()].some(x=>x.recipe?.tool==='mongo_dataset')?'renewed_authorized_sources_with_read_times':'new_readonly_transaction',previousDatasetRef:args.datasetRef},stage:'已按各授权来源集中刷新、重算并通过程序核验；跨来源不是同一事务，仍需按原问题审阅'};
+  return {...final,refreshedDatasetRef,refresh:{sourceCount:rawCount,mode:[...graph].some(([ref,d])=>d.recipe && (d.recipe.tool==='mongo_dataset'||(this.sourceScopes.get(ref)??this.scope)!==this.scope))?'renewed_authorized_sources_with_read_times':'new_readonly_transaction',previousDatasetRef:args.datasetRef},stage:'已按各授权来源集中刷新、重算并通过程序核验；跨来源不是同一事务，仍需按原问题审阅'};
  }
  async finalize(args){
   const validation={};

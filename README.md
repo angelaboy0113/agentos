@@ -1,5 +1,7 @@
 # Angel AgentOS
 
+[生产数据库连接与释放](docs/production-database-connections.md)说明每张卡片、每个地址和整台机器的取数上限，以及如何检查空闲占用。
+
 指定一个群读取新增问题、合并相同诉求并只给操作者发私聊，见[群答疑私聊试运行](docs/group-relay.md)。默认关闭。
 
 版本化公共资源及扫码会话复用见[网页登录导航](docs/login-navigation.md)；提交身份快速核对与独立参考固定祖先补取见[源码分支对照](docs/source-reference.md)。
@@ -22,7 +24,7 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.166.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.167.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 无权使用的网站可由维护者[排除并改查其他已授权来源](docs/website-exclusions.md)。
 

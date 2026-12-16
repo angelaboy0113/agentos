@@ -1,3 +1,4 @@
+import {productionReadStatus} from '../shared/production-read-slots.js';
 import {reportScreenshotMode,saveReportFigure} from '../shared/report-figures.js';
 import {readFile} from 'node:fs/promises';
 import { BotReadPilot, validateBotReadPilot } from './bot-read-pilot.js';
@@ -367,6 +368,7 @@ async function route(context) {
       controlRequestProtocol: CONTROL_PROTOCOL, stateReadPolicy:'lazy-json-transaction-v2', stateProjectionPolicy:'detached-select-singleflight-v1',stateReads:store.readMetrics,memoryAdmission:context.memoryAdmission.check(),processMemory:{rssBytes:process.memoryUsage().rss,heapUsedBytes:process.memoryUsage().heapUsed,heapTotalBytes:process.memoryUsage().heapTotal,heapLimitBytes:getHeapStatistics().heap_size_limit,externalBytes:process.memoryUsage().external,arrayBuffersBytes:process.memoryUsage().arrayBuffers}, pendingControlRequests:context.controlReceipts.pending.size+(context.remoteLoginQr?.workers?.size??0), stateTransaction:store.lastTransaction??null,
       memoryPolicy: 'question-native-or-sender-extractive-v2', memoryStatus: context.conversations.memory.status,
       conversationTransport: 'app-server-stdio', conversationConcurrency: context.conversations.concurrency,
+      productionReads:await productionReadStatus(config.dataDir),
       messagePresentation: context.cards?.enabled ? 'live-cards-v1' : 'text', cardActions: 'v1-lease-fenced',
       cardMessageLocation: context.cards?.enabled ? 'feishu-collapsed-ids-v1' : 'disabled',
       analysisWorkflow: 'continuous-developer-tools-v2', analysisEngineForNewTasks:process.env.AGENTOS_ANALYSIS_ENGINE??'legacy', runnerConcurrency: context.runnerConcurrency, sourcePolicy: 'folder-evidence-v1', analysisSourcePolicy: 'origin-ff-before-analysis-v1', analysisSnapshotPolicy: 'isolated-environment-source-v1',
