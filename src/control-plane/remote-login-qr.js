@@ -1,3 +1,4 @@
+import {websiteExcluded} from '../shared/website-exclusions.js';
 import {createHash} from 'node:crypto';
 import {mkdir,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
@@ -21,6 +22,7 @@ export class RemoteLoginQr {
   const work=this.update(job,e,status,b).finally(()=>this.workers.delete(b.key));this.workers.set(b.key,work);return work;
  }
  async valid(job,e,b){
+  if(websiteExcluded(await this.load(),e,e.baseUrl,job.environmentAccess?.websiteTarget))return false;
   const current=await this.context.store.getJob(job.id);
   return current?.status==='awaiting_clarification'&&current.result?.browserLoginRequired===true&&current.environmentAccess?.scopeHash===job.environmentAccess?.scopeHash&&current.originProfile===b.profile&&current.projectId===e.projectId;
  }
@@ -77,7 +79,7 @@ export class RemoteLoginQr {
   if(!owner||event.sender_id!==owner)return null;
   const cfg=await this.load(),jobs=await stateView(this.context.store,s=>(s.jobs??[]).filter(j=>j.originProfile===profile&&j.status==='awaiting_clarification'&&j.result?.browserLoginRequired));
   const handled=new Set();
-  for(const job of jobs){const e=cfg.environments[job.environmentAccess?.environmentId],b=e&&this.binding(job,e);if(!b||handled.has(b.key))continue;handled.add(b.key);
+  for(const job of jobs){const e=cfg.environments[job.environmentAccess?.environmentId],b=e&&!websiteExcluded(cfg,e,e.baseUrl,job.environmentAccess?.websiteTarget)&&this.binding(job,e);if(!b||handled.has(b.key))continue;handled.add(b.key);
    const previous=this.workers.get(b.key)??Promise.resolve();
    const work=previous.then(async()=>{
     if(!await this.valid(job,e,b))return;

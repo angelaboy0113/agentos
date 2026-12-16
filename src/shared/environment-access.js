@@ -1,3 +1,4 @@
+import {assertWebsiteAllowed,excludedWebsiteHosts,websiteExcluded} from './website-exclusions.js';
 import {validateLoginNavigation} from './login-navigation.js';
 import {validateCnb} from './cnb-policy.js';
 import {validateTct} from './tct-policy.js';
@@ -23,6 +24,7 @@ export async function loadEnvironments(file = environmentFile()) {
   if (v.version !== 1 || !v.environments || typeof v.environments !== 'object' || Array.isArray(v.environments)) throw new Error('环境配置版本错误');
   if(v.executionPolicy?.mysqlQueryTimeoutMs!==undefined&&(!Number.isSafeInteger(v.executionPolicy.mysqlQueryTimeoutMs)||v.executionPolicy.mysqlQueryTimeoutMs<100))throw new Error('查询执行时限须为有效毫秒数');
   if(v.executionPolicy?.mongodbQueryTimeoutMs!==undefined&&(!Number.isSafeInteger(v.executionPolicy.mongodbQueryTimeoutMs)||v.executionPolicy.mongodbQueryTimeoutMs<100))throw new Error('MongoDB单次查询时限须为有效毫秒数');
+  excludedWebsiteHosts(v);
   validateWebsiteAliases(v);
   for (const [key, e] of Object.entries(v.environments)) {
     if (Object.keys(e).some((k) => !['projectId','tier','kind','credentialRef','ownerOpenIdsByProfile','membersRead','queries','host','port','database','tls','baseUrl','accountPolicy','businessAccountAuthorization','transport','applicationRoot','loginNavigation','loginPreferences','authSource','readConcern','replicaSet','tct','cnb','tsf','sharedReadBinding'].includes(k)) || !id(key) || !id(e.projectId) || !['uat', 'prd'].includes(e.tier) || !['mysql', 'mongodb', 'nacos', 'website','tct','cnb','tsf'].includes(e.kind)
@@ -63,6 +65,7 @@ export function catalog(config, projectId) {
   return Object.entries(config.environments).filter(([environmentId,e])=>{
     if(e.projectId!==projectId)return false;
     if(e.kind!=='website')return true;
+    if(websiteExcluded(config,e,e.baseUrl))return false;
     const application=websiteApplication(config,projectId,e.tier,e.baseUrl);
     return canonicalWebsite(config,projectId,e.tier,e.baseUrl)===websiteUrl(e.baseUrl)&&(!application||application.environmentId===environmentId);
   }).map(([environmentId, e]) => ({ environmentId, tier: e.tier, kind: e.kind,
@@ -102,6 +105,7 @@ export function planQuery(config, request, projectId, actor, now = Date.now()) {
   const original = config.environments[request?.environmentId];
   if(original?.projectId===projectId && original.kind==='website'){
     const url=canonicalWebsite(config,projectId,original.tier,original.baseUrl);
+    assertWebsiteAllowed(config,original,original.baseUrl,url,request.websiteTarget);
     const application=websiteApplication(config,projectId,original.tier,url);
     if(url!==websiteUrl(original.baseUrl)||application&&application.environmentId!==request.environmentId){
       const target=application?[application.environmentId,application.entry]:Object.entries(config.environments).find(([,e])=>e.projectId===projectId&&e.tier===original.tier&&e.kind==='website'&&websiteUrl(e.baseUrl)===url);
@@ -130,6 +134,7 @@ export function planQuery(config, request, projectId, actor, now = Date.now()) {
 export function verifyPlan(config, plan, now = Date.now()) {
   if (!Number.isFinite(Date.parse(plan.expiresAt)) || Date.parse(plan.expiresAt) <= now) throw new Error('查询授权已过期或配置已变更，请重新申请');
   const e = verifyPlanIntegrity(config, plan);
+  if(e.kind==='website')assertWebsiteAllowed(config,e,e.baseUrl,plan.websiteTarget);
   return e;
 }
 
@@ -148,6 +153,15 @@ function verifyApproval(e, plan) {
   const legacyPolicy = plan.approvedBy === 'policy:uat-read' && e.tier === 'uat' && e.membersRead && !plan.approvalRequired;
   if (!owner && !policy && !legacyPolicy) throw new Error('查询尚未批准或批准人不属于当前环境负责人');
   return e;
+}
+
+// Only permits discarding a previous login grant, never using or renewing it.
+export function canRetireExcludedPlan(config,plan){
+  if(plan?.kind!=='website')return false;
+  try{
+    const e=verifyApproval(verifyPlanIntegrity(config,plan),plan);
+    return e.kind==='website'&&e.tier===plan.tier&&websiteExcluded(config,e,e.baseUrl,plan.websiteTarget);
+  }catch{return false;}
 }
 
 export function verifyApprovedPlan(config, plan, now = Date.now()) {

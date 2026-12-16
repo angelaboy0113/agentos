@@ -1,3 +1,4 @@
+import {websiteExcluded} from '../shared/website-exclusions.js';
 import { stateView } from '../shared/state-view.js';
 import { credential } from '../runner/environment-connector.js';
 import { isEnvironmentOwner, loadEnvironments } from '../shared/environment-access.js';
@@ -111,6 +112,13 @@ export class WebsiteCredentialService {
     let candidates=jobs.map(job=>({job,environment:config.environments[job.environmentAccess.environmentId]}));
     const parsed = parseWebsiteCredentialMessage(stripCredentialMentions(event.content, event.mentions), { allowLoose: contextual && candidates.length === 1 });
     if (!parsed) return null;
+    // Resolve the reply first. Never retarget a secret to an unrelated waiting login.
+    const skipped=()=>reply('该网页来源已被排除，已跳过登录。未保存或提交这条信息。');
+    const usable=({job,environment})=>!websiteExcluded(config,environment,environment.baseUrl,job.environmentAccess.websiteTarget);
+    if(candidates.some(candidate=>!usable(candidate))){
+      if(!parsed.url||contextual)return skipped();
+      candidates=candidates.filter(usable);
+    }
     if (event.chat_type === 'group' && !contextual) return reply('账号密码只能直接回复对应的“等待网页登录”任务卡；这样 AgentOS 才能确定要登录哪个网站。');
     if (parsed.invalid) {
       const site = candidates.length === 1 ? `当前卡片需要登录：${candidates[0].environment.baseUrl}。` : '';
@@ -120,6 +128,7 @@ export class WebsiteCredentialService {
       let supplied;
       try { supplied = new URL(parsed.url); if (supplied.username || supplied.password || !['http:', 'https:'].includes(supplied.protocol)) throw new Error(); }
       catch { return reply('网址格式无效，请发送不含账号、密码和令牌的 http(s) 网站地址。'); }
+      if(websiteExcluded(config,null,supplied))return skipped();
       candidates = candidates.filter(({ environment }) => {
         const base = new URL(environment.baseUrl);
         return base.origin === supplied.origin && (supplied.pathname.startsWith(base.pathname) || base.pathname.startsWith(supplied.pathname));
@@ -147,6 +156,8 @@ export class WebsiteCredentialService {
   async autoLogin(job,environment){return Boolean((await this.recoverLogin(job,environment)).authenticated);}
 
   async recoverLogin(job, environment) {
+    if(websiteExcluded(await this.load(),environment,environment.baseUrl,job.environmentAccess?.websiteTarget))
+      return {authenticated:false,credentialState:'unavailable',loginState:'source_excluded'};
     if(typeof this.context.websiteBrowser.submitCredentials!=='function')return {authenticated:false,credentialState:'unsupported'};
     try{const status=await this.context.websiteBrowser.loginStatusFor?.(job,environment);if(status?.pageReady===true)return {authenticated:true,credentialState:'not_needed'};if(['loading','access_denied'].includes(status?.loginState))return {authenticated:false,credentialState:'not_checked',loginState:status.loginState};if(status?.loginRequired===true&&status.credentialFormVisible===false){if(environment.loginNavigation?.interactive===true)await this.context.websiteBrowser.beginInteractiveLogin?.(job,environment);return {authenticated:false,credentialState:'not_applicable',loginState:'interactive_login_required'};}}catch{return {authenticated:false,credentialState:'access_unavailable'};}
     let saved;

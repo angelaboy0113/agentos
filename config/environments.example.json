@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "excludedWebsiteHosts": [],
   "environments": {
     "prd_mysql": {
       "projectId": "your_project",

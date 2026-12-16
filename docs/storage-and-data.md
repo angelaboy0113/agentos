@@ -1,5 +1,7 @@
 # AgentOS 文件、数据与日志位置
 
+排除主机保存在私有环境配置。旧任务被安全接续时只保留原证据和排除事件，清除旧网页授权和浏览器检查点。不会删除原始报表或修改账号。见[排除网页来源和接续验证](website-exclusions.md)。
+
 [群答疑私聊试运行](group-relay.md)单独使用实例的 `runtime/group-relay.local.json`、`runtime/relay-lark/` 和 `数据目录/group-relay/preview.sqlite`。按北京时间跨日清理已完成的问题、成员和投递记录，未完成的工作保留到处理完毕。不要把该库复制到长期历史、对话记忆或发布包。飞书会话里的消息遵循飞书自己的留存规则。
 
 源码按实际提交复用、并发远端核对合并与空间核算边界见[源码准备效率](source-efficiency.md)。

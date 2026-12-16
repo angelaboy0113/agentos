@@ -1,3 +1,4 @@
+import {assertWebsiteAllowed,websiteExcluded} from '../shared/website-exclusions.js';
 import {failureDetails} from '../shared/failure-diagnostic.js';
 import {cloudSheetTarget,readCloudSheet} from '../shared/feishu-cloud-sheet.js';
 import{preserveAvailableEvidence}from '../shared/available-evidence.js';
@@ -20,8 +21,11 @@ export function prepareWebsiteQuery(context,job,request){
   if(issue)throw Object.assign(new Error('Invalid website purpose'),{queryDiagnostic:{code:'TEXT_PARAMETER',index:0,reason:issue,length:typeof purpose==='string'?purpose.length:null,maxLength:null}});
   assertSourceRuntimeTier(context.projects.projects?.[job.projectId],job.sourceEnvironment,request.tier);
   const cfg=await loadEnvironments();
+  // Apply a host exclusion even when the proposed path would fail a later navigation check.
+  if(typeof request.url==='string'&&URL.canParse(request.url))assertWebsiteAllowed(cfg,{projectId:job.projectId,tier:request.tier},request.url);
   const target=new URL(websiteNavigationTarget(request.url)),entry=new URL(target);entry.search='';entry.hash='';
   const requestedUrl=canonicalWebsite(cfg,job.projectId,request.tier,entry.href,{applicationRoot:false});
+  assertWebsiteAllowed(cfg,{projectId:job.projectId,tier:request.tier},requestedUrl);
   const corrected=new URL(requestedUrl);corrected.search=target.search;corrected.hash=target.hash;
   // A deep page in the same question stays in its already-used application entry.
   // Do not copy a grant or bootstrap endpoint list into a freshly registered page.
@@ -53,6 +57,13 @@ async function resumeWebsiteLogins(context){
  for(let job of jobs){
   try{
    const cfg=await loadEnvironments(),e=cfg.environments[job.environmentAccess.environmentId];if(!e)continue;
+   if(websiteExcluded(cfg,e,e.baseUrl,job.environmentAccess.websiteTarget)){
+    const resumed=await context.store.deferExcludedWebsite?.(job.id,job.environmentAccess.scopeHash);
+    if(resumed&&context.cards&&job.questionId){
+     const {publishQuestion}=await import('./questions.js');await publishQuestion(context,job.questionId);
+    }
+    continue;
+   }
    job=await renewWaitingWebsitePlan(context,job,cfg);
    const native=Boolean(cloudSheetTarget(job.environmentAccess.websiteTarget??e.baseUrl));
    if(native)await readCloudSheet(context.feishu,job,e,'connection');

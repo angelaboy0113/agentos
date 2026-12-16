@@ -1,3 +1,4 @@
+import {websiteExcluded} from '../shared/website-exclusions.js';
 import {assertTaskReadScope,loadIntegrationProjects} from '../shared/integration-peers.js';
 import {loadEnvironments,verifyApprovedPlan,planQuery} from '../shared/environment-access.js';
 import {assertSourceRuntimeTier} from '../shared/source-environments.js';
@@ -28,13 +29,15 @@ export async function authorizeWebsiteRequest(context,initial,waiting,request){
  const current=await context.store.getJob(initial.id);if(!current)return false;
  const active=current.environmentAccess, bound=initial.environmentAccess;
  if(bound&&(!active||active.environmentId!==bound.environmentId||active.configHash!==bound.configHash||active.queryId!==bound.queryId))return false;
+ const cfg=await loadEnvironments();
+ const url=typeof request?.url==='function'?request.url():request?.url;
+ if(websiteExcluded(cfg,active,cfg.environments[active?.environmentId]?.baseUrl,active?.websiteTarget,url))return false;
  if(current.status==='awaiting_clarification'&&current.result?.browserLoginRequired){
-  const cfg=await loadEnvironments();await renewWaitingWebsitePlan(context,current,cfg);
+  await renewWaitingWebsitePlan(context,current,cfg);
   // Network policy still restricts origin, auth/read endpoints, methods and mutation payloads.
   return true;
  }
  if(current.status!=='running'&&!(current.status==='queued'&&current.browserResumeClaim?.scopeHash===current.environmentAccess?.scopeHash))return false;
- const cfg=await loadEnvironments();
  await websiteScope(context,current,cfg);
  verifyApprovedPlan(cfg,active);return true;
 }

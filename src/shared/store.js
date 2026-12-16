@@ -1,3 +1,4 @@
+import {alternativeRead} from './website-exclusions.js';
 import {requiresTabularFile} from './count-answer.js';
 import {enforceDocumentOutput} from './document-artifacts.js';
 import {encodeState,decodeState,writeEncoding,sameEncoding} from './state-encoding.js';
@@ -11,7 +12,7 @@ import { connectionEndpoints } from './connection-endpoints.js';
 import {recordReportFiles,recordReportReview} from './report-acceptance.js';
 import {interruptedInvestigation} from './investigation-budget.js';
 import { continuousReviewDecision, reviewDecision } from './investigation-review.js';
-import { loadEnvironments, verifyApprovedPlan, verifyCompletedPlan, planQuery, fingerprint } from './environment-access.js';
+import { loadEnvironments, canRetireExcludedPlan, verifyApprovedPlan, verifyCompletedPlan, planQuery, fingerprint } from './environment-access.js';
 import {renewReadPlan} from './read-plan-renewal.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import { mkdir, readFile, rename, writeFile, stat } from 'node:fs/promises';
@@ -352,6 +353,42 @@ export class JsonStore {
     });
   }
 
+  // An explicit deployment exclusion is independent of the old login state.
+  // Return only to source analysis. This never creates or renews an access grant.
+  async deferExcludedWebsite(id, scopeHash) {
+    const config=await loadEnvironments();
+    return this.transact(state=>{
+      const job=requireJob(state,id),plan=job.environmentAccess;
+      const question=state.questions?.[job.questionId];
+      if(!scopeHash||job.status!=='awaiting_clarification'||!job.result?.browserLoginRequired||
+        job.taskIntent!=='analysis'||job.stage!=='developer'||!job.continuousInvestigation||
+        plan?.scopeHash!==scopeHash||plan.projectId!==job.projectId||
+        (job.questionId&&!question)||question?.withdrawnAt||question?.closedAt||question?.archivedAt||
+        (question?.projectId&&question.projectId!==job.projectId)||
+        (question?.senderId&&question.senderId!==job.senderId)||
+        (question?.chatId&&question.chatId!==job.chatId)||
+        (question?.profile&&question.profile!==(job.originProfile??job.agentProfile))||
+        (question&&state.jobs.findLast(item=>item.questionId===question.id)?.id!==id)||
+        (question&&state.cardMessages?.['question:'+question.id]?.error==='原消息已撤回，停止更新')||
+        (question&&(state.conversations??[]).some(turn=>turn.questionId===question.id&&
+          ['queued','thinking','decided','ready'].includes(turn.status)))||
+        job.events.some(event=>event.type==='cancel_requested')||
+        !canRetireExcludedPlan(config,plan))return false;
+      const at=new Date().toISOString();
+      job.context=compactContext([...(job.context??[]),{stage:job.stage,kind:'environment_unavailable',result:{
+        outcome:'partial',summary:'已跳过排除的网页来源，继续从其他已授权来源核查。',
+        finalMessage:alternativeRead,
+        unavailableSource:{environmentId:plan.environmentId,reason:'WEBSITE_SOURCE_EXCLUDED'},
+        availableEvidence:availableEnvironmentEvidence(job)}}]);
+      delete job.environmentAccess;delete job.browserCheckpoint;delete job.browserResumeClaim;
+      delete job.modelCheckpoint;delete job.modelRecovery;
+      job.status='queued';job.result=null;job.lease=null;job.updatedAt=at;
+      job.events.push({id:createId('EVT'),type:'website_source_excluded',at,environmentId:plan.environmentId});
+      if(question)question.generation++;
+      return true;
+    });
+  }
+
   async deferUnavailableWebsite(id, expected) {
     const config=await loadEnvironments();
     return this.transact(state=>{
@@ -490,8 +527,10 @@ export class JsonStore {
       const rejectionKey = fingerprint({ code: diagnostic.code ?? 'INVALID_QUERY', environmentQuery: sourceResult?.environmentQuery ?? null,
         websiteQuery: sourceResult?.websiteQuery ?? null });
       job.continuousRejectionKeys ??= [];
-      job.continuousRejectedCount=(job.continuousRejectedCount??0)+1;
-      const stalled = diagnostic.retry===false||job.continuousRejectedCount>=3||job.continuousRejectionKeys.includes(rejectionKey);
+      // A policy skip should not consume a correction for the next allowed source.
+      const excluded=diagnostic.code==='WEBSITE_SOURCE_EXCLUDED';
+      if(!excluded)job.continuousRejectedCount=(job.continuousRejectedCount??0)+1;
+      const stalled = diagnostic.retry===false||(!excluded&&job.continuousRejectedCount>=3)||job.continuousRejectionKeys.includes(rejectionKey);
       if (!stalled) job.continuousRejectionKeys.push(rejectionKey);
       const message = `${diagnostic.code === 'REPEATED_TARGET' ? '本次追加查询由 AgentOS 自动暂停' : '本次追加查询尚未执行'}：${diagnostic.reason} ${diagnostic.correction ?? ''}`.trim();
       const result = { ...structuredClone(sourceResult), outcome: stalled ? 'blocked' : 'needs_clarification', environmentQuery: null, websiteQuery: null,
