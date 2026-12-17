@@ -1,5 +1,7 @@
 import {addAbortSignal} from 'node:stream';
 
+export const mysqlReaderRevision = 1;
+
 // Only the verified statement builder supplies SQL/parameters. Never switch
 // transports, acquire another connection or pass parameters to a text query.
 export function streamReader(client,timeout,signal) {
@@ -67,6 +69,7 @@ export function streamReader(client,timeout,signal) {
 const asText=(_,value)=>typeof value==='bigint'?String(value):value;
 
 export function readProgress(p){
+  if(p.phase==='upgrading')return '取数引擎已升级（'+p.from+' → '+p.to+'），原连接已释放，正按原条件重新读取并核验';
   const elapsed=Math.round(p.elapsedMs/1000);
   const prefix=p.pagination==='stream'?'流式取数':'完整取数';
   let status=p.phase==='collected'?'，正在保存核验':'，继续读取';

@@ -1,4 +1,4 @@
-import {streamReader} from './mysql-stream.js';
+import {createMysqlCollector} from './mysql-reader-upgrade.js';
 import {DatabaseReadSession,openLocalMysql} from './database-read-session.js';
 import {mysqlJsonText} from '../shared/mysql-json-text.js';
 import {reportFile} from '../shared/report-files.js';
@@ -361,6 +361,8 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
     }
     return session.client;
   }
+  const collectMysql=createMysqlCollector({session,datasets,mysql,timeout:q.timeoutMs,
+    checkBindings:checkPreparedBindings,updates:adapters.readerUpdates});
   const spec = e.kind === 'nacos' ? [
     { tool: 'connection', args: {}, description: '测试固定 Nacos 入口的 HTTP 登录，凭据留在本机' },
     { tool: 'discover', args: {}, description: '列出批准的命名空间内最多100条配置的引用和名称，不返回正文' },
@@ -554,17 +556,13 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
           checkPreparedBindings(statement.params.length);
           const c=await mysql();const [rows]=await c.execute({sql:'EXPLAIN '+statement.sql,timeout:q.timeoutMs},statement.params);return {rows,stage:'只读执行计划；不是业务数据，不执行ANALYZE或模型SQL'};
         }
-        if(tool==='group_dataset'||tool==='linked_group_dataset'){for(const name of [args.table,args.leftTable,args.rightTable,...inQueryTables(args)].filter(Boolean))if(tableEngines.get(name)!=='innodb')throw new QueryInputError('SNAPSHOT_REQUIRED','完整分页要求已读取schema且所有参与表使用InnoDB；未知或非事务引擎不能声称一致快照。');const statement=groupedDatasetStatement(args,tables,columnTypes,q,valueSets,primaryKeys);const c=await mysql();checkPreparedBindings(statement.params.length);
-          const reader=streamReader(c,q.timeoutMs,session.signal);
-          try {
-            return await datasets.collect({...statement,recipe:{tool,args:structuredClone(args)}},
-              (s,p)=>{checkPreparedBindings(p.length);return c.execute({...s,timeout:q.timeoutMs},p);},
-              session.production&&!inRefresh?()=>session.finish():undefined,reader);
-          }catch(error){
-            // Do not issue rollback behind a partially consumed result.
-            if(reader)await session.finish(true);
-            throw error;
-          }}
+        if(tool==='group_dataset'||tool==='linked_group_dataset'){
+          for(const name of [args.table,args.leftTable,args.rightTable,...inQueryTables(args)].filter(Boolean)){
+            if(tableEngines.get(name)!=='innodb')throw new QueryInputError('SNAPSHOT_REQUIRED','完整分页要求已读取schema且所有参与表使用InnoDB；未知或非事务引擎不能声称一致快照。');
+          }
+          const statement=groupedDatasetStatement(args,tables,columnTypes,q,valueSets,primaryKeys);
+          return collectMysql({...statement,recipe:{tool,args:structuredClone(args)}},inRefresh);
+        }
         if (tool === 'connection') {await mysql();return { stage: '数据库连接、账号策略和只读事务已验证' };}
         if(tool==='database_clock'){
           if(Object.keys(args).length)throw new QueryInputError('QUERY_INPUT','database_clock不接受参数或SQL');

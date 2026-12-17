@@ -42,7 +42,7 @@ export class ReportDatasets {
   if(statement.recipe){const original=JSON.stringify(statement.recipe),safe=this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),original);data.recipe={...JSON.parse(safe),replayable:original===safe};}
   return data;
  }
- async collectStream(statement,reader,onCollected,queryHash,signature){
+ async collectStream(statement,reader,onCollected,queryHash,signature,boundary){
   const ref='dataset-'+randomUUID(),previewRows=[],snapshotId=this.snapshotId;
   const sql=statement.sql,parts=sql.split(' FROM ');
   // Reuse only a cardinality hint for identical filters in this tool session.
@@ -67,6 +67,7 @@ export class ReportDatasets {
    await self.check();
    for await(const batch of reader.batches(sql+(limited?' LIMIT '+(max+1):''),statement.params,plan)){
     await self.check();
+    await boundary?.();
     if(!Array.isArray(batch)||!batch.length)throw new ReportInputError('无效的流式取数批次');
     pages++;
     for(const row of batch){
@@ -94,13 +95,13 @@ export class ReportDatasets {
   if(complete&&this.reuseQueries)this.collected.set(signature,result);
   return result;
  }
- async collect(statement,execute,onCollected,reader){
+ async collect(statement,execute,onCollected,reader,boundary){
   await this.check();
   const queryHash=createHash('sha256').update(JSON.stringify([statement.sql,statement.params])).digest('hex');
   const signature=hash([queryHash,statement.columns,statement.numericColumns??[],statement.rowKey??null]);
   const previous=this.reuseQueries?this.collected.get(signature):null;
   if(previous){const d=await this.readDatasetRange(previous.datasetRef,0,0);if(d?.complete)return {...previous,reused:true,stage:'复用本轮同一只读事务中已完成的相同查询；保留原取数时间'};}
-  if(reader&&this.storage&&this.maxRows>=5000)return this.collectStream(statement,reader,onCollected,queryHash,signature);
+  if(reader&&this.storage&&this.maxRows>=5000)return this.collectStream(statement,reader,onCollected,queryHash,signature,boundary);
   const rows=[];let batch=Number.isInteger(statement.batchSize)&&statement.batchSize>=1&&statement.batchSize<=5000?statement.batchSize:500;let complete=false;
   let cursor=null,pages=0,lastProgress=0;const started=Date.now();
   const progress=async(phase)=>{if(phase==='reading'&&Date.now()-lastProgress<5000)return;lastProgress=Date.now();try{await this.onProgress({phase,rows:rows.length,pages,elapsedMs:Date.now()-started,pagination:statement.cursor?'keyset':'offset'});}catch{/* Progress delivery cannot invalidate a successful authorized database read. */}};
@@ -135,6 +136,7 @@ export class ReportDatasets {
    await progress('reading');
    if(page.length<size){complete=true;break;}
    if(page.length>this.maxRows-offset)break;
+   await boundary?.();
    offset+=page.length;
    if(keyset&&page.length)cursor=next;
    if(statement.batchSize&&page.length){const average=Buffer.byteLength(JSON.stringify(page))/page.length;batch=Math.max(1,Math.min(statement.cursor?5000:500,Math.floor(2000000/Math.max(1,average*1.5))));}

@@ -1,3 +1,4 @@
+import {Socket} from 'node:net';
 import {acquireProductionRead,productionDatabase} from '../shared/production-read-slots.js';
 
 // Use the driver handle from the start of the handshake. A half-open socket
@@ -45,8 +46,11 @@ async function dispose(client,mysql,abort) {
   finally {
     clearTimeout(timer);
     if(!stream?.destroyed){
+      // destroy() initiates close. Hold admission until the direct TCP/TLS
+      // handle actually closes. SSH destroy() already awaits child exit.
+      const closed=stream instanceof Socket?new Promise(resolve=>stream.once('close',resolve)):null;
       try {await client.destroy();}
-      finally {if(stream)stream.destroy();}
+      finally {if(stream)stream.destroy();if(closed)await closed;}
     }
   }
 }
