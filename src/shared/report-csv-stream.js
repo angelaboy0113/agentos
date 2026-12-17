@@ -9,7 +9,7 @@ export function reportCsvCell(value) {
   return '"' + text.replaceAll('"', '""') + '"';
 }
 
-function* csvChunks(headers, rows) {
+export function* csvChunks(headers, rows) {
   const line = row => row.map(reportCsvCell).join(',') + '\r\n';
   let pending = '\uFEFF' + line(headers);
   for (const row of rows) {

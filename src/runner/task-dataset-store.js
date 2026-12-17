@@ -109,7 +109,14 @@ export class TaskDatasetStore {
    return {id,scope:this.scope,readAt:data.readAt,createdAt:new Date().toISOString(),snapshotId:data.snapshotId,data};
   });
  }
- async writeChunks(id,rows,used,finish){
+ async saveQueryRows(id,rows,snapshotId,metadata,check,sourceReadAt){
+  const used=await this.storageUsed(id);
+  return this.writeChunks(id,rows,used,()=>{
+   const now=new Date().toISOString();
+   return {id,scope:this.scope,readAt:sourceReadAt??now,createdAt:now,snapshotId,data:metadata()};
+  },check);
+ }
+ async writeChunks(id,rows,used,finish,check){
   const parts=[],created=[],temp=path.join(this.root,id+'.tmp');let pending=[],bytes=2,written=0,rowCount=0;
   const flush=async()=>{if(!pending.length)return;const text='['+pending.join(',')+']',size=Buffer.byteLength(text);if(used+written+size>this.maxBytes)throw new DatasetCapacityError('任务数据集实际磁盘容量不足；已有成果保留。');const name=id+'.rows-'+String(parts.length).padStart(6,'0')+'.json',file=path.join(this.root,name),handle=await open(file,'wx',0o600);created.push(file);try{await handle.writeFile(text);}finally{await handle.close();}parts.push({name,bytes:size,rows:pending.length,sha256:createHash('sha256').update(text).digest('hex')});written+=size;rowCount+=pending.length;pending=[];bytes=2;};
   try{
@@ -120,6 +127,7 @@ export class TaskDatasetStore {
     for(const file of created)digest.add(await readFile(file,'utf8'));
     header.dataHash=digest.finish();
    }
+   await check?.();
    header.storage={format:'rows-chunks-v1',rowCount,metadataHash:hash(header.data),parts};
    const text=JSON.stringify(header);if(used+written+Buffer.byteLength(text)>this.maxBytes)throw new DatasetCapacityError('任务数据集实际磁盘容量不足；已有成果保留。');await writeFile(temp,text,{flag:'wx',mode:0o600});await rename(temp,path.join(this.root,id+'.json'));return header;
   }catch(error){await rm(temp,{force:true});for(const file of created)await rm(file,{force:true});throw error;}
@@ -135,7 +143,7 @@ function parseRows(text,part){
 
 // Reconstruct the existing JSON digest over the stored row arrays without
 // materializing the rows or a single full-size JSON string.
-function rowDigest(data){
+export function rowDigest(data){
  const parts=datasetJsonParts(data),digest=createHash('sha256');
  for(let step=parts.next();!step.done;step=parts.next()){
   const part=step.value;

@@ -55,6 +55,16 @@ export async function sshRemoteConnection(e,q,cred,adapters={}){
  child.stdin.write(String(packed.length)+'\n');child.stdin.write(packed);
  try{await request({connection:adapters.connectionPayload??{host:e.host,port:e.port,database:e.database,user:cred.username,password:cred.password,connectTimeout:q.timeoutMs,...(e.tls?{ssl:{rejectUnauthorized:true}}:{})}},q.timeoutMs+15000);}catch(error){await destroy();throw error;}
  const call=(method,statement,params=[])=>request({method,sql:typeof statement==='string'?statement:statement.sql,params,timeout:typeof statement==='object'?statement.timeout??q.timeoutMs:q.timeoutMs},typeof statement==='object'?statement.timeout??q.timeoutMs:q.timeoutMs);
- return {query:(s,p)=>call('query',s,p),execute:(s,p)=>call('execute',s,p),rollback:()=>call('query','ROLLBACK'),request,destroy};
+ async function* streamBatches(statement,params){
+  let [frame]=await call('scan',statement,params);
+  for(;;){
+   if(!Array.isArray(frame?.batch)||typeof frame.done!=='boolean'||(!frame.batch.length&&!frame.done))
+    throw Object.assign(Error('远程数据流响应不完整'),{code:'SSH_PROTOCOL'});
+   if(frame.batch.length)yield frame.batch;
+   if(frame.done)return;
+   [frame]=await request({method:'pull'},statement.timeout);
+  }
+ }
+ return {streamBatches,query:(s,p)=>call('query',s,p),execute:(s,p)=>call('execute',s,p),rollback:()=>call('query','ROLLBACK'),request,destroy};
 }
 export const sshMysqlConnection=(...args)=>sshRemoteConnection(...args);

@@ -1,6 +1,6 @@
 # 环境只读排查：Codex 选工具，AgentOS 检查权限
 
-生产 MySQL 与 MongoDB 使用[共享连接限制](production-database-connections.md)。等待额度后重新检查原有授权，保留直连和远端执行边界。
+生产 MySQL 与 MongoDB 使用[共享连接限制](production-database-connections.md)。等待额度后重新检查原有授权，保留直连和远端执行边界。大表受控查询优先走[单次流式读取](report-exports.md#mysql-大报表与会话释放)，下文分页规则适用于兼容路径。
 
 私有环境目录中的 `excludedWebsiteHosts` 优先于网页登记和旧授权。命中时改查原环境中能独立核验授权的来源。见[排除网页来源和接续验证](website-exclusions.md)。
 

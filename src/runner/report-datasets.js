@@ -9,11 +9,11 @@ import {buildRelationalDataset} from '../shared/dataset-relation.js';
 import {deploymentEvidence} from '../shared/deployment-evidence.js';
 import {queryEvidenceIdentity} from '../shared/query-evidence.js';
 import {buildPeriodDataset,verifyPeriodDataset} from '../shared/period-dataset.js';
-import {datasetDependencies,TaskDatasetStore} from './task-dataset-store.js';
+import {datasetDependencies,TaskDatasetStore,rowDigest} from './task-dataset-store.js';
 import {randomBytes,randomUUID,createHash} from 'node:crypto';
-import {mkdir,writeFile,rename,rm,lstat} from 'node:fs/promises';
+import {open,mkdir,writeFile,rename,rm,lstat} from 'node:fs/promises';
 import path from 'node:path';
-import {streamReportCsv} from '../shared/report-csv-stream.js';
+import {csvChunks,streamReportCsv} from '../shared/report-csv-stream.js';
 import {hashFile} from '../shared/file-digest.js';
 import {reportColumns,validateReportHeaders} from '../shared/report-headers.js';
 
@@ -22,7 +22,7 @@ export class ReportInputError extends Error {constructor(message){super(message)
 // Task-scoped evidence can resume under renewed authorization; never shared as knowledge.
 export class ReportDatasets {
  constructor({maxRows,previewRows=20,directory,authorize=async()=>{},active=()=>true,secrets=[],scope,datasetScopes=[],originalQuestion='',cacheBytes=16_000_000,snapshotWindowMs=null,dataBudgetBytes=Number.MAX_SAFE_INTEGER,reuseQueries=false,deploymentScope={},onProgress=async()=>{}}){
-  this.onProgress=onProgress;this.scope=scope;this.sourceScopes=new Map();this.datasetScopes=[...new Set([scope,...datasetScopes].filter(Boolean))];this.deploymentScope=deploymentScope;this.reuseQueries=reuseQueries;this.cacheBytes=cacheBytes;this.snapshotWindowMs=snapshotWindowMs;this.originalQuestion=originalQuestion;this.snapshotId=randomUUID();this.storage=directory&&scope?new TaskDatasetStore(directory,scope,{maxBytes:dataBudgetBytes,additionalScopes:datasetScopes}):null;
+  this.scanCounts=new Map();this.onProgress=onProgress;this.scope=scope;this.sourceScopes=new Map();this.datasetScopes=[...new Set([scope,...datasetScopes].filter(Boolean))];this.deploymentScope=deploymentScope;this.reuseQueries=reuseQueries;this.cacheBytes=cacheBytes;this.snapshotWindowMs=snapshotWindowMs;this.originalQuestion=originalQuestion;this.snapshotId=randomUUID();this.storage=directory&&scope?new TaskDatasetStore(directory,scope,{maxBytes:dataBudgetBytes,additionalScopes:datasetScopes}):null;
   this.secrets=secrets.filter(Boolean);this.maxRows=maxRows==='all'?Number.MAX_SAFE_INTEGER:maxRows;this.previewRows=Math.min(previewRows,20);this.directory=directory;this.authorize=authorize;this.active=active;this.collected=new Map();this.datasets=new Map();this.bytes=0;this.files=0;
  }
  async check(){if(!this.active())throw new ReportInputError('报表查询已结束');await this.authorize();if(!this.active())throw new ReportInputError('报表查询已结束');}
@@ -32,12 +32,75 @@ export class ReportDatasets {
   return {datasetRef:ref,kind:'input',columns:data.columns,rowCount:data.rows.length,readAt:saved.readAt,dataHash:saved.dataHash,complete:true,inputEvidence:data.inputEvidence,preview:preview(data.rows,this.previewRows),note:'原始用户输入，不是SQL查询、独立金额基准或同事务快照；没有自动表头、去重或补零。用collect_dataset_values完整生成in_set，再从当前已批准数据库取证。'};
  }
  newSnapshot(){this.snapshotId=randomUUID();this.collected.clear();}
- async collect(statement,execute,onCollected){
+ cleanRow(statement,row){
+    const clean=Object.fromEntries(statement.columns.map(c=>{const v=statement.jsonColumns?.includes(c)&&row[c]!==null?mysqlJsonText(row[c]):row[c];if(v!==null&&!['string','number','bigint'].includes(typeof v))throw new ReportInputError(`报表含不支持的字段值：列${c}，类型${v instanceof Date?'Date':Array.isArray(v)?'array':typeof v}；日期应由驱动dateStrings保留原值，结构化字段须先核实类型，不可猜值或删列`);if(typeof v==='number'&&!Number.isSafeInteger(v))throw new ReportInputError('报表数值未以精确字符串返回，停止导出');return [c,v===null?null:this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),String(v))];}));
+    if(statement.rowKey)clean[statement.rowKey.column]=hash(statement.rowKey.fields.map(c=>clean[c]));
+    return clean;
+ }
+ scanMetadata(statement,queryHash,rows,complete){
+  const data={rows,columns:[...statement.columns,...(statement.rowKey?[statement.rowKey.column]:[])],complete,numericColumns:statement.numericColumns??[],...(statement.jsonColumns?.length?{columnEncoding:Object.fromEntries(statement.jsonColumns.map(c=>[c,'mysql-json-text-v1']))}:{}),queryHash,queryDefinition:{sql:statement.sql,params:statement.params.map(v=>this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),String(v)))}};
+  if(statement.recipe){const original=JSON.stringify(statement.recipe),safe=this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),original);data.recipe={...JSON.parse(safe),replayable:original===safe};}
+  return data;
+ }
+ async collectStream(statement,reader,onCollected,queryHash,signature){
+  const ref='dataset-'+randomUUID(),previewRows=[],snapshotId=this.snapshotId;
+  const sql=statement.sql,parts=sql.split(' FROM ');
+  // Reuse only a cardinality hint for identical filters in this tool session.
+  // It cannot prove coverage. A fresh scan still has to reach its own EOF.
+  const scope=hash([parts.slice(1).join(' FROM ').split(' GROUP BY ')[0].split(' ORDER BY ')[0],statement.params]);
+  const metric=statement.recipe?.args?.aggregates?.find(a=>a.op==='count'&&a.column==null);
+  const grouped=sql.includes(' GROUP BY ');
+  const hint=!grouped&&this.scanCounts.get(scope);
+  const plan=hint?{rows:hint,costly:hint>5000}:await reader.estimate(statement);
+  const max=this.maxRows,limited=max<Number.MAX_SAFE_INTEGER;
+  const total=plan.rows?Math.min(plan.rows,max):null;
+  const started=Date.now(),self=this;
+  let rows=0,pages=0,lastProgress=0,prior=null,sum=0,complete=true;
+  const progress=async phase=>{
+   if(phase==='reading'&&Date.now()-lastProgress<5000)return;
+   lastProgress=Date.now();
+   try{await this.onProgress({phase,rows,pages,elapsedMs:Date.now()-started,pagination:'stream',total,costly:plan.costly});}
+   catch{/* UI delivery cannot make a failed data operation successful. */}
+  };
+  await progress('starting');
+  async function* scan(){
+   await self.check();
+   for await(const batch of reader.batches(sql+(limited?' LIMIT '+(max+1):''),statement.params,plan)){
+    await self.check();
+    if(!Array.isArray(batch)||!batch.length)throw new ReportInputError('无效的流式取数批次');
+    pages++;
+    for(const row of batch){
+     if(rows===max){complete=false;continue;}
+     if(statement.cursor){
+      const key=statement.cursor.columns.map(c=>row[c]);
+      if(key.some(v=>v==null)||prior?.every((v,i)=>String(v)===String(key[i])))throw new ReportInputError('游标主键为空或分页边界出现重复；本次结果不能作为完整数据集，请核验后重读');
+      prior=key;
+     }
+     const clean=self.cleanRow(statement,row);
+     if(metric&&grouped)sum+=Number(clean[metric.as]);
+     if(previewRows.length<self.previewRows)previewRows.push(clean);
+     rows++;yield clean;
+    }
+    await progress('reading');
+   }
+   await onCollected?.();
+   await self.check();
+   await progress('collected');
+  }
+  const saved=await this.storage.saveQueryRows(ref,scan(),snapshotId,()=>this.scanMetadata(statement,queryHash,[],complete),()=>this.check());
+  await this.check();
+  if(complete&&metric&&grouped&&Number.isSafeInteger(sum)&&sum>0)this.scanCounts.set(scope,sum);
+  const result={datasetRef:ref,queryHash,dataHash:saved.dataHash,snapshotId,readAt:saved.readAt,queryDefinition:queryPreview(saved.data.queryDefinition),rowCount:rows,complete,truncated:!complete,partial:!complete,columns:saved.data.columns,preview:preview(previewRows,this.previewRows),stage:complete?'数据已流式完整读取':'达到报表行数上限；数据不完整，不能合成完整报表'};
+  if(complete&&this.reuseQueries)this.collected.set(signature,result);
+  return result;
+ }
+ async collect(statement,execute,onCollected,reader){
   await this.check();
   const queryHash=createHash('sha256').update(JSON.stringify([statement.sql,statement.params])).digest('hex');
   const signature=hash([queryHash,statement.columns,statement.numericColumns??[],statement.rowKey??null]);
   const previous=this.reuseQueries?this.collected.get(signature):null;
-  if(previous){const d=await this.restore(previous.datasetRef);if(d?.complete)return {...previous,reused:true,stage:'复用本轮同一只读事务中已完成的相同查询；保留原取数时间'};}
+  if(previous){const d=await this.readDatasetRange(previous.datasetRef,0,0);if(d?.complete)return {...previous,reused:true,stage:'复用本轮同一只读事务中已完成的相同查询；保留原取数时间'};}
+  if(reader&&this.storage&&this.maxRows>=5000)return this.collectStream(statement,reader,onCollected,queryHash,signature);
   const rows=[];let batch=Number.isInteger(statement.batchSize)&&statement.batchSize>=1&&statement.batchSize<=5000?statement.batchSize:500;let complete=false;
   let cursor=null,pages=0,lastProgress=0;const started=Date.now();
   const progress=async(phase)=>{if(phase==='reading'&&Date.now()-lastProgress<5000)return;lastProgress=Date.now();try{await this.onProgress({phase,rows:rows.length,pages,elapsedMs:Date.now()-started,pagination:statement.cursor?'keyset':'offset'});}catch{/* Progress delivery cannot invalidate a successful authorized database read. */}};
@@ -66,8 +129,7 @@ export class ReportDatasets {
      next=key;
     }
     if(rows.length===this.maxRows)break;
-    const clean=Object.fromEntries(statement.columns.map(c=>{const v=statement.jsonColumns?.includes(c)&&row[c]!==null?mysqlJsonText(row[c]):row[c];if(v!==null&&!['string','number','bigint'].includes(typeof v))throw new ReportInputError(`报表含不支持的字段值：列${c}，类型${v instanceof Date?'Date':Array.isArray(v)?'array':typeof v}；日期应由驱动dateStrings保留原值，结构化字段须先核实类型，不可猜值或删列`);if(typeof v==='number'&&!Number.isSafeInteger(v))throw new ReportInputError('报表数值未以精确字符串返回，停止导出');return [c,v===null?null:this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),String(v))];}));
-    if(statement.rowKey)clean[statement.rowKey.column]=hash(statement.rowKey.fields.map(c=>clean[c]));
+    const clean=this.cleanRow(statement,row);
     rows.push(clean);
    }
    await progress('reading');
@@ -80,8 +142,7 @@ export class ReportDatasets {
   await onCollected?.();
   await progress('collected');
   // A short final page proves completion; exactly-at-cap requires one look-ahead.
-  const ref=`dataset-${randomUUID()}`,data={rows,columns:[...statement.columns,...(statement.rowKey?[statement.rowKey.column]:[])],complete,numericColumns:statement.numericColumns??[],...(statement.jsonColumns?.length?{columnEncoding:Object.fromEntries(statement.jsonColumns.map(c=>[c,'mysql-json-text-v1']))}:{}),queryHash,queryDefinition:{sql:statement.sql,params:statement.params.map(v=>this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),String(v)))}};
-  if(statement.recipe){const original=JSON.stringify(statement.recipe),safe=this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),original);data.recipe={...JSON.parse(safe),replayable:original===safe};}
+  const ref=`dataset-${randomUUID()}`,data=this.scanMetadata(statement,queryHash,rows,complete);
   let dataHash;
   let readAt=new Date().toISOString();if(complete&&this.storage){await this.check();const saved=await this.storage.save(ref,data,this.snapshotId);readAt=saved.readAt;dataHash=saved.dataHash;await this.check();}
   dataHash??=datasetHash(data);
@@ -100,10 +161,10 @@ export class ReportDatasets {
   for(const item of all.slice(offset,offset+limit)){const size=Buffer.byteLength(JSON.stringify(item));if(datasets.length&&bytes+size>16000)break;datasets.push(item);bytes+=size;}
   return {datasets,totalCount:all.length,nextOffset:offset+datasets.length<all.length?offset+datasets.length:null,note:kind==='sample'?'Saved partial evidence only. Inspect sample rows and columns for structure; never use samples as full report populations.':'Task-scoped authorized complete datasets. Use kind=sample to locate saved partial evidence. createdAt is artifact creation; readAt is source acquisition.'};
  }
- async finalizationHints(data){
+ async finalizationHints(data,loaded=new Map()){
   const required=requiredChecks(data),validation={},keys=new Set(data.reportDraft.keys),sourceKeys=new Set(data.reportDraft.sources.map(s=>s.keyColumn)),populations=[],checks=[];
   const catalog=[...new Map([...(this.catalogHints??[]),...[...this.datasets].map(([datasetRef,d])=>({datasetRef,complete:d.complete,rowCount:d.rows.length,kind:d.reportDraft?'report_draft':d.queryDefinition?'query':'derived',columns:d.columns,numericColumns:d.numericColumns??[],queryIdentity:queryEvidenceIdentity(d),readAt:d.readAt,queryHash:d.queryHash}))].map(x=>[x.datasetRef,x])).values()];
-  for(const c of required){const source=await this.restore(data.reportDraft.sources.find(s=>s.name===c.source).datasetRef);checks.push({...c,sourceProof:await this.windowEvidence(source,c.column,validation),referenceCandidates:[]});}
+  for(const c of required){const source=loaded.get(c.source)??await this.restore(data.reportDraft.sources.find(s=>s.name===c.source).datasetRef);checks.push({...c,sourceProof:await this.windowEvidence(source,c.column,validation),referenceCandidates:[]});}
   for(const item of catalog){
    if(!item.complete||!['query','input'].includes(item.kind)||!(item.rowCount===keys.size||required.some(c=>item.columns.includes(c.column))))continue;
    // Suggestions reuse the previously verified catalog; they are not receipts.
@@ -435,20 +496,48 @@ export class ReportDatasets {
   const readAt=[...sources.values()].map(d=>d.readAt).filter(Boolean).sort()[0]??new Date().toISOString();
   const id=`report-${randomUUID()}`,filename=id+'.csv';await this.check();await mkdir(this.directory,{recursive:true,mode:0o700});
   const temp=path.join(this.directory,filename+'.tmp'),file=path.join(this.directory,filename);
-  let fileDigest;
-  try{fileDigest=await streamReportCsv(headers,rows(),{file:temp,check:()=>this.check()});await this.check();await rename(temp,file);await this.check();}
-  catch(error){await rm(temp,{force:true});await rm(file,{force:true});throw error;}
-  const totals=Object.fromEntries(totalsConfig.map(total=>[total.label,total.empty&&!total.known?null:format(total.sum)]));
-  const dataHash=datasetHash(composed),rowCount=orderedKeys.length;
-  this.files++;
+  const rowCount=orderedKeys.length,large=this.storage&&rowCount>=10000;
+  let fileDigest,dataHash;
+  const attachDraft=()=>{
   composed.readThroughAt=[...sources.values()].map(d=>d.readThroughAt??d.readAt).sort().at(-1);
   composed.authorizedDatasetScopes=this.datasetScopes;
   composed.reportDraft={...(args.population?{population:args.population}:{}),...(args.rowOrder?{rowOrder:args.rowOrder}:{}),keys:orderedKeys,file:{id,filename,...fileDigest,rowCount,complete:true},sources:args.sources,columns:args.columns,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId}))};
-  if(this.storage){await this.check();await this.storage.save(datasetRef,composed,snapshotId,readAt);await this.check();}
-
-  // Persisted derived datasets can be resumed without repeating SQL or resetting their evidence age.
-  this.remember(datasetRef,{...composed,snapshotId,readAt});
-  return {datasetRef,dataHash,readAt,snapshotId,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId})),snapshotConsistency:new Set([...sources.values()].map(d=>d.snapshotId)).size>1?'multiple_read_times':'single_transaction',complete:true,truncated:false,rowCount,columns:headers,totals,preview:preview(previewRows,this.previewRows),draftFile:composed.reportDraft.file,finalization:await this.finalizationHints(composed),stage:'CSV草稿已生成，尚不可交付；先用finalize_report核验原要求、完整对象范围及各计算分量合计'};
+   return composed;
+  };
+  const check=()=>this.check();
+  try{
+   if(large){
+    // One pass over the ordered keys. Each CSV chunk drains only the rows
+    // which produced those bytes; the store publishes its manifest last.
+    const digest=rowDigest(composed),csv=createHash('sha256');
+    async function* writeDraft(){
+     const handle=await open(temp,'wx',0o600);
+     let bytes=0;
+     try{
+      for(const text of csvChunks(headers,rows())){
+       await check();
+       const chunk=Buffer.from(text);
+       await handle.writeFile(chunk);csv.update(chunk);bytes+=chunk.length;
+       const batch=composed.rows;
+       composed.rows=[];
+       if(batch.length){digest.add(JSON.stringify(batch));yield* batch;}
+      }
+     }finally{await handle.close();}
+     fileDigest={bytes,sha256:csv.digest('hex')};dataHash=digest.finish();
+     await check();await rename(temp,file);await check();
+    }
+    await this.storage.saveQueryRows(datasetRef,writeDraft(),snapshotId,attachDraft,check,readAt);
+   }else{
+    fileDigest=await streamReportCsv(headers,rows(),{file:temp,check});
+    await check();await rename(temp,file);await check();
+    dataHash=datasetHash(composed);attachDraft();
+    if(this.storage){await check();await this.storage.save(datasetRef,composed,snapshotId,readAt);}
+    this.remember(datasetRef,{...composed,snapshotId,readAt});
+   }
+  }catch(error){await rm(temp,{force:true});await rm(file,{force:true});throw error;}
+  await check();this.files++;
+  const totals=Object.fromEntries(totalsConfig.map(total=>[total.label,total.empty&&!total.known?null:format(total.sum)]));
+  return {datasetRef,dataHash,readAt,snapshotId,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId})),snapshotConsistency:new Set([...sources.values()].map(d=>d.snapshotId)).size>1?'multiple_read_times':'single_transaction',complete:true,truncated:false,rowCount,columns:headers,totals,preview:preview(previewRows,this.previewRows),draftFile:composed.reportDraft.file,finalization:await this.finalizationHints(composed,sources),stage:'CSV草稿已生成，尚不可交付；先用finalize_report核验原要求、完整对象范围及各计算分量合计'};
  }
  async enrich(args){
   await this.check();const base=await this.restore(args.datasetRef);
@@ -542,16 +631,18 @@ export class ReportDatasets {
   if(!Array.isArray(draft.keys)||draft.keys.length!==data.rowCount||new Set(draft.keys).size!==draft.keys.length||draft.keys.some(k=>typeof k!=='string'||!k))throw new ReportInputError('草稿缺少完整内部主键索引；重新生成草稿后核验');
   const actual=new Set(draft.keys),missing=[...expected].filter(k=>!actual.has(k)),extra=[...actual].filter(k=>!expected.has(k));
   if(missing.length||extra.length)throw new ReportInputError(`清单覆盖未通过：应有${expected.size}个对象，实际${actual.size}个；遗漏${missing.length}个、多出${extra.length}个。补齐后重做草稿，不能把单户抽样当完整清单。`);
-  const sources=new Map();for(const s of draft.sources){const source=await this.restore(s.datasetRef);if(source)await this.verifyDerived(source,validation);if(!source?.complete)throw new ReportInputError('来源已失效，需要重新取数');sources.set(s.name,source);}
+  const sources=new Map();for(const s of draft.sources){const source=s.datasetRef===args.populationRef?population:await this.restore(s.datasetRef);if(source)await this.verifyDerived(source,validation);if(!source?.complete)throw new ReportInputError('来源已失效，需要重新取数');sources.set(s.name,source);}
   const required=new Set();
   const leaves=(e,numeric)=>{if(e.op==='concat')return;if(e.op==='field'&&numeric)required.add(e.source+':'+e.column);for(const child of e.args??[])leaves(child,true);};
   for(const c of draft.columns)leaves(c.value,data.numericColumns?.includes(c.label)||c.total===true);
   if(!Array.isArray(args.checks))throw new ReportInputError('checks必须为分量合计核验数组');
   const totals=[],proofs=[],checkErrors=[],seenChecks=new Set();const times=[population,data,...sources.values()];
+  let previousReference;
   for(const [checkIndex,c] of args.checks.entries()){
    try{
    if(!c||typeof c!=='object'||typeof c.source!=='string'||typeof c.column!=='string'||typeof c.referenceRef!=='string'||typeof c.referenceColumn!=='string')throw new ReportInputError('checks每项必须明确source、column、referenceRef和referenceColumn');
-   const source=sources.get(c.source),ref=await this.restore(c.referenceRef),name=c.source+':'+c.column;
+   const source=sources.get(c.source),ref=previousReference&&previousReference.id===c.referenceRef?previousReference.data:await this.restore(c.referenceRef),name=c.source+':'+c.column;
+   previousReference={id:c.referenceRef,data:ref};
    // Separate input mistakes from provenance failures. A single generic error
    // made the planner inspect every dataset repeatedly to discover which check
    // was wrong; none of these diagnostics changes the verification criteria.
