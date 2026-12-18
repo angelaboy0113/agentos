@@ -632,7 +632,16 @@ export class JsonStore {
         expiresAt: new Date(now + leaseSeconds * 1000).toISOString(),
       };
       job.updatedAt = new Date().toISOString();
-      return structuredClone(job);
+      // Older jobs may predate questionGeneration. Bind recovery to the live
+      // question on the leased view only, never rewrite the historical job.
+      const view=structuredClone(job),q=state.questions?.[job.questionId];
+      if(q){
+        view.reportGeneration=q.generation;
+        if(q.withdrawnAt||q.archivedAt||q.closedAt||q.projectId!==job.projectId||q.chatId!==job.chatId||
+          q.senderId!==job.senderId||q.profile!==(job.originProfile??job.agentProfile)||
+          (job.questionGeneration??q.generation)!==q.generation)view.reportRecoveryDisabled=true;
+      }
+      return view;
     });
   }
 

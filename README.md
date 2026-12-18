@@ -1,5 +1,7 @@
 # Angel AgentOS
 
+[大报表分块处理与接续](docs/bounded-report-execution.md)说明多源关联、全量核验、异常退出与补登记的操作和验证方法。
+
 [生产数据库连接与释放](docs/production-database-connections.md)说明每张卡片、每个地址和整台机器的取数上限，以及如何检查空闲占用。
 
 指定一个群读取新增问题、合并同题并由机器人答疑，见[单群答疑与限时群回复](docs/group-relay.md)。功能默认关闭，启用后默认私聊预览。群回复需另行授权并设置期限。
@@ -26,7 +28,7 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.168.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.172.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 无权使用的网站可由维护者[排除并改查其他已授权来源](docs/website-exclusions.md)。
 

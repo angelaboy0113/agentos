@@ -1,9 +1,15 @@
+import {writeResumableDraft} from './report-progress.js';
+import {pendingReports,publishReceipt,reportBinding} from './report-recovery.js';
+import {runWorkspace,workspace,external,bulkKeys,bulkIndex,rowSet,rowMap,orderedKeys,rowList,difference,tick} from '../shared/report-workspace.js';
+import {sequence,isSequence} from '../shared/report-sequence.js';
+import {draftKeys} from './report-chunks.js';
+import {reportPlan} from './report-cost.js';
 import {mysqlJsonText} from '../shared/mysql-json-text.js';
 import {sampleDataset} from '../shared/dataset-sample.js';
 import {extendDimension} from '../shared/dimension-extension.js';
-import {datasetHash,datasetBytes} from '../shared/dataset-json.js';
+import {datasetHash,datasetBytes,datasetJsonStatsCooperative} from '../shared/dataset-json.js';
 import {buildWindowDataset} from '../shared/window-dataset.js';
-import {summarizeDataset,percentage,divide} from '../shared/dataset-summary.js';
+import {summarizeInWorkspace,percentage,divide} from '../shared/dataset-summary.js';
 import {streamDatasetTransform,transformDataset} from '../shared/dataset-transform.js';
 import {buildRelationalDataset} from '../shared/dataset-relation.js';
 import {deploymentEvidence} from '../shared/deployment-evidence.js';
@@ -11,7 +17,7 @@ import {queryEvidenceIdentity} from '../shared/query-evidence.js';
 import {buildPeriodDataset,verifyPeriodDataset} from '../shared/period-dataset.js';
 import {datasetDependencies,TaskDatasetStore,rowDigest} from './task-dataset-store.js';
 import {randomBytes,randomUUID,createHash} from 'node:crypto';
-import {open,mkdir,writeFile,rename,rm,lstat} from 'node:fs/promises';
+import {open,mkdir,rename,rm,lstat} from 'node:fs/promises';
 import path from 'node:path';
 import {csvChunks,streamReportCsv} from '../shared/report-csv-stream.js';
 import {hashFile} from '../shared/file-digest.js';
@@ -21,9 +27,16 @@ export class ReportInputError extends Error {constructor(message){super(message)
 
 // Task-scoped evidence can resume under renewed authorization; never shared as knowledge.
 export class ReportDatasets {
- constructor({maxRows,previewRows=20,directory,authorize=async()=>{},active=()=>true,secrets=[],scope,datasetScopes=[],originalQuestion='',cacheBytes=16_000_000,snapshotWindowMs=null,dataBudgetBytes=Number.MAX_SAFE_INTEGER,reuseQueries=false,deploymentScope={},onProgress=async()=>{}}){
+ constructor({dataDir,reportJob,forceExternal=false,signal,maxRows,previewRows=20,directory,authorize=async()=>{},active=()=>true,secrets=[],scope,datasetScopes=[],originalQuestion='',cacheBytes=16_000_000,snapshotWindowMs=null,dataBudgetBytes=Number.MAX_SAFE_INTEGER,reuseQueries=false,deploymentScope={},onProgress=async()=>{}}){
+  this.job=reportJob;this.dataDir=dataDir;this.signal=signal;this.forceExternal=forceExternal||reportJob?.executorRecovery?.reason==='task_worker_memory';
   this.scanCounts=new Map();this.onProgress=onProgress;this.scope=scope;this.sourceScopes=new Map();this.datasetScopes=[...new Set([scope,...datasetScopes].filter(Boolean))];this.deploymentScope=deploymentScope;this.reuseQueries=reuseQueries;this.cacheBytes=cacheBytes;this.snapshotWindowMs=snapshotWindowMs;this.originalQuestion=originalQuestion;this.snapshotId=randomUUID();this.storage=directory&&scope?new TaskDatasetStore(directory,scope,{maxBytes:dataBudgetBytes,additionalScopes:datasetScopes}):null;
   this.secrets=secrets.filter(Boolean);this.maxRows=maxRows==='all'?Number.MAX_SAFE_INTEGER:maxRows;this.previewRows=Math.min(previewRows,20);this.directory=directory;this.authorize=authorize;this.active=active;this.collected=new Map();this.datasets=new Map();this.bytes=0;this.files=0;
+ }
+ async work(operation,args,fn){
+  if(workspace()||!this.storage)return fn();
+  await this.check();
+  const plan=await reportPlan(this.storage,operation,args,this.forceExternal);
+  return runWorkspace({...plan,operation,dataDir:this.dataDir,signal:this.signal,onProgress:this.onProgress,check:()=>this.check()},fn);
  }
  async check(){if(!this.active())throw new ReportInputError('报表查询已结束');await this.authorize();if(!this.active())throw new ReportInputError('报表查询已结束');}
  async importInput(data){
@@ -155,31 +168,51 @@ export class ReportDatasets {
  async list({offset=0,limit=20,kind,columns=[]}={}){
   await this.check();
   if(!Number.isInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>20||kind!==undefined&&!['query','input','derived','report_draft','sample'].includes(kind)||!Array.isArray(columns)||columns.some(c=>typeof c!=='string'))throw new ReportInputError('Invalid dataset catalog offset/limit/kind/columns');
-  const all=(this.storage?await this.storage.list({includePartial:kind==='sample'}):[]).filter(d=>(kind===undefined||d.kind===kind)&&columns.every(c=>d.columns.includes(c)));
+  const all=(this.storage?await this.storage.list({includePartial:kind==='sample',lightweight:true}):[]).filter(d=>(kind===undefined||d.kind===kind)&&columns.every(c=>d.columns.includes(c)));
   await this.check();
   all.sort((a,b)=>Number(b.kind==='report_draft')-Number(a.kind==='report_draft')||(b.createdAt??b.readAt).localeCompare(a.createdAt??a.readAt)||a.datasetRef.localeCompare(b.datasetRef));
   this.catalogHints=all;
   const datasets=[];let bytes=0;
   for(const item of all.slice(offset,offset+limit)){const size=Buffer.byteLength(JSON.stringify(item));if(datasets.length&&bytes+size>16000)break;datasets.push(item);bytes+=size;}
-  return {datasets,totalCount:all.length,nextOffset:offset+datasets.length<all.length?offset+datasets.length:null,note:kind==='sample'?'Saved partial evidence only. Inspect sample rows and columns for structure; never use samples as full report populations.':'Task-scoped authorized complete datasets. Use kind=sample to locate saved partial evidence. createdAt is artifact creation; readAt is source acquisition.'};
+  return {datasets,totalCount:all.length,nextOffset:offset+datasets.length<all.length?offset+datasets.length:null,note:kind==='sample'?'Saved partial evidence only. Inspect sample rows and columns for structure; never use samples as full report populations.':'Catalog only. manifest_only validates metadata, not row contents. Full reads and finalization recheck every block. Use kind=sample to locate saved partial evidence. createdAt is artifact creation; readAt is source acquisition.'};
  }
  async finalizationHints(data,loaded=new Map()){
-  const required=requiredChecks(data),validation={},keys=new Set(data.reportDraft.keys),sourceKeys=new Set(data.reportDraft.sources.map(s=>s.keyColumn)),populations=[],checks=[];
+  const required=requiredChecks(data);
+  if(external()&&!loaded.size)return {expectedColumns:data.columns,requiredChecks:required,checkCandidates:[],populationCandidates:[],populationCandidatesLimited:true,checkCandidatesLimited:true,note:'范围提示只读配方；未核对整表。请从当前授权目录选择实际范围和独立合计基准。'};
+  const validation={},keys=external()?{size:data.reportDraft.file.rowCount}:rowSet(data.reportDraft.keys??draftKeys(data.datasetRef,data.reportDraft,this.storage.root)),sourceKeys=new Set(data.reportDraft.sources.map(s=>s.keyColumn)),populations=[],checks=[];
   const catalog=[...new Map([...(this.catalogHints??[]),...[...this.datasets].map(([datasetRef,d])=>({datasetRef,complete:d.complete,rowCount:d.rows.length,kind:d.reportDraft?'report_draft':d.queryDefinition?'query':'derived',columns:d.columns,numericColumns:d.numericColumns??[],queryIdentity:queryEvidenceIdentity(d),readAt:d.readAt,queryHash:d.queryHash}))].map(x=>[x.datasetRef,x])).values()];
   for(const c of required){const source=loaded.get(c.source)??await this.restore(data.reportDraft.sources.find(s=>s.name===c.source).datasetRef);checks.push({...c,sourceProof:await this.windowEvidence(source,c.column,validation),referenceCandidates:[]});}
   for(const item of catalog){
    if(!item.complete||!['query','input'].includes(item.kind)||!(item.rowCount===keys.size||required.some(c=>item.columns.includes(c.column))))continue;
    // Suggestions reuse the previously verified catalog; they are not receipts.
    // Never rescan or retain every large raw dataset merely to build tool hints.
-   if(item.rowCount===keys.size){const full=await this.restore(item.datasetRef);for(const keyColumn of full.columns){const set=new Set(full.rows.map(r=>r[keyColumn]));if(set.size===full.rows.length&&[...set].every(k=>typeof k==='string'&&keys.has(k)))populations.push({datasetRef:item.datasetRef,populationKey:keyColumn,rowCount:full.rows.length,queryHash:full.queryHash,readAt:full.readAt});}}
+   if(external()&&item.rowCount===keys.size&&!data.reportDraft.population){
+    // The composition pass already checked key uniqueness and formed the union.
+    for(const s of data.reportDraft.sources)if(item.datasetRef===s.datasetRef&&loaded.has(s.name))
+      populations.push({datasetRef:item.datasetRef,populationKey:s.keyColumn,rowCount:item.rowCount,queryHash:item.queryHash,readAt:item.readAt});
+   }
+   if(!external()&&item.rowCount===keys.size){
+    const full=await this.restore(item.datasetRef);
+    const candidates=full.columns;
+    for(const keyColumn of candidates){
+     const values=rowSet();let match=true;
+     for(const row of full.rows){
+      const key=row[keyColumn];if(typeof key!=='string'||!keys.has(key)||values.has(key)){match=false;break;}
+      values.add(key);if(values.size%4096===0)await tick();
+     }
+     if(match&&values.size===keys.size)populations.push({datasetRef:item.datasetRef,populationKey:keyColumn,rowCount:full.rows.length,queryHash:full.queryHash,readAt:full.readAt});
+     values.clear();
+    }
+   }
    for(const check of checks){if(!item.numericColumns?.includes(check.column)||!item.queryIdentity||check.sourceProof.ids.includes(item.queryIdentity))continue;check.referenceCandidates.push({referenceRef:item.datasetRef,referenceColumn:check.column,referenceKeyCandidates:item.columns.filter(c=>sourceKeys.has(c)),rowCount:item.rowCount,readAt:item.readAt});}
   }
   return {expectedColumns:data.columns,requiredChecks:required,checkCandidates:checks.map(({sourceProof,referenceCandidates,...c})=>({...c,referenceCandidates:referenceCandidates.slice(0,8),referenceCandidatesLimited:referenceCandidates.length>8})),populationCandidates:populations.slice(0,12),populationCandidatesLimited:populations.length>12,note:'Previously verified catalog/resident datasets only; refresh list_datasets for additional saved evidence. Structural candidates only: matching draft keys or distinct raw-query provenance does not establish the original business scope, filters or amounts. Verify original requirements and definitions; do not shrink scope to match the draft. Different aliases and derived baselines remain supported explicitly. Use list_datasets pagination for additional saved candidates. No query executed and no verification receipt issued.'};
  }
- async inspect({datasetRef,offset=0,limit=20,columns,sections}={}){
+ async inspect(args={}){return this.work('inspect',args,()=>this._inspect(args));}
+ async _inspect({datasetRef,offset=0,limit=20,columns,sections}={}){
   await this.check();
   if(!Number.isSafeInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>100)throw new ReportInputError('Inspect needs nonnegative offset and limit 1..100');
-  const data=await this.readDatasetRange(datasetRef,offset,limit,true);
+  const data=await this.readDatasetRange(datasetRef,offset,limit,true,true);
   if(!data)throw new ReportInputError('Invalid dataset reference');
   columns??=data.columns;
   const allowedSections=['preview','queryDefinition','derivation','dependencies','reportDraft'];
@@ -188,12 +221,12 @@ export class ReportDatasets {
   const rows=[];let bytes=0;
   for(const row of data.rows){const selected=Object.fromEntries(columns.map(c=>[c,row[c]])),size=Buffer.byteLength(JSON.stringify(selected));if(bytes+size>8000)break;rows.push(selected);bytes+=size;}
   const dependencies=[];
-  for(const ref of datasetDependencies(data)){const d=await this.readDatasetRange(ref,0,0);if(d)dependencies.push({datasetRef:ref,kind:d.reportDraft?'report_draft':d.derivation?.kind??'query',columns:d.columns,rowCount:d.rowCount,queryHash:d.queryHash,dependencies:datasetDependencies(d)});}
+  for(const ref of datasetDependencies(data)){const d=await this.readDatasetRange(ref,0,0,false,true);if(d)dependencies.push({datasetRef:ref,kind:d.reportDraft?'report_draft':d.derivation?.kind??'query',columns:d.columns,rowCount:d.rowCount,queryHash:d.queryHash,dependencies:datasetDependencies(d)});}
   const populationPlans=[];
-  for(const source of data.reportDraft?.sources??[]){const d=await this.readDatasetRange(source.datasetRef,0,0);if(d?.derivation?.kind==='period_grid'){const a=d.derivation.args;populationPlans.push({tool:'period_dataset',arguments:{populationRef:a.populationRef,keyColumns:a.keyColumns,period:a.period,rowKey:a.rowKey??'period_key',sources:[]},keyColumn:a.rowKey??'period_key'});}}
+  for(const source of data.reportDraft?.sources??[]){const d=await this.readDatasetRange(source.datasetRef,0,0,false,true);if(d?.derivation?.kind==='period_grid'){const a=d.derivation.args;populationPlans.push({tool:'period_dataset',arguments:{populationRef:a.populationRef,keyColumns:a.keyColumns,period:a.period,rowKey:a.rowKey??'period_key',sources:[]},keyColumn:a.rowKey??'period_key'});}}
   const q=data.queryDefinition;
   await this.check();
-  const result={datasetRef,inputEvidence:data.inputEvidence??null,columns:data.columns,rowCount:data.rowCount,complete:data.complete,historical:Date.now()-Date.parse(data.readAt)>86400000,preview:rows,previewOffset:offset,nextOffset:offset+rows.length<data.rowCount?offset+rows.length:null,previewBlocked:rows.length===0&&offset<data.rowCount,previewNote:'Saved evidence only, no database read; old readAt is historical, not current. If previewBlocked, select fewer columns or use read_dataset for a long cell. Preview is not a complete population.',readAt:data.readAt,snapshotId:data.snapshotId,queryHash:data.queryHash,sourceRead:data.sourceRead,queryDefinition:q?{sql:q.sql.slice(0,6000),params:q.params.slice(0,50),limited:q.sql.length>6000||q.params.length>50}:null,derivation:data.derivation,dependencies,reportDraft:data.reportDraft?{sources:data.reportDraft.sources,columns:data.reportDraft.columns,finalization:{...await this.finalizationHints(data),populationPlans,snapshotWindowMs:this.snapshotWindowMs,note:'Each numeric check requires a different raw query. A period coverage population is a separate period_dataset with sources=[], not a metric grid. populationPlans only describe existing population/range; verify business scope and raw provenance before use.'}}:undefined};
+  const result={datasetRef,verification:data.verification??'resident',inputEvidence:data.inputEvidence??null,columns:data.columns,rowCount:data.rowCount,complete:data.complete,historical:Date.now()-Date.parse(data.readAt)>86400000,preview:rows,previewOffset:offset,nextOffset:offset+rows.length<data.rowCount?offset+rows.length:null,previewBlocked:rows.length===0&&offset<data.rowCount,previewNote:'Saved evidence only, no database read; old readAt is historical, not current. If previewBlocked, select fewer columns or use read_dataset for a long cell. Preview is not a complete population.',readAt:data.readAt,snapshotId:data.snapshotId,queryHash:data.queryHash,sourceRead:data.sourceRead,queryDefinition:q?{sql:q.sql.slice(0,6000),params:q.params.slice(0,50),limited:q.sql.length>6000||q.params.length>50}:null,derivation:data.derivation,dependencies,reportDraft:data.reportDraft?{sources:data.reportDraft.sources,columns:data.reportDraft.columns,finalization:{...await this.finalizationHints({...data,datasetRef}),populationPlans,snapshotWindowMs:this.snapshotWindowMs,note:'Each numeric check requires a different raw query. A period coverage population is a separate period_dataset with sources=[], not a metric grid. populationPlans only describe existing population/range; verify business scope and raw provenance before use.'}}:undefined};
   if(sections)for(const section of allowedSections)if(!sections.includes(section))delete result[section];
   result.omittedSections=[];
   for(const section of ['preview','dependencies','derivation','queryDefinition','reportDraft']){
@@ -205,39 +238,58 @@ export class ReportDatasets {
   return result;
  }
  async restore(ref){
-  if(this.datasets.has(ref)){const data=this.datasets.get(ref);this.datasets.delete(ref);this.datasets.set(ref,data);return data;}
+  const memo=workspace()?.sources;
+  if(memo?.has(ref)){await this.check();return memo.get(ref);}
+  if((!workspace()||!this.storage)&&this.datasets.has(ref)){const data=this.datasets.get(ref);this.datasets.delete(ref);this.datasets.set(ref,data);return data;}
   await this.check();if(!this.storage)return null;
-  let saved;try{saved=await this.storage.get(ref);}catch{throw new ReportInputError('数据集范围、文件或摘要校验失败；先调用list_datasets核对本任务已有成果，必要时重新取数。');}await this.check();
+  let saved;try{saved=await this.storage.get(ref,{lazy:workspace()?external():'auto'});}catch{throw new ReportInputError('数据集范围、文件或摘要校验失败；先调用list_datasets核对本任务已有成果，必要时重新取数。');}await this.check();
   if(saved.data.rows.length>this.maxRows)throw new ReportInputError('恢复数据集超过当前授权行数上限');
-  this.sourceScopes.set(ref,saved.scope);const data={...saved.data,readAt:saved.readAt,snapshotId:saved.snapshotId};this.remember(ref,data);return data;
+  this.sourceScopes.set(ref,saved.scope);const data={...saved.data,readAt:saved.readAt,snapshotId:saved.snapshotId};if(isSequence(data.rows))memo?.set(ref,data);else this.remember(ref,data);return data;
  }
- async readDatasetRange(ref,offset,limit,allowPartial=false){
+ async readDatasetRange(ref,offset,limit,allowPartial=false,previewOnly=false){
   const data=this.datasets.get(ref);
-  if(data)return {...data,rows:data.rows.slice(offset,offset+limit),rowCount:data.rows.length};
+  if(data&&(!this.storage||previewOnly))return {...data,rows:data.rows.slice(offset,offset+limit),rowCount:data.rows.length};
   await this.check();
   if(!this.storage)return null;
   let saved;
-  try{saved=await this.storage.get(ref,{range:{offset,limit},allowPartial});}
+  try{saved=previewOnly?await this.storage.preview(ref,{offset,limit,allowPartial}):await this.storage.get(ref,{range:{offset,limit},allowPartial});}
   catch{throw new ReportInputError('数据集范围、文件或摘要校验失败；先调用list_datasets核对本任务已有成果，必要时重新取数。');}
   await this.check();
   this.sourceScopes.set(ref,saved.scope);
   if(saved.storedRowCount>this.maxRows)throw new ReportInputError('恢复数据集超过当前授权行数上限');
-  return {...saved.data,rowCount:saved.storedRowCount,readAt:saved.readAt,snapshotId:saved.snapshotId};
+  return {...saved.data,...(previewOnly?{verification:saved.verification}:{}),rowCount:saved.storedRowCount,readAt:saved.readAt,snapshotId:saved.snapshotId};
  }
  // Only evict memory copies backed by validated task storage; disk references stay immutable.
  remember(ref,data){
+  if(isSequence(data.rows)||isSequence(data.reportDraft?.keys))return;
   const size=datasetBytes(data,this.cacheBytes);
   if(this.datasets.has(ref)){this.bytes-=Buffer.byteLength(JSON.stringify(this.datasets.get(ref)));this.datasets.delete(ref);}
   if(this.storage){while(this.bytes+size>this.cacheBytes&&this.datasets.size){const oldest=this.datasets.keys().next().value;this.bytes-=Buffer.byteLength(JSON.stringify(this.datasets.get(oldest)));this.datasets.delete(oldest);}if(size>this.cacheBytes)return;}
   else if(this.bytes+size>this.cacheBytes)throw new ReportInputError('无持久存储时数据超过内存预算；请配置任务输出目录后接续');
   this.datasets.set(ref,data);this.bytes+=size;
  }
- async compare(args){
+ async compare(args){return this.work('compare',args,()=>this._compare(args));}
+ async _compare(args){
   await this.check();const left=await this.restore(args.leftRef),right=await this.restore(args.rightRef);
   if(!left?.complete||!right?.complete||!left.columns.includes(args.leftKey)||!right.columns.includes(args.rightKey))throw new ReportInputError('差集核对需要两个本任务完整数据集及各自实际主键列');
-  const index=(data,key)=>{const map=new Map();for(const row of data.rows){const value=row[key];if(value===null||value===''||map.has(value))throw new ReportInputError('差集核对主键必须非空且唯一');map.set(value,row);}return map;};
-  const l=index(left,args.leftKey),r=index(right,args.rightKey),onlyLeft=[...l].filter(([key])=>!r.has(key)).map(([,row])=>row),onlyRight=[...r].filter(([key])=>!l.has(key)).map(([,row])=>row);
-  const dataHash=datasetHash({left:[...l.keys()].sort(),right:[...r.keys()].sort(),onlyLeft,onlyRight});
+  const index=async(data,key)=>{
+   const invalid=()=>{throw new ReportInputError('差集核对主键必须非空且唯一');};
+   const index=bulkIndex(invalid,{sortable:true});
+   for(const row of data.rows){
+    const value=row[key];if(value==null||value==='')invalid();
+    index.append(value,row);if(index.map.size%4096===0)await tick();
+   }
+   return index.seal();
+  };
+  const validation={};await this.verifyDerived(left,validation);await this.verifyDerived(right,validation);
+  const l=await index(left,args.leftKey),r=await index(right,args.rightKey);
+  const diff=async(a,b)=>{
+   const out=rowList();let n=0;
+   for(const [key,row] of a){if(!b.has(key))out.push(row);if(++n%4096===0)await tick();}
+   return out;
+  };
+  const onlyLeft=await diff(l,r),onlyRight=await diff(r,l);
+  const dataHash=datasetHash({left:orderedKeys(l,true),right:orderedKeys(r,true),onlyLeft,onlyRight});
   await this.check();
   return {leftCount:l.size,rightCount:r.size,matchedCount:l.size-onlyLeft.length,onlyLeftCount:onlyLeft.length,onlyRightCount:onlyRight.length,onlyLeft:preview(onlyLeft,this.previewRows),onlyRight:preview(onlyRight,this.previewRows),dataHash,previewLimited:onlyLeft.length>this.previewRows||onlyRight.length>this.previewRows,note:'差异按真实主键比较；两份数据的业务范围和取数时间仍需核对，不能仅凭行数推断缺少谁。'};
  }
@@ -251,16 +303,17 @@ export class ReportDatasets {
  }
  async readDataset({datasetRef,offset=0,column,textOffset=0,limit=1024}){
   await this.check();if(!Number.isInteger(offset)||offset<0||!Number.isInteger(textOffset)||textOffset<0||!Number.isInteger(limit)||limit<1||limit>4000)throw new ReportInputError('证据分页位置须为非负整数，limit为1至4000字符；按nextTextOffset续读');
-  const data=await this.readDatasetRange(datasetRef,offset,1,true);
+  const data=await this.readDatasetRange(datasetRef,offset,1,true,true);
   if(!data||offset>=data.rowCount)throw new ReportInputError('证据引用或行号无效；请用 inspect_dataset 核对已保存行数');
   if(!data.columns.includes(column))throw new ReportInputError('列名与已保存字段不符；请用 inspect_dataset 核对实际列名和大小写');
   const value=data.rows[0][column],text=value===null?null:String(value);if(textOffset>(text?.length??0))throw new ReportInputError('字段分页位置超出实际长度');
   const part=text===null?null:text.slice(textOffset,textOffset+limit),nextTextOffset=text!==null&&textOffset+limit<text.length?textOffset+limit:null;
-  await this.check();return {datasetRef,offset,column,value:part,totalCharacters:text?.length??0,nextTextOffset,nextRowOffset:nextTextOffset===null&&offset+1<data.rowCount?offset+1:null,rowCount:data.rowCount,complete:data.complete,readAt:data.readAt,snapshotId:data.snapshotId,note:'仅分段显示；null仍为null，完整性沿用原查询，未取新数据。'};
+  await this.check();return {datasetRef,verification:data.verification??'resident',offset,column,value:part,totalCharacters:text?.length??0,nextTextOffset,nextRowOffset:nextTextOffset===null&&offset+1<data.rowCount?offset+1:null,rowCount:data.rowCount,complete:data.complete,readAt:data.readAt,snapshotId:data.snapshotId,note:'仅分段显示；null仍为null，完整性沿用原查询，未取新数据。'};
  }
- async summarize(args){
+ async summarize(args){return this.work('summarize',args,()=>this._summarize(args));}
+ async _summarize(args){
   await this.check();const base=await this.restore(args.datasetRef);if(base)await this.verifyDerived(base);
-  const data=summarizeDataset(args,base),ref='dataset-'+randomUUID();
+  const data=await summarizeInWorkspace(args,base),ref='dataset-'+randomUUID();
   await this.check();if(this.storage)await this.storage.save(ref,data,data.snapshotId,data.readAt);await this.check();this.remember(ref,data);
   return {datasetRef:ref,complete:true,rowCount:data.rows.length,columns:data.columns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),stage:'按完整来源整理并保存配方；仍须核验范围、文件及原要求'};
  }
@@ -273,7 +326,8 @@ export class ReportDatasets {
   this.sourceScopes.set(ref,source.scope);
   return source;
  }
- async transform(args){
+ async transform(args){return this.work('transform',args,()=>this._transform(args));}
+ async _transform(args){
   await this.check();
   const ref='dataset-'+randomUUID();
   let data,samples=[],dataHash;
@@ -302,14 +356,16 @@ export class ReportDatasets {
   await this.check();
   return {datasetRef:ref,...(dataHash?{dataHash}:{}),complete:true,rowCount:data.derivation.audit.outputCount,columns:data.columns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:samples,stage:'按完整来源整理并保存配方；仍须核验范围、文件及原要求'};
  }
- async extendDimension(args){
+ async extendDimension(args){return this.work('extendDimension',args,()=>this._extendDimension(args));}
+ async _extendDimension(args){
   await this.check();const base=await this.restore(args.datasetRef);if(base)await this.verifyDerived(base);
   const data=extendDimension(args,base),ref='dataset-'+randomUUID();
   if(data.rows.length>this.maxRows)throw new ReportInputError('扩展维度超过当前已配置的数据集容量');
   if(this.storage)await this.storage.save(ref,data,data.snapshotId,data.readAt);await this.check();this.remember(ref,data);
   return {datasetRef:ref,complete:true,rowCount:data.rows.length,columns:data.columns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),stage:'显式展示维度已保存；数量/金额仍需完整业务来源和独立核验，不把新增标签当数据库记录'};
  }
- async sample({datasetRef,keyColumn,size}){
+ async sample(args){return this.work('sample',args,()=>this._sample(args));}
+ async _sample({datasetRef,keyColumn,size}){
   await this.check();
   const source=await this.restore(datasetRef);
   await this.verifyDerived(source);
@@ -324,7 +380,8 @@ export class ReportDatasets {
    audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),
    stage:'无放回随机样本已保存；仅代表样本范围。可用样本键关联明细并逐行核验。'};
  }
- async relate(args){
+ async relate(args){return this.work('relate',args,()=>this._relate(args));}
+ async _relate(args){
   await this.check();const validation={};
   const load=async ref=>{const d=await this.restore(ref);if(d)await this.verifyDerived(d,validation);return d;};
   const ref='dataset-'+randomUUID(),samples=[];
@@ -341,15 +398,17 @@ export class ReportDatasets {
   if(!this.storage)this.remember(ref,data);
   return {datasetRef:ref,complete:true,rowCount:data.derivation.audit.outputRows,columns:data.columns,readAt:data.readAt,readThroughAt:data.readThroughAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(this.storage?samples:data.rows,this.previewRows),stage:'完整保存数据按显式粒度关联展开，配方可重算；仍需范围、计算分量及实际文件核验'};
  }
- async period(args){
+ async period(args){return this.work('period',args,()=>this._period(args));}
+ async _period(args){
   await this.check();const data=await buildPeriodDataset(args,ref=>this.restore(ref),{check:()=>this.check(),maxRows:this.maxRows}),ref='dataset-'+randomUUID();
   if(this.storage)await this.storage.save(ref,data,data.snapshotId,data.readAt);await this.check();this.remember(ref,data);
-  return {datasetRef:ref,dataHash:hash(data),complete:true,rowCount:data.rows.length,columns:data.columns,numericColumns:data.numericColumns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),stage:'完整对象期间表已生成并精确累计；需独立基准核对及原问题审阅后交付'};
+  return {datasetRef:ref,dataHash:(await datasetJsonStatsCooperative(data,tick)).hash,complete:true,rowCount:data.rows.length,columns:data.columns,numericColumns:data.numericColumns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),stage:'完整对象期间表已生成并精确累计；需独立基准核对及原问题审阅后交付'};
  }
- async window(args){
+ async window(args){return this.work('window',args,()=>this._window(args));}
+ async _window(args){
   await this.check();const data=await buildWindowDataset(args,ref=>this.restore(ref),{check:()=>this.check()}),ref='dataset-'+randomUUID();
   if(this.storage)await this.storage.save(ref,data,data.snapshotId,data.readAt);await this.check();this.remember(ref,data);
-  return {datasetRef:ref,dataHash:hash(data),complete:true,rowCount:data.rows.length,columns:data.columns,numericColumns:data.numericColumns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),stage:'完整主对象的所有显式窗口已一次去重统计，保留零发生组；仍需独立核验与原问题审阅'};
+  return {datasetRef:ref,dataHash:(await datasetJsonStatsCooperative(data,tick)).hash,complete:true,rowCount:data.rows.length,columns:data.columns,numericColumns:data.numericColumns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),stage:'完整主对象的所有显式窗口已一次去重统计，保留零发生组；仍需独立核验与原问题审阅'};
  }
  async verifyDerived(data,validation={}){await verifyPeriodDataset(data,ref=>this.restore(ref),Object.assign(validation,{check:()=>this.check(),maxRows:this.maxRows,openRows:this.storage?ref=>this.openTransformRows(ref):undefined}));}
  async rawEvidence(data,column,validation={},ref){
@@ -420,20 +479,42 @@ export class ReportDatasets {
    return w?{...w,count:lookup.fields.find(f=>f.column===w.count)?.as,denominator:lookup.fields.find(f=>f.column===w.denominator)?.as}:null;
   }return null;
  }
- async compose(args){
+ async compose(args){return this.work('compose',args,()=>this._compose(args));}
+ async _compose(args){
   if(!args||Object.keys(args).some(k=>!['sources','columns','population','rowOrder'].includes(k)))throw new ReportInputError('compose_report存在未支持的参数；未忽略或执行。显式未归类等维度请extend_dimension后用population，不能使用appendRows');
   const validation={};
   await this.check();if(!this.directory)throw new ReportInputError('本次执行未配置报表输出目录');
   if(!Array.isArray(args.sources)||!args.sources.length||!Array.isArray(args.columns)||!args.columns.length)throw new ReportInputError('报表需要非空来源和列定义');
   try{args={...args,columns:reportColumns(args.columns,this.originalQuestion)};}catch(error){throw new ReportInputError(error.message);}
-  const sources=new Map();let keys=new Set();
+  const sources=new Map(),single=args.sources.length===1&&!args.population;
+  const streamSource=external()&&single&&args.rowOrder==='source';
+  let keys=single?null:rowSet(null,{sortable:args.rowOrder!=='source'}),streamed;
+  const invalidKey=()=>{throw new ReportInputError('来源主键为空或重复，不能直接拼接金额；请先按同一业务对象粒度汇总');};
   for(const s of args.sources){
    if(!s||!/^s[0-9]+$/.test(s.name)||sources.has(s.name))throw new ReportInputError('来源name必须为不重复的s1、s2等');
    const data=await this.restore(s.datasetRef);if(!data?.complete||!data.columns.includes(s.keyColumn))throw new ReportInputError('来源必须为本任务完整数据集，并指定实际业务主键列');
-   const map=new Map();for(const row of data.rows){const key=row[s.keyColumn];if(key===null||key===''||map.has(key))throw new ReportInputError('来源主键为空或重复，不能直接拼接金额；请先按同一业务对象粒度汇总');map.set(key,row);keys.add(key);}
+   const index=bulkIndex(invalidKey,{sortable:single&&args.rowOrder!=='source'});
+   for(const row of data.rows){
+    if(index.map.size%4096===0)await tick();
+    const key=row[s.keyColumn];
+    if(key==null||key==='')invalidKey();
+    index.append(key,streamSource?null:row);
+    if(!single&&!args.population)keys.add(key);
+   }
+   let map=index.seal();
+   if(single)keys=map;
+   if(streamSource){
+    // With one source in source order, keep just the current row. Re-reading
+    // a verified lazy block also verifies its digest before yielding the key.
+    let current;
+    streamed=sequence(data.rows.length,function*(){
+     for(const row of data.rows){current=row;yield row[s.keyColumn];}
+    });
+    map={get(k){if(!current||current[s.keyColumn]!==k)invalidKey();return current;}};
+   }
    await this.verifyDerived(data,validation);sources.set(s.name,{...data,map});
   }
-  if(args.population){const population=await this.restore(args.population.datasetRef);if(!population?.complete||!population.columns.includes(args.population.keyColumn))throw new ReportInputError('population需要完整范围数据集及主键');keys=uniqueKeys(population,args.population.keyColumn);}
+  if(args.population){const population=await this.restore(args.population.datasetRef);if(!population?.complete||!population.columns.includes(args.population.keyColumn))throw new ReportInputError('population需要完整范围数据集及主键');keys=await uniqueKeys(population,args.population.keyColumn,{sortable:args.rowOrder!=='source'});}
   if(keys.size>this.maxRows)throw new ReportInputError('合并后超过报表行数上限；未生成文件');
   const headers=args.columns.map(c=>c?.label);if(headers.some(x=>typeof x!=='string'||!x.trim()||x.length>80)||new Set(headers).size!==headers.length)throw new ReportInputError('列标题应唯一且不超过80字符');
   const expandWindow=async e=>{
@@ -476,39 +557,52 @@ export class ReportDatasets {
    const values=e.args.map(x=>decimal(evaluate(x,key)));let v=values[0];for(const n of values.slice(1))v=e.op==='add'?v+n:e.op==='subtract'?v-n:v<n?v:n;return format(v);
   };
   if(args.rowOrder!==undefined&&!['key','source'].includes(args.rowOrder))throw new ReportInputError('rowOrder仅支持key或source，source保留完整来源/显式population的行顺序');
-  const orderedKeys=args.rowOrder==='source'?[...keys]:[...keys].sort();
+  const ordered=streamed??orderedKeys(keys,args.rowOrder!=='source');
   const totalsConfig=args.columns.flatMap((c,i)=>['add','subtract','min'].includes(c.value.op)||c.total===true
    ?[{label:c.label,index:i,empty:c.value.op==='field'&&c.value.missing==='empty',sum:0n,known:false}]:[]);
-  const datasetRef=`dataset-${randomUUID()}`,composed={rows:[],columns:headers,complete:true,numericColumns:args.columns.filter(c=>c.total===true||['add','subtract','min','divide'].includes(c.value.op)||(c.value.op==='field'&&sources.get(c.value.source).numericColumns?.includes(c.value.column))).map(c=>c.label)};
+  let datasetRef=`dataset-${randomUUID()}`;const composed={rows:[],columns:headers,complete:true,numericColumns:args.columns.filter(c=>c.total===true||['add','subtract','min','divide'].includes(c.value.op)||(c.value.op==='field'&&sources.get(c.value.source).numericColumns?.includes(c.value.column))).map(c=>c.label)};
   const previewRows=[],previewLimit=this.previewRows;
-  function* rows(){
-   for(const key of orderedKeys){
-    const row=args.columns.map(c=>evaluate(c.value,key));
+  const compute=key=>args.columns.map(c=>evaluate(c.value,key));
+  function account(row){
     for(const total of totalsConfig){
      const value=row[total.index];
      if(total.empty&&value==='')continue;
      total.sum+=decimal(value);total.known=true;
     }
-    composed.rows.push(Object.fromEntries(headers.map((h,i)=>[h,row[i]])));
     if(previewRows.length<previewLimit)previewRows.push(row);
+  }
+  function* rows(){
+   for(const key of ordered){
+    const row=compute(key);account(row);
+    composed.rows.push(Object.fromEntries(headers.map((h,i)=>[h,row[i]])));
     yield row;
    }
   }
   const snapshotIds=[...new Set([...sources.values()].map(d=>d.snapshotId))].sort(),snapshotId=snapshotIds.length===1?snapshotIds[0]:createHash('sha256').update(JSON.stringify(snapshotIds)).digest('hex');
   const readAt=[...sources.values()].map(d=>d.readAt).filter(Boolean).sort()[0]??new Date().toISOString();
-  const id=`report-${randomUUID()}`,filename=id+'.csv';await this.check();await mkdir(this.directory,{recursive:true,mode:0o700});
+  let id=`report-${randomUUID()}`,filename=id+'.csv';await this.check();await mkdir(this.directory,{recursive:true,mode:0o700});
   const temp=path.join(this.directory,filename+'.tmp'),file=path.join(this.directory,filename);
-  const rowCount=orderedKeys.length,large=this.storage&&rowCount>=10000;
+  const rowCount=ordered.length,large=this.storage&&(external()||rowCount>=10000);
   let fileDigest,dataHash;
   const attachDraft=()=>{
   composed.readThroughAt=[...sources.values()].map(d=>d.readThroughAt??d.readAt).sort().at(-1);
   composed.authorizedDatasetScopes=this.datasetScopes;
-  composed.reportDraft={...(args.population?{population:args.population}:{}),...(args.rowOrder?{rowOrder:args.rowOrder}:{}),keys:orderedKeys,file:{id,filename,...fileDigest,rowCount,complete:true},sources:args.sources,columns:args.columns,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId}))};
+  composed.reportDraft={...(args.population?{population:args.population}:{}),...(args.rowOrder?{rowOrder:args.rowOrder}:{}),keys:ordered,file:{id,filename,...fileDigest,rowCount,complete:true},sources:args.sources,columns:args.columns,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId}))};
    return composed;
   };
-  const check=()=>this.check();
+  const check=()=>this.check(),binding=large&&reportBinding(this);
+  let resumed=0;
   try{
-   if(large){
+   if(binding){
+    const out=await writeResumableDraft(this,args,binding,{
+     ordered,headers,evaluate:compute,account,empty:{...composed},readAt,snapshotId,datasetRef,id,
+     attach(ref,report,description){
+      datasetRef=ref;id=report;filename=id+'.csv';fileDigest=description;
+      return attachDraft();
+     }
+    });
+    dataHash=out.dataHash;resumed=out.resumed;
+   }else if(large){
     // One pass over the ordered keys. Each CSV chunk drains only the rows
     // which produced those bytes; the store publishes its manifest last.
     const digest=rowDigest(composed),csv=createHash('sha256');
@@ -536,33 +630,35 @@ export class ReportDatasets {
     if(this.storage){await check();await this.storage.save(datasetRef,composed,snapshotId,readAt);}
     this.remember(datasetRef,{...composed,snapshotId,readAt});
    }
-  }catch(error){await rm(temp,{force:true});await rm(file,{force:true});throw error;}
+  }catch(error){if(!binding){await rm(temp,{force:true});await rm(file,{force:true});}throw error;}
   await check();this.files++;
   const totals=Object.fromEntries(totalsConfig.map(total=>[total.label,total.empty&&!total.known?null:format(total.sum)]));
-  return {datasetRef,dataHash,readAt,snapshotId,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId})),snapshotConsistency:new Set([...sources.values()].map(d=>d.snapshotId)).size>1?'multiple_read_times':'single_transaction',complete:true,truncated:false,rowCount,columns:headers,totals,preview:preview(previewRows,this.previewRows),draftFile:composed.reportDraft.file,finalization:await this.finalizationHints(composed,sources),stage:'CSV草稿已生成，尚不可交付；先用finalize_report核验原要求、完整对象范围及各计算分量合计'};
+  return {datasetRef,dataHash,...(resumed?{resumedPartitions:resumed}:{}),readAt,snapshotId,sourceSnapshots:[...sources].map(([name,data])=>({name,readAt:data.readAt,snapshotId:data.snapshotId})),snapshotConsistency:new Set([...sources.values()].map(d=>d.snapshotId)).size>1?'multiple_read_times':'single_transaction',complete:true,truncated:false,rowCount,columns:headers,totals,preview:preview(previewRows,this.previewRows),draftFile:composed.reportDraft.file,finalization:await this.finalizationHints(composed,sources),stage:'CSV草稿已生成，尚不可交付；先用finalize_report核验原要求、完整对象范围及各计算分量合计'};
  }
- async enrich(args){
+ async enrich(args){return this.work('enrich',args,()=>this._enrich(args));}
+ async _enrich(args){
   await this.check();const base=await this.restore(args.datasetRef);
   if(!base?.complete||!base.columns.includes(args.keyColumn)||!Array.isArray(args.lookups)||!args.lookups.length)throw new ReportInputError('enrich_dataset需要完整主数据集、实际主键和非空lookups');
-  uniqueKeys(base,args.keyColumn);
-  const rows=base.rows.map(row=>({...row})),columns=[...base.columns],lookupChecks=[],inputs=[base],numericColumns=[...(base.numericColumns??[])];
+  await uniqueKeys(base,args.keyColumn);
+  let rows=base.rows;const columns=[...base.columns],lookupChecks=[],inputs=[base],numericColumns=[...(base.numericColumns??[])];
   for(const lookup of args.lookups){
    await this.check();if(!lookup||typeof lookup!=='object'||Array.isArray(lookup))throw new ReportInputError('lookup必须为对象');const right=await this.restore(lookup.datasetRef);
    if(!/^[a-z][a-z0-9_]{0,19}$/.test(lookup.name??'')||!right?.complete||!columns.includes(lookup.sourceColumn)||!right.columns.includes(lookup.targetColumn)||!['empty','error'].includes(lookup.missing)||!Array.isArray(lookup.fields)||!lookup.fields.length||lookup.fields.some(f=>!f||typeof f!=='object'||Array.isArray(f)))throw new ReportInputError('lookup需要唯一名称、实际关联列、非空字段以及明确missing=empty或error');
    const outputs=lookup.fields.map(f=>f.as),status=lookup.name+'_status';
    if(lookup.fields.some(f=>!right.columns.includes(f.column)||typeof f.as!=='string'||!f.as.trim()||f.as.length>80||['__proto__','constructor','prototype'].includes(f.as))||outputs.includes(status)||columns.includes(status)||new Set(outputs).size!==outputs.length||outputs.some(c=>columns.includes(c)))throw new ReportInputError('lookup字段无效、重复或试图覆盖已有列');
-   const index=new Map();for(const row of right.rows){const key=row[lookup.targetColumn];if(key===null||key==='')continue;if(index.has(key))throw new ReportInputError('lookup关联键重复，不能猜测选哪条记录或重复累计；enrich_dataset只查唯一维度。一对多明细须用linked_group_dataset按明细粒度分组，保留无明细主对象用join.type=left；核实关联键及右表筛选，不可去重丢记录');index.set(key,row);}
+   const index=rowMap();for(const row of right.rows){const key=row[lookup.targetColumn];if(key===null||key==='')continue;if(index.has(key))throw new ReportInputError('lookup关联键重复，不能猜测选哪条记录或重复累计；enrich_dataset只查唯一维度。一对多明细须用linked_group_dataset按明细粒度分组，保留无明细主对象用join.type=left；核实关联键及右表筛选，不可去重丢记录');index.set(key,row);}
    if(lookup.fallbackKey!==undefined&&(typeof lookup.fallbackKey!=='string'||!lookup.fallbackKey||lookup.fallbackKey.length>2000||!index.has(lookup.fallbackKey)))throw new ReportInputError('fallbackKey必须指向本次完整维度数据中实际存在且唯一的默认配置，不能猜测或填常量');
-   let matchedCount=0,fallbackCount=0;const unmatched=[];
-   for(const row of rows){const specific=index.get(row[lookup.sourceColumn]),fallback=!specific&&lookup.fallbackKey!==undefined?index.get(lookup.fallbackKey):null,found=specific??fallback;if(specific)matchedCount++;else if(fallback)fallbackCount++;else unmatched.push(row[args.keyColumn]);for(const f of lookup.fields){const value=found?found[f.column]:'';row[f.as]=value;}row[status]=specific?'已匹配':fallback?'沿用默认配置':'未匹配';}
-   const joinDiagnostic=unmatched.length?{sourceColumn:lookup.sourceColumn,targetColumn:lookup.targetColumn,sourceValuePreview:[...new Set(rows.filter(row=>!index.has(row[lookup.sourceColumn])).map(row=>row[lookup.sourceColumn]))].slice(0,this.previewRows),targetValuePreview:[...index.keys()].slice(0,this.previewRows),note:'关联值来自已保存数据；核对编码列/名称列和实际类型，不扩大授权，不将未匹配补零'}:undefined;
+   let matchedCount=0,fallbackCount=0;const unmatched=rowList(),misses=new Set(),joined=rowList();
+   for(const input of rows){if(joined.length%4096===0)await tick();const row={...input};const specific=index.get(row[lookup.sourceColumn]),fallback=!specific&&lookup.fallbackKey!==undefined?index.get(lookup.fallbackKey):null,found=specific??fallback;if(specific)matchedCount++;else if(fallback)fallbackCount++;else unmatched.push(row[args.keyColumn]);for(const f of lookup.fields){const value=found?found[f.column]:'';row[f.as]=value;}row[status]=specific?'已匹配':fallback?'沿用默认配置':'未匹配';if(!specific&&misses.size<this.previewRows)misses.add(row[lookup.sourceColumn]);joined.push(row);}
+   rows=joined;
+   const joinDiagnostic=unmatched.length?{sourceColumn:lookup.sourceColumn,targetColumn:lookup.targetColumn,sourceValuePreview:[...misses],targetValuePreview:sequence(index.size,()=>index.keys()).slice(0,this.previewRows),note:'关联值来自已保存数据；核对编码列/名称列和实际类型，不扩大授权，不将未匹配补零'}:undefined;
    if(unmatched.length&&lookup.missing==='error')throw new ReportInputError(`lookup ${lookup.name}有${unmatched.length}个对象未匹配；核对关联键或明确允许保留空值；${JSON.stringify(joinDiagnostic)}`);
    columns.push(...outputs,status);numericColumns.push(...lookup.fields.filter(f=>right.numericColumns?.includes(f.column)).map(f=>f.as));lookupChecks.push({name:lookup.name,matchedCount,...(joinDiagnostic?{joinDiagnostic}:{}),...(lookup.fallbackKey!==undefined?{fallbackCount,fallbackKey:lookup.fallbackKey}:{}),unmatchedCount:unmatched.length,unmatchedKeys:unmatched.slice(0,this.previewRows),previewLimited:unmatched.length>this.previewRows});inputs.push(right);
   }
   const data={rows,columns,numericColumns,complete:true,readThroughAt:inputs.map(d=>d.readThroughAt??d.readAt).sort().at(-1),derivation:{kind:'left_lookup',datasetRef:args.datasetRef,keyColumn:args.keyColumn,lookups:args.lookups,lookupChecks}};
   const readAt=inputs.map(d=>d.readAt).sort()[0],snapshotIds=[...new Set(inputs.map(d=>d.snapshotId))].sort(),snapshotId=snapshotIds.length===1?snapshotIds[0]:hash(snapshotIds),ref='dataset-'+randomUUID();
   await this.check();if(this.storage)await this.storage.save(ref,data,snapshotId,readAt);await this.check();this.remember(ref,{...data,readAt,snapshotId});
-  return {datasetRef:ref,dataHash:hash({rows,columns,numericColumns}),readAt,snapshotId,complete:true,rowCount:rows.length,columns,lookupChecks,preview:preview(rows,this.previewRows),stage:'主对象完整保留，维度字段已组合；未匹配和多时点不代表业务数据已验收'};
+  return {datasetRef:ref,dataHash:(await datasetJsonStatsCooperative({rows,columns,numericColumns},tick)).hash,readAt,snapshotId,complete:true,rowCount:rows.length,columns,lookupChecks,preview:preview(rows,this.previewRows),stage:'主对象完整保留，维度字段已组合；未匹配和多时点不代表业务数据已验收'};
  }
  async refresh(args,{begin,reload,finishSql}){
   await this.check();if(!Array.isArray(args.checks)||typeof args.populationRef!=='string')throw new ReportInputError('refresh_report需要与finalize_report相同的范围、列定义及独立基准参数');
@@ -613,7 +709,14 @@ export class ReportDatasets {
   const final=await this.finalize({...args,datasetRef:refreshedDatasetRef,populationRef:mapped.get(args.populationRef),checks:args.checks.map(c=>({...c,referenceRef:mapped.get(c.referenceRef)}))});
   return {...final,refreshedDatasetRef,refresh:{sourceCount:rawCount,mode:[...graph].some(([ref,d])=>d.recipe && (d.recipe.tool==='mongo_dataset'||(this.sourceScopes.get(ref)??this.scope)!==this.scope))?'renewed_authorized_sources_with_read_times':'new_readonly_transaction',previousDatasetRef:args.datasetRef},stage:'已按各授权来源集中刷新、重算并通过程序核验；跨来源不是同一事务，仍需按原问题审阅'};
  }
- async finalize(args){
+ async recoverReports(){
+  await this.check();
+  if(!this.directory||!this.job)return [];
+  try{await lstat(path.join(this.directory,'pending-reports'));}catch(e){if(e.code==='ENOENT')return [];throw e;}
+  return this.work('recover',{},()=>pendingReports(this));
+ }
+ async finalize(args){return this.work('finalize',args,()=>this._finalize(args));}
+ async _finalize(args){
   const validation={};
   await this.check();const data=await this.readDatasetRange(args.datasetRef,0,0),draft=data?.reportDraft;
   if(!draft)throw new ReportInputError('finalize_report需要本任务compose_report产生的草稿引用');
@@ -629,10 +732,19 @@ export class ReportDatasets {
   let populationBase=periodPopulation?await this.restore(population.derivation.args.populationRef):population;
   const populationVisited=new Set();while(['dataset_summary','dataset_transform','dataset_relation','dimension_extension','random_sample'].includes(populationBase?.derivation?.kind)){const ref=populationBase.derivation.args.datasetRef;if(populationVisited.has(ref))throw new ReportInputError('范围依赖循环');populationVisited.add(ref);populationBase=await this.describeEvidence(ref);}
   if(!population?.complete||population.reportDraft||!(populationBase?.queryHash&&populationBase.queryDefinition||[1,2].includes(populationBase?.inputEvidence?.version)&&populationBase.inputEvidence.kind==='native-cloud-sheet'&&populationBase.inputEvidence.rowKey===args.populationKey&&populationBase.inputEvidence.rowCount===(populationBase.rowCount??populationBase.rows.length))||!population.columns.includes(args.populationKey))throw new ReportInputError('完整对象范围必须来自独立原始查询数据集，不能拿草稿自身当覆盖证明；期间覆盖请从原始对象集合单独period_dataset，sources=[]，populationKey使用其period_key；inspect_dataset的finalization.populationCandidates和populationPlans可定位已有来源及范围，不需重查整套数据');
-  const expected=uniqueKeys(population,args.populationKey);
-  if(!Array.isArray(draft.keys)||draft.keys.length!==data.rowCount||new Set(draft.keys).size!==draft.keys.length||draft.keys.some(k=>typeof k!=='string'||!k))throw new ReportInputError('草稿缺少完整内部主键索引；重新生成草稿后核验');
-  const actual=new Set(draft.keys),missing=[...expected].filter(k=>!actual.has(k)),extra=[...actual].filter(k=>!expected.has(k));
-  if(missing.length||extra.length)throw new ReportInputError(`清单覆盖未通过：应有${expected.size}个对象，实际${actual.size}个；遗漏${missing.length}个、多出${extra.length}个。补齐后重做草稿，不能把单户抽样当完整清单。`);
+  const expected=await uniqueKeys(population,args.populationKey);
+  const ids=draftKeys(args.datasetRef,draft,this.storage?.root);
+  const invalidKey=()=>{throw new ReportInputError('草稿缺少完整内部主键索引；重新生成草稿后核验');};
+  const scan=bulkKeys(invalidKey);
+  let visited=0;
+  for(const key of ids){
+   if(typeof key!=='string'||!key)invalidKey();
+   scan.append(key);if(++visited%4096===0)await tick();
+  }
+  const actual=scan.seal();
+  if(actual.size!==data.rowCount)throw new ReportInputError('草稿缺少完整内部主键索引；重新生成草稿后核验');
+  const missing=difference(expected,actual,0).count,extra=difference(actual,expected,0).count;
+  if(missing||extra)throw new ReportInputError(`清单覆盖未通过：应有${expected.size}个对象，实际${actual.size}个；遗漏${missing}个、多出${extra}个。补齐后重做草稿，不能把单户抽样当完整清单。`);
   const sources=new Map();for(const s of draft.sources){const source=s.datasetRef===args.populationRef?population:await this.restore(s.datasetRef);if(source)await this.verifyDerived(source,validation);if(!source?.complete)throw new ReportInputError('来源已失效，需要重新取数');sources.set(s.name,source);}
   const required=new Set();
   const leaves=(e,numeric)=>{if(e.op==='concat')return;if(e.op==='field'&&numeric)required.add(e.source+':'+e.column);for(const child of e.args??[])leaves(child,true);};
@@ -671,31 +783,33 @@ export class ReportDatasets {
     // with no object key cannot prove which object it describes, even for one row.
     const refKey=c.referenceKey??(ref.columns.includes(sourceKey)?sourceKey:ref.derivation?.args?.rowKey??'group_key');
     if(!ref.columns.includes(refKey))throw new ReportInputError(`窗口基准键不存在：source=${c.source}, sourceKey=${sourceKey}, referenceRef=${c.referenceRef}, referenceKey=${refKey}；需要不同原始查询、同对象键的完整基准，可用带键原始聚合或独立window_dataset；无对象键的总计不能证明逐对象结果。显式指定实际referenceKey，不重查已有来源`);
-    const index=new Map(ref.rows.map(row=>[row[refKey],row])),sourceKeys=new Set(source.rows.filter(row=>expected.has(row[sourceKey])).map(row=>row[sourceKey]));
-    if(index.size!==ref.rows.length||[...sourceKeys].some(key=>!index.has(key)))throw new ReportInputError(`窗口独立基准范围重复或不完整：source=${c.source}, sourceKey=${sourceKey}, referenceKey=${refKey}, sourceObjects=${sourceKeys.size}, referenceObjects=${index.size}；核对键名及类型，referenceKey可显式指定`);
+    const index=indexRows(ref.rows,refKey),sourceKeys=rowSet();for(const row of source.rows)if(expected.has(row[sourceKey]))sourceKeys.add(row[sourceKey]);
+    if(index.size!==ref.rows.length||difference(sourceKeys,index).count)throw new ReportInputError(`窗口独立基准范围重复或不完整：source=${c.source}, sourceKey=${sourceKey}, referenceKey=${refKey}, sourceObjects=${sourceKeys.size}, referenceObjects=${index.size}；核对键名及类型，referenceKey可显式指定`);
     for(const row of source.rows)if(expected.has(row[sourceKey])){const other=index.get(row[sourceKey]);if(!other||decimal(row[c.column])!==decimal(other[c.referenceColumn]))throw new ReportInputError(`窗口独立基准逐对象数值不一致，不能用总数相等代替：source=${c.source}, column=${c.column}, sourceKey=${sourceKey}, referenceKey=${refKey}, object=${JSON.stringify(row[sourceKey])}, actual=${row[c.column]}, reference=${other?.[c.referenceColumn]??'未匹配'}；仅修正本分量，不重查已保存来源`);}
    }
    if(source.derivation?.kind==='period_grid'){
     if(ref.derivation?.kind!=='period_grid')throw new ReportInputError('期间金额需独立查询后按相同对象期间规则展开的基准，不能用全年总数代替累计行核验');
-    const refKey=ref.derivation.args.rowKey??'period_key',index=new Map(ref.rows.map(row=>[row[refKey],row]));
+    const refKey=ref.derivation.args.rowKey??'period_key',index=indexRows(ref.rows,refKey);
     for(const row of source.rows)if(expected.has(row[sourceKey])){const other=index.get(row[sourceKey]);if(!other||row[c.column]!==other[c.referenceColumn])throw new ReportInputError('期间分量逐行核对不一致，检查对象、期间、空值、累计和独立来源口径');}
-    if(index.size!==expected.size||[...expected].some(k=>!index.has(k)))throw new ReportInputError('期间独立基准覆盖不完整');
+    if(index.size!==expected.size||difference(expected,index).count)throw new ReportInputError('期间独立基准覆盖不完整');
    }
 
    const uses=[];const findUses=e=>{if(e.op==='concat')return;if(e.op==='field'&&e.source===c.source&&e.column===c.column)uses.push(e);for(const child of e.args??[])findUses(child);};draft.columns.forEach(col=>findUses(col.value));
    const missingPolicy=uses.length&&uses.every(e=>e.missing==='zero')?'zero':uses.length&&uses.every(e=>e.missing==='empty')?'empty':'error';
-   const sum=(d,col,filter=()=>true,policy='error')=>{
+   const sum=async(d,col,filter=()=>true,policy='error')=>{
     let value=0n,known=0,missing=0;
-    for(const [i,row] of d.rows.entries())if(filter(row)){
+    for(const [i,row] of d.rows.entries()){
+     if(i%4096===0)await tick();
+     if(!filter(row))continue;
      if(row[col]===null){missing++;if(policy==='error')throw new ReportInputError(`分量${col}第${i+1}行为空；须明确保留空值或有业务依据补零，不能当作金额格式错误反复重查`);continue;}
      try{value+=decimal(row[col]);known++;}catch{throw new ReportInputError(`分量${col}第${i+1}行不是受支持的精确金额；核对类型/精度，不输出原值，不通过改精度或补零绕过`);}
     }
     return {value,known,missing};
    };
-   const actual=sum(source,c.column,row=>expected.has(row[sourceKey]),missingPolicy),reference=sum(ref,c.referenceColumn,()=>true,missingPolicy==='empty'?'empty':'error');
+   const actual=await sum(source,c.column,row=>expected.has(row[sourceKey]),missingPolicy),reference=await sum(ref,c.referenceColumn,()=>true,missingPolicy==='empty'?'empty':'error');
    if(Boolean(actual.known)!==Boolean(reference.known))throw new ReportInputError(`分量与独立基准的已知金额范围不一致；全为空不能当作已知零合计；${diagnostic}；sourceKnown=${actual.known}, sourceMissing=${actual.missing}, referenceKnown=${reference.known}, referenceMissing=${reference.missing}；核对已声明口径与实际筛选，不把未知费用替换为零`);
    if(actual.value!==reference.value)throw new ReportInputError(`分量合计不一致：${name}为${format(actual.value)}，独立基准为${format(reference.value)}；不能交付，先核对期间、状态、费用范围及关联重复。`);
-   times.push(ref);totals.push({name,total:missingPolicy==='empty'&&!actual.known?null:format(actual.value),referenceRef:c.referenceRef,referenceColumn:c.referenceColumn,evidence:c.evidence,...(actual.missing||reference.missing?{knownCount:actual.known,missingCount:actual.missing,referenceMissingCount:reference.missing,missingPolicy,note:missingPolicy==='empty'?'仅核对已知金额合计，空值保留为空，不代表零或完整金额已知':'缺失按明确补零规则处理'}:{})});proofs.push({datasetRef:c.referenceRef,dataHash:hash(ref),queryHash:ref.queryHash});
+   times.push(ref);totals.push({name,total:missingPolicy==='empty'&&!actual.known?null:format(actual.value),referenceRef:c.referenceRef,referenceColumn:c.referenceColumn,evidence:c.evidence,...(actual.missing||reference.missing?{knownCount:actual.known,missingCount:actual.missing,referenceMissingCount:reference.missing,missingPolicy,note:missingPolicy==='empty'?'仅核对已知金额合计，空值保留为空，不代表零或完整金额已知':'缺失按明确补零规则处理'}:{})});proofs.push({datasetRef:c.referenceRef,dataHash:(await datasetJsonStatsCooperative(ref,tick)).hash,queryHash:ref.queryHash});
    }catch(error){
     // Collect correctable component problems in one pass. Authorization, IO and
     // integrity failures must still abort immediately; no receipt is written.
@@ -710,11 +824,8 @@ export class ReportDatasets {
   const info=await lstat(path.join(this.directory,draft.file.filename));
   if(!info.isFile()||info.isSymbolicLink()||info.size!==draft.file.bytes||await hashFile(path.join(this.directory,draft.file.filename))!==draft.file.sha256)throw new ReportInputError('草稿文件已变化，不能交付');
   const receipt={version:1,datasetRef:args.datasetRef,formulas:draft.columns,status:'verified',originalQuestion:this.originalQuestion,verifiedAt:new Date().toISOString(),file:draft.file,requirement:args.requirement,scopeEvidence:args.scopeEvidence,columnRules:args.columnRules,coverage:{populationRef:args.populationRef,populationKey:args.populationKey,rowCount:actual.size},totals,sources:[...sources].map(([name,d])=>({name,dataHash:hash(d),queryHash:d.queryHash,queryDefinition:queryPreview(d.queryDefinition),derivation:d.derivation,readAt:d.readAt,snapshotId:d.snapshotId})),proofs,readWindow:{earliest:new Date(Math.min(...timestamps)).toISOString(),latest:new Date(Math.max(...timestamps)).toISOString(),spreadMs:Math.max(...timestamps)-Math.min(...timestamps),maxSpreadMs:this.snapshotWindowMs},snapshotNote:this.snapshotWindowMs===null?'记录全部来源真实取数起止时间，未设置固定跨来源时间窗口；不代表同一事务，业务定义仍须审阅。':'按管理员配置的取数窗口核验，不代表多轮属于同一事务；业务定义依据由Agent核实，程序不能理解并证明业务语义正确。'};
-  const body=JSON.stringify(receipt);
-  const file=path.join(this.directory,draft.file.id+'.verification.json'),temp=file+'.tmp';
-  try{await lstat(file);throw new ReportInputError('该草稿已定稿；修改口径请重新compose_report，保留旧核验记录');}catch(error){if(error.code!=='ENOENT')throw error;}
-  try{await this.check();await writeFile(temp,body,{flag:'wx',mode:0o600});await this.check();await rename(temp,file);await this.check();}catch(error){await rm(temp,{force:true});throw error;}
-  return {exportFile:{...draft.file,verificationHash:createHash('sha256').update(body).digest('hex')},coverage:receipt.coverage,totals,readWindow:receipt.readWindow,snapshotNote:receipt.snapshotNote,stage:'列、对象覆盖和计算分量合计核验通过；业务语义仍以所列依据为准，可在最终任务通过后回复文件'};
+  const registered=await publishReceipt(this,receipt,args);
+  return {...registered,coverage:receipt.coverage,totals,readWindow:receipt.readWindow,snapshotNote:receipt.snapshotNote,stage:'列、对象覆盖和计算分量合计核验通过；业务语义仍以所列依据为准，可在最终任务通过后回复文件'};
  }
  clear(){this.collected.clear();this.datasets.clear();this.bytes=0;}
 }
@@ -725,7 +836,17 @@ function format(n){const sign=n<0n?'-':'';if(n<0n)n=-n;const frac=String(n%scale
 function preview(rows,limit){const out=[];let bytes=0;for(const row of rows.slice(0,limit)){bytes+=Buffer.byteLength(JSON.stringify(row));if(bytes>8000)break;out.push(row);}return out;}
 
 const hash=datasetHash;
-function uniqueKeys(data,column){const keys=new Set();for(const row of data.rows){const key=row[column];if(typeof key!=='string'||!key||keys.has(key))throw new ReportInputError('覆盖核验主键必须为非空唯一字符串；同一对象多月份/分类不是唯一维度，不要丢弃重复行；一对多请用linked_group_dataset按实际明细粒度分组，保留无明细主对象用join.type=left');keys.add(key);}return keys;}
+async function uniqueKeys(data,column,options){
+ const invalid=()=>{throw new ReportInputError('覆盖核验主键必须为非空唯一字符串；同一对象多月份/分类不是唯一维度，不要丢弃重复行；一对多请用linked_group_dataset按实际明细粒度分组，保留无明细主对象用join.type=left');};
+ const keys=bulkKeys(invalid,options);let n=0;
+ for(const row of data.rows){
+  const key=row[column];if(typeof key!=='string'||!key)invalid();
+  keys.append(key);if(++n%4096===0)await tick();
+ }
+ return keys.seal();
+}
 function queryPreview(definition){return definition?{sql:definition.sql.slice(0,200),params:definition.params.slice(0,3).map(v=>v.slice(0,80)),limited:definition.sql.length>200||definition.params.length>3||definition.params.some(v=>v.length>80)}:undefined;}
 
 function requiredChecks(data){const required=new Map();const walk=(e,numeric)=>{if(e.op==='concat')return;if(e.op==='field'&&numeric)required.set(e.source+':'+e.column,{source:e.source,column:e.column});for(const c of e.args??[])walk(c,true);};for(const c of data.reportDraft.columns)walk(c.value,data.numericColumns?.includes(c.label)||c.total===true);return [...required.values()];}
+
+function indexRows(rows,column){const index=rowMap();for(const row of rows)index.set(row[column],row);return index;}

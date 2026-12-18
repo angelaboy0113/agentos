@@ -1,10 +1,11 @@
+import {localeEntries,rowList,rowMap,rowSet,rowGroups,tick} from './report-workspace.js';
 import {sampleDataset} from './dataset-sample.js';
 import {extendDimension} from './dimension-extension.js';
 import {datasetHash} from './dataset-json.js';
 import {buildWindowDataset} from './window-dataset.js';
 import {normalizeCalendarPeriod} from './calendar-period.js';
 export {normalizeCalendarPeriod} from './calendar-period.js';
-import {summarizeDataset} from './dataset-summary.js';
+import {summarizeInWorkspace} from './dataset-summary.js';
 import {streamDatasetTransform,transformDataset,transformVersions} from './dataset-transform.js';
 import {buildRelationalDataset} from './dataset-relation.js';
 import {createHash} from 'node:crypto';
@@ -43,42 +44,54 @@ export async function buildPeriodDataset(args,load,{check=async()=>{},maxRows=Nu
  const periods=periodValues(args.period),periodSet=new Set(periods),rowKey=args.rowKey??'period_key';
  const columns=[...population.columns,args.period.column,rowKey];if(!field(rowKey)||new Set(columns).size!==columns.length)bad('期间或组合键输出列与原字段重复');
  if(!Array.isArray(args.sources))bad('sources必须为数组；仅生成完整期间范围时传空数组');
- const populationMap=new Map();for(const row of population.rows){const k=key(row,args.keyColumns);if(populationMap.has(k))bad('主对象关联键重复，先核对粒度，不能静默去重');populationMap.set(k,row);}
+ const populationMap=rowMap();for(const row of population.rows){if(!(populationMap.size%2048))await tick();const k=key(row,args.keyColumns);if(populationMap.has(k))bad('主对象关联键重复，先核对粒度，不能静默去重');populationMap.set(k,row);}
  if(!Number.isSafeInteger(population.rows.length*periods.length)||population.rows.length*periods.length>maxRows)bad('期间展开超过已配置的报表行数范围');
  const inputs=[population],numericColumns=[...(population.numericColumns??[])],indexes=[],audits=[],provenance={};
  for(const s of args.sources){
   await check();const d=await load(s.datasetRef);if(!d?.complete||d.reportDraft)bad('金额来源必须是完整数据集');keys(d,s.keyColumns);if(s.keyColumns.length!==args.keyColumns.length||!d.columns.includes(s.periodColumn)||s.yearColumn&&!d.columns.includes(s.yearColumn))bad('期间来源关联列不匹配');
   if(!['error','sum'].includes(s.duplicates)||!['error','exclude'].includes(s.outside)||!Array.isArray(s.metrics)||!s.metrics.length)bad('明确duplicates=error/sum、outside=error/exclude及金额列');
   if(s.outside==='exclude'&&!(typeof s.outsideEvidence==='string'&&s.outsideEvidence.trim().length>=3))bad('排除全集外记录必须说明依据');
-  const index=new Map(),audit={datasetRef:s.datasetRef,inputRows:d.rows.length,matchedRows:0,...(['calendar-v2','calendar-v3'].includes(normalization)?{outsidePopulationRows:0,outsidePeriodRows:0}:{}),outsideRows:0,duplicateRows:0,missingCells:0,nullCells:0,outsideEvidence:s.outsideEvidence??null};
+  const index=rowMap(),seen=rowSet(),members=rowGroups();
+  const audit={datasetRef:s.datasetRef,inputRows:d.rows.length,matchedRows:0,...(['calendar-v2','calendar-v3'].includes(normalization)?{outsidePopulationRows:0,outsidePeriodRows:0}:{}),outsideRows:0,duplicateRows:0,missingCells:0,nullCells:0,outsideEvidence:s.outsideEvidence??null};
   for(const m of s.metrics){if(!['sum','count','count_distinct'].includes(m.op??'sum')||((m.op??'sum')!=='count'&&!d.columns.includes(m.column))||!field(m.as)||!['zero','empty','error'].includes(m.missing)||!['zero','empty','error'].includes(m.nulls))bad('金额列须指定真实字段及missing/nulls处理规则');for(const c of [m.as,m.cumulativeAs,m.statusAs].filter(x=>x!==undefined)){if(!field(c)||columns.includes(c))bad('金额输出列重复');columns.push(c);if(c!==m.statusAs)numericColumns.push(c);provenance[c]={datasetRef:s.datasetRef,column:m.column,cumulative:c===m.cumulativeAs};}}
-  for(const row of d.rows){const k=key(row,s.keyColumns),period=sourcePeriod(row,s,args.period,normalization);if(!populationMap.has(k)||!periodSet.has(period)){audit.outsideRows++;if(Object.hasOwn(audit,'outsidePopulationRows')){if(!populationMap.has(k))audit.outsidePopulationRows++;if(!periodSet.has(period))audit.outsidePeriodRows++;}if(s.outside==='error')bad('来源包含全集或期间范围外记录；核对范围或明确exclude及依据');continue;}audit.matchedRows++;const cellKey=JSON.stringify([k,period]);let amounts=index.get(cellKey);if(amounts){audit.duplicateRows++;if(s.duplicates==='error')bad('同一对象同一期间存在重复金额记录；先核对粒度或明确sum');}else {amounts=s.metrics.map(m=>m.op==='count_distinct'?new Set():0n);index.set(cellKey,amounts);}
+  for(const [position,row] of d.rows.entries()){if(position%2048===0)await tick();const k=key(row,s.keyColumns),period=sourcePeriod(row,s,args.period,normalization);if(!populationMap.has(k)||!periodSet.has(period)){audit.outsideRows++;if(Object.hasOwn(audit,'outsidePopulationRows')){if(!populationMap.has(k))audit.outsidePopulationRows++;if(!periodSet.has(period))audit.outsidePeriodRows++;}if(s.outside==='error')bad('来源包含全集或期间范围外记录；核对范围或明确exclude及依据');continue;}audit.matchedRows++;const cellKey=JSON.stringify([k,period]);let amounts=index.get(cellKey);if(amounts){audit.duplicateRows++;if(s.duplicates==='error')bad('同一对象同一期间存在重复金额记录；先核对粒度或明确sum');}else amounts=s.metrics.map(m=>m.op==='count_distinct'?0:'0');
    s.metrics.forEach((m,i)=>{
     const op=m.op??'sum',v=op==='count'?'1':row[m.column];
     if(v===null||v===undefined||v===''){
      audit.nullCells++;if(m.nulls==='error')bad('统计字段存在真实空值，须明确nulls规则，不能猜零');if(m.nulls==='empty')amounts[i]=null;
     }else if(op==='count_distinct'){
      if(typeof v!=='string'&&!(typeof v==='number'&&Number.isSafeInteger(v)))bad('去重标识须为文本或安全整数，不能猜测对象或不精确数值');
-     if(amounts[i]!==null)amounts[i].add(String(v));
-    }else{const value=op==='count'?scale:number(v);if(amounts[i]!==null)amounts[i]+=value;}
+     const token=JSON.stringify([cellKey,i,String(v)]);
+     if(amounts[i]!==null&&!seen.has(token)){
+      seen.add(token);amounts[i]++;
+      if(m.cumulativeAs)members.append(JSON.stringify([cellKey,i]),String(v),position);
+     }
+    }else{const value=op==='count'?scale:number(v);if(amounts[i]!==null)amounts[i]=String(BigInt(amounts[i])+value);}
    });
+   index.set(cellKey,amounts);
   }
-  inputs.push(d);indexes.push({s,index,audit});audits.push(audit);
+  inputs.push(d);indexes.push({s,index,audit,members});audits.push(audit);
  }
- const rows=[];
- for(const [k,base] of [...populationMap].sort(([a],[b])=>a.localeCompare(b))){const running=indexes.map(({s})=>s.metrics.map(m=>m.op==='count_distinct'?new Set():0n));
-  for(const period of periods){if(rows.length%500===0)await check();const row={...base,[args.period.column]:period,[rowKey]:hash([...JSON.parse(k),period])};
-   indexes.forEach(({s,index,audit},j)=>{
-    const values=index.get(JSON.stringify([k,period]));
+ const rows=rowList(),cumulativeSeen=rowSet();
+ for await(const [k,base] of localeEntries(populationMap)){const running=indexes.map(({s})=>s.metrics.map(m=>m.op==='count_distinct'?0:0n));
+  for(const period of periods){if(rows.length%500===0){await tick();await check();}const row={...base,[args.period.column]:period,[rowKey]:hash([...JSON.parse(k),period])};
+   indexes.forEach(({s,index,audit,members},j)=>{
+    const cellKey=JSON.stringify([k,period]),values=index.get(cellKey);
     s.metrics.forEach((m,i)=>{
      const distinct=m.op==='count_distinct';let v=values?.[i];
      if(m.statusAs)row[m.statusAs]=v===undefined?'no_occurrence':v===null?'unknown':'known';
-     if(v===undefined){audit.missingCells++;if(m.missing==='error')bad('缺少对象期间记录；须明确missing规则，不能猜零');v=m.missing==='zero'?(distinct?new Set():0n):null;}
-     row[m.as]=v===null?null:distinct?String(v.size):format(v);
+     if(v===undefined){audit.missingCells++;if(m.missing==='error')bad('缺少对象期间记录；须明确missing规则，不能猜零');v=m.missing==='zero'?(distinct?0:'0'):null;}
+     if(!distinct&&v!==null)v=BigInt(v);
+     row[m.as]=v===null?null:distinct?String(v):format(v);
      if(m.cumulativeAs){
       if(running[j][i]===null||v===null)running[j][i]=null;
-      else if(distinct){for(const value of v)running[j][i].add(value);}else running[j][i]+=v;
-      row[m.cumulativeAs]=running[j][i]===null?null:distinct?String(running[j][i].size):format(running[j][i]);
+      else if(distinct){
+       for(const value of members.get(JSON.stringify([cellKey,i]))){
+        const token=JSON.stringify([k,j,i,value]);
+        if(!cumulativeSeen.has(token)){cumulativeSeen.add(token);running[j][i]++;}
+       }
+      }else running[j][i]+=v;
+      row[m.cumulativeAs]=running[j][i]===null?null:distinct?String(running[j][i]):format(running[j][i]);
      }
     });
    });rows.push(row);
@@ -93,7 +106,10 @@ export async function verifyPeriodDataset(data,load,options={}){
  state.visiting.add(token);
  try{
   const streamable=kind==='dataset_relation'||kind==='dataset_transform'&&!data.derivation.args.hierarchy;
-  if(options.rowStream&&!streamable)data={...data,rows:await Array.fromAsync(options.rowStream())};
+  if(options.rowStream&&!streamable){
+   const rows=rowList();for await(const row of options.rowStream()){rows.push(row);if(!(rows.length%2048))await tick();}
+   data={...data,rows};
+  }
   const dependencies=new Map(),read=async ref=>{if(dependencies.has(ref))return dependencies.get(ref);const d=await load(ref);if(!d?.complete)bad('期间依赖缺失或不完整');await verifyPeriodDataset(d,load,{...options,state,ref,rowStream:undefined});dependencies.set(ref,d);return d;};
   if(kind==='random_sample'){
    if(data.derivation.version!==1)bad('不支持的随机抽样配方版本');
@@ -124,7 +140,7 @@ export async function verifyPeriodDataset(data,load,options={}){
     const metadata=rebuilt.finish([]);
     for(const key of ['columns','numericColumns','readAt','readThroughAt','snapshotId','derivation'])if(!sameJSON(data[key],metadata[key]))bad('整理数据与完整来源重算不一致');
    }else{
-    const base=await read(args.datasetRef),rebuilt=(kind==='dataset_summary'?summarizeDataset:transformDataset)(args,base);
+    const base=await read(args.datasetRef),rebuilt=await (kind==='dataset_summary'?summarizeInWorkspace:transformDataset)(args,base);
     const rows=data.rows;
     if(!sameJSON(rows,rebuilt.rows))bad('整理数据与完整来源重算不一致');
     for(const key of ['columns','numericColumns','readAt','readThroughAt','snapshotId','derivation'])if(!sameJSON(data[key],rebuilt[key]))bad('整理数据与完整来源重算不一致');

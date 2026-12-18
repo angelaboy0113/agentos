@@ -1,3 +1,4 @@
+import {rowList,rowMap,rowSet,rowGroups} from './report-workspace.js';
 import {parseExactJson} from './exact-json.js';
 import {datasetHash} from './dataset-json.js';
 import {compareExact} from './dataset-summary.js';
@@ -69,14 +70,17 @@ function prepareTransform(args,base) {
   if(!Array.isArray(h.rootIds)||!h.rootIds.length||h.rootIds.some(x=>typeof x!=='string'||!index.has(x))||new Set(h.rootIds).size!==h.rootIds.length||typeof h.includeRoots!=='boolean')bad('根必须实际存在且唯一，明确includeRoots');
   const nodes=compile(h.nodeFilters??[]),eligible=row=>nodes.every(f=>f(row));
   if(h.rootIds.some(id=>!eligible(index.get(id))))bad('根未通过节点条件');
-  const children=new Map(),done=new Set();let orphanCount=0;
-  for(const [key,row] of index){const parent=row[h.parentColumn];if(parent!==null&&typeof parent!=='string')bad('父键必须为文本或null');if(parent&&index.has(parent)){if(!children.has(parent))children.set(parent,[]);children.get(parent).push(key);}else if(parent)orphanCount++;
-   const chain=new Set();let id=key;while(index.has(id)&&!done.has(id)){if(chain.has(id))bad('父子关系存在循环');chain.add(id);id=index.get(id)[h.parentColumn];}for(const id of chain)done.add(id);
+  const children=rowGroups(),done=rowSet(),chain=rowSet();let orphanCount=0,order=0;
+  for(const [key,row] of index){const parent=row[h.parentColumn];if(parent!==null&&typeof parent!=='string')bad('父键必须为文本或null');if(parent&&index.has(parent)){children.append(parent,key,order++);}else if(parent)orphanCount++;
+   let id=key;while(index.has(id)&&!done.has(id)){if(chain.has(id))bad('父子关系存在循环');chain.add(id);id=index.get(id)[h.parentColumn];}for(const id of chain)done.add(id);chain.clear();
   }
-  const roots=new Set(h.rootIds),paths=new Map(),queue=h.rootIds.map(id=>[id,[id]]);let blockedNodeCount=0;
-  for(let pos=0;pos<queue.length;pos++){const [id,chain]=queue[pos];if(paths.has(id))bad('多个根相互包含，路径语义不明确');paths.set(id,chain);for(const child of children.get(id)??[]){if(roots.has(child))bad('多个根相互包含');if(eligible(index.get(child)))queue.push([child,[...chain,child]]);else blockedNodeCount++;}}
+  const roots=new Set(h.rootIds),paths=rowMap(),queue=rowList();
+  const trackPath=!!h.pathColumns?.length;
+  for(const id of h.rootIds)queue.push([id,trackPath?[id]:[]]);
+  let blockedNodeCount=0;
+  for(let pos=0;pos<queue.length;pos++){const [id,chain]=queue.at(pos);if(paths.has(id))bad('多个根相互包含，路径语义不明确');paths.set(id,chain);for(const child of children.get(id)??[]){if(roots.has(child))bad('多个根相互包含');if(eligible(index.get(child)))queue.push([child,trackPath?[...chain,child]:[]]);else blockedNodeCount++;}}
   const fields=h.pathColumns??[];
-  const rows=[];for(const [id,chain] of paths){if(!h.includeRoots&&roots.has(id))continue;const row={...index.get(id)};for(const f of fields){const values=chain.map(key=>index.get(key)[f.column]);if(values.some(x=>x===null||x===undefined))bad('路径分量为空，不能猜值');row[f.as]=values.join(h.separator);}rows.push(row);}
+  const rows=rowList();for(const [id,chain] of paths){if(!h.includeRoots&&roots.has(id))continue;const row={...index.get(id)};for(const f of fields){const values=chain.map(key=>index.get(key)[f.column]);if(values.some(x=>x===null||x===undefined))bad('路径分量为空，不能猜值');row[f.as]=values.join(h.separator);}rows.push(row);}
   hierarchyAudit={reachableCount:paths.size,blockedNodeCount,orphanCount,orphanPolicy:'仅记录来源中未解析父键；目标根以上不延伸，目标后代不跳过缺失节点'};
   return rows;
  };
@@ -118,7 +122,7 @@ function prepareTransform(args,base) {
   bad('keepColumns须列出唯一且实际生成的列；保留无效JSON时须保留原文和解析状态');
  }
  const outputColumns=keep??columns;
- const seen=new Set();
+ const seen=rowSet();
  function count(row){
   const key=keyOf(row);
   if(seen.has(key))bad('主键必须是非空唯一文本；不可静默去重');
@@ -148,8 +152,8 @@ function prepareTransform(args,base) {
 export const transformVersions=['tree-filter-v1','tree-filter-text-v2','tree-filter-json-v3','tree-filter-project-v4','tree-filter-scalar-array-v5'];
 
 export function transformDataset(args,base){
- const transform=prepareTransform(args,base),rows=[];
- const index=args.hierarchy?new Map():null;
+ const transform=prepareTransform(args,base),rows=rowList();
+ const index=args.hierarchy?rowMap():null;
  for(const row of base.rows){
   const key=transform.count(row);
   if(index)index.set(key,row);

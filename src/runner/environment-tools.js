@@ -1,3 +1,5 @@
+import {memoryAllowance,tick} from '../shared/report-workspace.js';
+import {streamReader} from './mysql-stream.js';
 import {createMysqlCollector} from './mysql-reader-upgrade.js';
 import {DatabaseReadSession,openLocalMysql} from './database-read-session.js';
 import {mysqlJsonText} from '../shared/mysql-json-text.js';
@@ -71,6 +73,25 @@ const maxPreparedBindings = 65_535;
 function checkPreparedBindings(count) {
   if(count>maxPreparedBindings)throw new QueryInputError('VALUE_SET_TOO_LARGE',
     'MySQL 单条预编译语句的绑定参数超限。请用 in_query 在同一个已授权数据库读取筛选值，或按报表源码使用 linked_group_dataset 做库内关联。跨库完整值集需保留全部值并改用持久数据集关联，不能截取样本或减少范围。');
+}
+// in_set is a single prepared parameter list. It cannot be paged without
+// changing e.g. count_distinct, ordering or the scope of other aggregates.
+// Reject before retaining an unusable array. Never emit a partial setRef.
+function cohortValues(kind){
+ const unique=new Set(),allowance=memoryAllowance();
+ let bytes=0;
+ return {
+  add(value){
+   const text=String(value);
+   if(unique.has(text))return;
+   if(kind==='mysql')checkPreparedBindings(unique.size+1);
+   bytes+=128+Math.max(Buffer.byteLength(text),2*text.length);
+   if(bytes>allowance)throw new QueryInputError('VALUE_SET_TOO_LARGE',
+    '完整键集超出本次单条查询的可用内存。已保存数据仍可用，请按授权改用库内关联或 relate_dataset 关联完整来源，禁止截断。');
+   unique.add(text);
+  },
+  complete:()=>Array.from(unique)
+ };
 }
 const inQueryTables=args=>(Array.isArray(args?.filters)?args.filters:[])
   .filter(filter=>filter?.op==='in_query').map(filter=>filter.value?.table);
@@ -312,11 +333,12 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
   const secrets = [cred.username, cred.password]; let token, active = true;
   const session=new DatabaseReadSession(e,adapters);
   const configs = new Map(), tables = new Map(), columnTypes = new Map(), tableEngines=new Map(), primaryKeys=new Map(), valueSets = new Map();
-  const datasets=new ReportDatasets({deploymentScope:{projectId:adapters.reportJob?.projectId,environment:adapters.reportJob?.sourceEnvironment??e.tier},reuseQueries:true,dataBudgetBytes:q.exportDataBudgetBytes??Number.MAX_SAFE_INTEGER,snapshotWindowMs:q.exportSnapshotWindowMs??null,originalQuestion:adapters.originalQuestion,datasetScopes:adapters.datasetScopes,scope:createHash('sha256').update(JSON.stringify(e)).digest('hex'),secrets,maxRows:q.exportMaxRows,previewRows:q.maxRows,directory:adapters.exportDirectory,authorize:adapters.authorize,active:()=>active,onProgress:adapters.onProgress});
+  const datasets=new ReportDatasets({reportJob:adapters.reportJob,signal:adapters.signal,dataDir:adapters.dataDir,deploymentScope:{projectId:adapters.reportJob?.projectId,environment:adapters.reportJob?.sourceEnvironment??e.tier},reuseQueries:true,dataBudgetBytes:q.exportDataBudgetBytes??Number.MAX_SAFE_INTEGER,snapshotWindowMs:q.exportSnapshotWindowMs??null,originalQuestion:adapters.originalQuestion,datasetScopes:adapters.datasetScopes,scope:createHash('sha256').update(JSON.stringify(e)).digest('hex'),secrets,maxRows:q.exportMaxRows,previewRows:q.maxRows,directory:adapters.exportDirectory,authorize:adapters.authorize,active:()=>active,onProgress:adapters.onProgress});
   // The controller persists exportFiles after this tool phase returns. Keep a
   // phase-local view as well so a freshly finalized file can be inspected in
   // the very next tool call without weakening the cross-job file boundary.
   const reportRegistry=phaseReportRegistry(adapters.reportJob),reportView=reportRegistry.view,registerReport=result=>reportRegistry.register(result);
+  const pending=new Map();
   const mongo=e.kind==='mongodb'?createMongoBackend(e,q,cred,{...adapters,datasets,valueSets,session}):null;
   const request = adapters.fetch ?? boundedFetch;
   const readCache = new Map(); let readCacheBytes = 0;
@@ -486,10 +508,26 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
           return { config: args.ref, rows: found.slice(0, q.maxRows).map(row=>({...row,connectionSource:{...x,contentHash:createHash('sha256').update(content).digest('hex')}})), truncated: found.length > q.maxRows, partial: found.unresolved || !found.length, stage: found.length ? '配置已读取，数据库地址已解析' : '配置已读取，未解析出数据库地址', databaseConnection: '未测试；管理员确认后可在本机提取凭据并通过受控只读模式验证' };
         }
         if(tool==='collect_dataset_values'){
-          await datasets.check();const d=await datasets.restore(args.datasetRef);
-          if(!d?.complete||!Array.isArray(args.columns)||!args.columns.length||args.columns.some(c=>!d.columns.includes(c))||!['exclude','error'].includes(args.nulls))throw new QueryInputError('VALUE_SET','A complete dataset, existing columns and explicit nulls=exclude/error are required.');
-          const values=new Set();let excluded=0;for(const row of d.rows)for(const column of args.columns){const value=row[column];if(value===null||value===undefined||value===''){if(args.nulls==='error')throw new QueryInputError('VALUE_SET','Null cohort key requires an explicit decision.');excluded++;continue;}values.add(String(value));}
-          const setRef=`set-${valueSets.size+1}`;valueSets.set(setRef,{values:[...values],truncated:false});return {setRef,count:values.size,excluded,truncated:false,sourceReadAt:d.readAt,sample:[...values].slice(0,q.maxRows)};
+          return await datasets.work('collect',args,async()=>{
+            await datasets.check();const d=await datasets.restore(args.datasetRef);
+            if(!d?.complete||!Array.isArray(args.columns)||!args.columns.length||args.columns.some(c=>!d.columns.includes(c))||!['exclude','error'].includes(args.nulls))throw new QueryInputError('VALUE_SET','A complete dataset, existing columns and explicit nulls=exclude/error are required.');
+            const cohort=cohortValues(e.kind);let excluded=0,n=0;
+            for(const row of d.rows){
+              if(++n%4096===0)await tick();
+              for(const column of args.columns){
+                const value=row[column];
+                if(value===null||value===undefined||value===''){
+                  if(args.nulls==='error')throw new QueryInputError('VALUE_SET','Null cohort key requires an explicit decision.');
+                  excluded++;continue;
+                }
+                cohort.add(value);
+              }
+            }
+            await datasets.check();
+            const values=cohort.complete(),setRef=`set-${valueSets.size+1}`;
+            valueSets.set(setRef,{values,truncated:false});
+            return {setRef,count:values.length,excluded,truncated:false,sourceReadAt:d.readAt,sample:values.slice(0,q.maxRows)};
+          });
         }
         if(tool==='import_task_input'){await adapters.authorize?.();const attachment=adapters.reportJob.attachments.find(x=>x.id===args.attachmentId);if(!attachment)throw new ReportInputError('附件不属于当前任务');const bytes=await adapters.readTaskInput(attachment.id);let data;try{data=attachment.source?.kind==='delivered-report'?deliveredCsvDataset(attachment,bytes,args,adapters.reportJob):nativeInputDataset(attachment,bytes,args,adapters.reportJob);}catch(error){if(error.code==='REPORT_INPUT')throw new ReportInputError(error.message);throw error;}await adapters.authorize?.();return datasets.importInput(data);}
         if(tool==='append_report_columns'){
@@ -530,7 +568,12 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
             await adapters.authorize?.();
             return lineage;
           }
-          return inspectReport(adapters.dataDir,reportView,args);
+          const result=await inspectReport(adapters.dataDir,reportView,args,{check:()=>datasets.check(),signal:adapters.signal,onProgress:adapters.onProgress});
+          await datasets.check();
+          const file=pending.get(args.fileId);
+          if(file&&result.calculationAudit?.status==='passed'&&result.binding?.verificationHash===file.verificationHash)
+            return {...result,exportFile:file,recoveredForReview:true};
+          return result;
         }
         if(tool==='summarize_dataset')return datasets.summarize(args);
         if(tool==='transform_dataset')return datasets.transform(args);
@@ -614,8 +657,28 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
           return result;
         }
         if(tool==='collect_values'){
-          const statement=collectValuesStatement(args,tables,q,valueSets);const [rows]=await read(inRefresh,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
-          const values=[...new Set(rows.flatMap(row=>statement.columns.map(column=>row[column])).filter(value=>value!==null&&value!==undefined&&['string','number','bigint'].includes(typeof value)).map(String))];
+          const statement=collectValuesStatement(args,tables,q,valueSets);
+          const cohort=cohortValues('mysql');
+          const consume=rows=>{
+            for(const row of rows)for(const column of statement.columns){
+              const value=row[column];
+              if(['string','number','bigint'].includes(typeof value))cohort.add(value);
+            }
+          };
+          checkPreparedBindings(statement.params.length);
+          const reader=streamReader(await mysql(),q.timeoutMs,session.signal);
+          if(reader){
+            try{
+              for await(const batch of reader.batches(statement.sql,statement.params)){
+                await adapters.authorize?.();consume(batch);
+              }
+            }catch(error){await session.finish(true);throw error;}
+            if(session.production&&!inRefresh)await session.finish();
+          }else{
+            const [rows]=await read(inRefresh,{sql:statement.sql,timeout:q.timeoutMs},statement.params);
+            consume(rows);
+          }
+          const values=cohort.complete();
           const setRef=`set-${valueSets.size+1}`;valueSets.set(setRef,{values,truncated:false});
           return {table:args.table,setRef,valueCount:values.length,sample:values.slice(0,Math.min(q.maxRows,20)),truncated:false,stage:`已收集 ${values.length} 个去重值供本轮关联汇总`};
         }
@@ -650,6 +713,12 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
     return current;
   }
   return {spec:visibleSpec,run:(tool,args)=>perform(()=>execute(tool,args)),
+    recoverReports:async()=>{
+      if(!['mysql','mongodb'].includes(e.kind)||!q.exportMaxRows||!adapters.reportJob||!adapters.dataDir)return [];
+      const files=await datasets.recoverReports();
+      for(const file of files){reportRegistry.register({exportFile:file});pending.set(file.id,file);}
+      return files.map(({id,rowCount,sha256})=>({fileId:id,rowCount,sha256}));
+    },
     reload:recipe=>perform(()=>reload(recipe)),
     close:async({abort=false}={})=>{
       active=false;token=null;readCache.clear();datasets.clear();
