@@ -29,7 +29,7 @@ export class ReportInputError extends Error {constructor(message){super(message)
 export class ReportDatasets {
  constructor({dataDir,reportJob,forceExternal=false,signal,maxRows,previewRows=20,directory,authorize=async()=>{},active=()=>true,secrets=[],scope,datasetScopes=[],originalQuestion='',cacheBytes=16_000_000,snapshotWindowMs=null,dataBudgetBytes=Number.MAX_SAFE_INTEGER,reuseQueries=false,deploymentScope={},onProgress=async()=>{}}){
   this.job=reportJob;this.dataDir=dataDir;this.signal=signal;this.forceExternal=forceExternal||reportJob?.executorRecovery?.reason==='task_worker_memory';
-  this.scanCounts=new Map();this.onProgress=onProgress;this.scope=scope;this.sourceScopes=new Map();this.datasetScopes=[...new Set([scope,...datasetScopes].filter(Boolean))];this.deploymentScope=deploymentScope;this.reuseQueries=reuseQueries;this.cacheBytes=cacheBytes;this.snapshotWindowMs=snapshotWindowMs;this.originalQuestion=originalQuestion;this.snapshotId=randomUUID();this.storage=directory&&scope?new TaskDatasetStore(directory,scope,{maxBytes:dataBudgetBytes,additionalScopes:datasetScopes}):null;
+  this.cachedDigests=new WeakMap();this.scanCounts=new Map();this.onProgress=onProgress;this.scope=scope;this.sourceScopes=new Map();this.datasetScopes=[...new Set([scope,...datasetScopes].filter(Boolean))];this.deploymentScope=deploymentScope;this.reuseQueries=reuseQueries;this.cacheBytes=cacheBytes;this.snapshotWindowMs=snapshotWindowMs;this.originalQuestion=originalQuestion;this.snapshotId=randomUUID();this.storage=directory&&scope?new TaskDatasetStore(directory,scope,{maxBytes:dataBudgetBytes,additionalScopes:datasetScopes}):null;
   this.secrets=secrets.filter(Boolean);this.maxRows=maxRows==='all'?Number.MAX_SAFE_INTEGER:maxRows;this.previewRows=Math.min(previewRows,20);this.directory=directory;this.authorize=authorize;this.active=active;this.collected=new Map();this.datasets=new Map();this.bytes=0;this.files=0;
  }
  async work(operation,args,fn){
@@ -240,15 +240,33 @@ export class ReportDatasets {
  async restore(ref){
   const memo=workspace()?.sources;
   if(memo?.has(ref)){await this.check();return memo.get(ref);}
-  if((!workspace()||!this.storage)&&this.datasets.has(ref)){const data=this.datasets.get(ref);this.datasets.delete(ref);this.datasets.set(ref,data);return data;}
+  const cached=this.datasets.get(ref);
+  if(cached){
+   await this.check();
+   if(this.storage&&this.cachedDigests.get(cached)!==(await datasetJsonStatsCooperative({...cached,readAt:undefined},tick)).hash)
+    throw new ReportInputError('内存副本与原始查询或派生数据摘要重算不一致，保留磁盘来源待核对');
+   if(!this.storage){this.datasets.delete(ref);this.datasets.set(ref,cached);return cached;}
+   // Even an intact memory copy cannot prove the backing files still match.
+  }
   await this.check();if(!this.storage)return null;
   let saved;try{saved=await this.storage.get(ref,{lazy:workspace()?external():'auto'});}catch{throw new ReportInputError('数据集范围、文件或摘要校验失败；先调用list_datasets核对本任务已有成果，必要时重新取数。');}await this.check();
   if(saved.data.rows.length>this.maxRows)throw new ReportInputError('恢复数据集超过当前授权行数上限');
-  this.sourceScopes.set(ref,saved.scope);const data={...saved.data,readAt:saved.readAt,snapshotId:saved.snapshotId};if(isSequence(data.rows))memo?.set(ref,data);else this.remember(ref,data);return data;
+  this.sourceScopes.set(ref,saved.scope);
+  const data={...saved.data,readAt:saved.readAt,snapshotId:saved.snapshotId};
+  // An earlier observation in this phase can widen the evidence window. A
+  // newer timestamp in memory can never supersede a persisted observation.
+  if(cached&&cached.readAt!==undefined&&cached.readAt!==saved.readAt){
+   const start=Date.parse(cached.readAt),recorded=Date.parse(saved.readAt);
+   if(!Number.isFinite(start)||start>recorded)throw new ReportInputError('不能用缓存改写原始查询的取数时间');
+   data.readAt=cached.readAt;
+   data.readThroughAt=new Date(Math.max(recorded,Date.parse(data.readThroughAt??saved.readAt))).toISOString();
+  }
+  if(isSequence(data.rows))memo?.set(ref,data);else this.remember(ref,data);
+  return data;
  }
  async readDatasetRange(ref,offset,limit,allowPartial=false,previewOnly=false){
   const data=this.datasets.get(ref);
-  if(data&&(!this.storage||previewOnly))return {...data,rows:data.rows.slice(offset,offset+limit),rowCount:data.rows.length};
+  if(data&&!this.storage)return {...data,rows:data.rows.slice(offset,offset+limit),rowCount:data.rows.length};
   await this.check();
   if(!this.storage)return null;
   let saved;
@@ -266,6 +284,7 @@ export class ReportDatasets {
   if(this.datasets.has(ref)){this.bytes-=Buffer.byteLength(JSON.stringify(this.datasets.get(ref)));this.datasets.delete(ref);}
   if(this.storage){while(this.bytes+size>this.cacheBytes&&this.datasets.size){const oldest=this.datasets.keys().next().value;this.bytes-=Buffer.byteLength(JSON.stringify(this.datasets.get(oldest)));this.datasets.delete(oldest);}if(size>this.cacheBytes)return;}
   else if(this.bytes+size>this.cacheBytes)throw new ReportInputError('无持久存储时数据超过内存预算；请配置任务输出目录后接续');
+  if(this.storage)this.cachedDigests.set(data,hash({...data,readAt:undefined}));
   this.datasets.set(ref,data);this.bytes+=size;
  }
  async compare(args){return this.work('compare',args,()=>this._compare(args));}

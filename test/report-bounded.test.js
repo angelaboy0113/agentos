@@ -248,3 +248,12 @@ test('large legacy inline draft keys round trip across multibyte boundaries and 
  try{await writer.write(Buffer.from([0]),0,1,st.size-110);}finally{await writer.close();}
  assert.throws(()=>datasetHash(read),/校验/);
 });
+
+test('a newer cache date cannot replace the original source read time',async t=>{
+ const f=await fixture(t,5),reports=f.make({forceExternal:false});
+ const saved=await reports.restore(f.ref);
+ saved.readAt=new Date(Date.parse(saved.readAt)+300000).toISOString();
+ await assert.rejects(reports.compose(reportArgs(f.ref)),/取数时间/);
+ const clean=await f.make().restore(f.ref);
+ assert.notEqual(clean.readAt,saved.readAt);
+});
