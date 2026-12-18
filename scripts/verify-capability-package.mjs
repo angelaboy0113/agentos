@@ -14,7 +14,7 @@ required.unshift('src/control-plane/group-relay.js','src/control-plane/relay-pol
  'src/control-plane/relay-store.js','src/control-plane/relay-provision.js','src/control-plane/relay-transport.js',
  'src/control-plane/relay-model.js','src/runner/relay-evidence.js','src/runner/relay-log-read.js','scripts/prepare-group-relay.mjs',
  'config/group-relay.example.json','docs/group-relay.md','docs/group-relay.spec.md','test/group-relay.test.js',
- 'test/relay-evidence.test.js','test/relay-service.test.js');
+ 'test/relay-evidence.test.js','test/relay-service.test.js','src/control-plane/relay-trial.js','scripts/group-reply-trial.mjs');
 required.unshift('src/shared/report-lineage.js','test/report-lineage.test.js');
 required.unshift('src/shared/report-csv-stream.js','src/control-plane/report-cloud-delivery.js','test/report-csv-stream.test.js','test/report-cloud-delivery.test.js');
 required.unshift('src/control-plane/bot-inquiries.js','src/shared/app-inquiry-scope.js','config/bot-inquiries.example.json','docs/bot-inquiries.md','test/bot-inquiries.test.js');

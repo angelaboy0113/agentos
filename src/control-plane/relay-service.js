@@ -4,6 +4,7 @@ import {GroupRelay} from './group-relay.js';
 import {RelayModel} from './relay-model.js';
 import {validateRelay} from './relay-policy.js';
 import {RelayTransport} from './relay-transport.js';
+import {readTrial} from './relay-trial.js';
 
 export async function relayProfile(root){
   const configDir=path.join(root,'relay-lark'),cli=path.join(configDir,'config.json');
@@ -45,19 +46,32 @@ export async function createRelayService(context,adapters={}){
   if(!binding)return null;
   if(config.feishu.transport!=='lark-cli')throw Error('Relay requires CLI transport');
   const {policy,configDir}=binding;
-  const api=new RelayTransport(policy,{configDir,cliEntry:config.feishu.cliEntry,call:adapters.call});
   const model=adapters.model??new RelayModel(policy,{runtimeFile:config.codexRuntimeFile});
   const check=async()=>{
     if((await current())?.policy.scope!==policy.scope)throw Error('Private relay configuration changed');
   };
+  const trial=async()=>{await check();return readTrial(config.runtimeDir,policy);};
+  const now=adapters.now??Date.now;
+  const api=new RelayTransport(policy,{configDir,cliEntry:config.feishu.cliEntry,call:adapters.call,trial,now});
+  let checkedAt=0;
   return GroupRelay.open(policy,{
-    dataDir:config.dataDir,now:adapters.now,admit:()=>memoryAdmission.check().allowed,
+    dataDir:config.dataDir,now,trial,admit:()=>memoryAdmission.check().allowed,
     transport:{
       async verify(){await check();await api.verify();},
       async list(from,to){await check();return api.list(from,to);},
       async confirm(members){await check();return api.confirm(members);},
       async send(out){await check();return api.send(out);},
-      async receipt(id,text){await check();return api.receipt(id,text);},
+      async verifyGroup(){
+        // Check admission periodically, then recheck the exact chat again on every reply.
+        if(!checkedAt||now()-checkedAt>=300000){await api.preflight();checkedAt=now();}
+      },
+      async reply(out){await check();return api.reply(out);},
+      async summary(out,id){
+        const window=await trial();
+        if(window?.id!==id||now()<window.end)throw Error('Trial has not ended');
+        return api.send(out);
+      },
+      async receipt(...args){await check();return api.receipt(...args);},
     },
     classify:async batch=>{await check();return model.classify(batch);},
     investigate:async q=>{await check();return model.investigate(q);},

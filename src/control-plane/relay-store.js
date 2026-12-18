@@ -2,6 +2,7 @@ import {chmod,lstat,mkdir,open,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {digest} from './relay-policy.js';
+import {trialSummary} from './relay-trial.js';
 
 // Each mutation commits before the next external effect. A crash can repeat a
 // read, never turn a delivery retry into a second business query.
@@ -32,6 +33,16 @@ export class RelayStore {
           started INTEGER, retry INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, receipt TEXT, checked INTEGER, held INTEGER DEFAULT 0);`);
       db.prepare('INSERT OR IGNORE INTO settings VALUES (1,?,0)').run(scope);
       if(db.prepare('SELECT scope FROM settings WHERE id=1').get().scope!==scope)throw Error('Relay identity or scope changed');
+      // Old records always remain private. Even a retry after a migration
+      // needs its original immutable destination and idempotency key.
+      const columns=db.prepare('PRAGMA table_info(outbox)').all().map(c=>c.name);
+      if(!columns.includes('parent'))db.exec('ALTER TABLE outbox ADD COLUMN parent TEXT');
+      if(!columns.includes('trial'))db.exec('ALTER TABLE outbox ADD COLUMN trial TEXT');
+      db.exec(`CREATE TABLE IF NOT EXISTS trial_counts(
+        id TEXT PRIMARY KEY, accepted INTEGER DEFAULT 0, joined INTEGER DEFAULT 0,
+        replies INTEGER DEFAULT 0, mentions INTEGER DEFAULT 0, verified INTEGER DEFAULT 0,
+        previews INTEGER DEFAULT 0, held INTEGER DEFAULT 0, report TEXT, attempted INTEGER,
+        reported INTEGER DEFAULT 0)`);
       return new RelayStore(db,file);
     }catch(error){db.close();throw error;}
   }
@@ -42,17 +53,40 @@ export class RelayStore {
     catch(e){this.db.exec('ROLLBACK');throw e;}
   }
   get through(){return this.db.prepare('SELECT through FROM settings WHERE id=1').get().through;}
+  recordTrial(trial){
+    this.db.prepare('INSERT OR IGNORE INTO trial_counts(id) VALUES (?)').run(trial.id);
+  }
+  trialStats(id){
+    return this.db.prepare('SELECT accepted,joined,replies,mentions,verified,previews,held,reported FROM trial_counts WHERE id=?').get(id);
+  }
+  report(id,now){
+    const row=this.db.prepare('SELECT * FROM trial_counts WHERE id=?').get(id);
+    if(!row||row.reported)return null;
+    if(row.attempted!==null&&now-row.attempted>=55*60000){
+      this.reported(id,-1);return null;
+    }
+    const text=row.report??trialSummary(row);
+    this.db.prepare('UPDATE trial_counts SET report=?,attempted=coalesce(attempted,?) WHERE id=?').run(text,now,id);
+    return {text,uuid:'relay-report-'+id.slice(0,32)};
+  }
+  reported(id,value){
+    this.db.prepare('UPDATE trial_counts SET reported=?,report=NULL WHERE id=?').run(value,id);
+  }
   advance(to){this.db.prepare('UPDATE settings SET through=max(through,?) WHERE id=1').run(to);}
   seen(input){return !!this.db.prepare('SELECT 1 FROM seen WHERE hash=?').get(digest(input.id));}
   accept(input,day,question,join){
     this.transaction(()=>{
       const participant=question?digest([question.id,input.author]):null;
-      const done=!question||!!this.db.prepare('SELECT 1 FROM seen WHERE question=? AND participant=? AND done=1 AND batch IS NOT NULL')
+      // An in-flight batch already owns this participant. A repeated ask
+      // cannot obtain a second UUID while the first result is ambiguous.
+      const done=!question||!!this.db.prepare('SELECT 1 FROM seen WHERE question=? AND participant=? AND batch IS NOT NULL')
         .get(question.id,participant);
       const member=done?null:JSON.stringify({id:input.id,author:input.author,at:input.at,signature:input.signature,
         text:input.text,trace:input.trace,parts:input.parts});
       if(question&&!join)this.db.prepare('INSERT INTO questions(id,day,detail) VALUES (?,?,?)')
         .run(question.id,day,JSON.stringify(question));
+      if(question?.trial)this.db.prepare('UPDATE trial_counts SET accepted=accepted+1,joined=joined+? WHERE id=?')
+        .run(join?1:0,question.trial);
       this.db.prepare('INSERT INTO seen(hash,day,question,member,participant,done) VALUES (?,?,?,?,?,?)')
         .run(digest(input.id),day,question?.id??null,member,participant,done?1:0);
       for(const part of input.parts??[])this.db.prepare('INSERT INTO seen(hash,day,done) VALUES (?,?,1)').run(digest(part.id),day);
@@ -94,10 +128,12 @@ export class RelayStore {
     const statement=this.db.prepare('UPDATE seen SET done=1,member=NULL WHERE hash=? AND batch IS NULL');
     this.transaction(()=>{for(const m of members)statement.run(digest(m.id));});
   }
-  prepare(id,members,text){
+  prepare(id,members,text,parent=null){
     const uuid='relay-'+randomUUID();
     this.transaction(()=>{
-      this.db.prepare('INSERT INTO outbox(id,question,body) VALUES (?,?,?)').run(uuid,id,text);
+      const trial=this.question(id)?.trial??null;
+      if(parent!==null&&(!trial||parent!==members[0]?.id))throw Error('Missing pinned question');
+      this.db.prepare('INSERT INTO outbox(id,question,body,parent,trial) VALUES (?,?,?,?,?)').run(uuid,id,text,parent,trial);
       const update=this.db.prepare('UPDATE seen SET batch=? WHERE hash=? AND done=0 AND batch IS NULL');
       for(const m of members)if(update.run(uuid,digest(m.id)).changes!==1)throw Error('Relay subscription changed');
     });
@@ -111,19 +147,36 @@ export class RelayStore {
   }
   hold(id){
     this.transaction(()=>{
+      const batch=this.batch(id);
+      if(batch.parent&&!batch.held)this.db.prepare('UPDATE trial_counts SET held=held+1 WHERE id=?').run(batch.trial);
       this.db.prepare("UPDATE outbox SET held=1,body='' WHERE id=?").run(id);
       this.db.prepare('UPDATE seen SET done=1,member=NULL WHERE batch=?').run(id);
     });
   }
   delivered(id,receipt){
     this.transaction(()=>{
+      const batch=this.batch(id);
+      if(batch.trial&&!batch.receipt){
+        const count=new Set(this.members(batch.question,id).map(m=>m.author)).size;
+        this.db.prepare('UPDATE trial_counts SET replies=replies+?,mentions=mentions+?,previews=previews+? WHERE id=?')
+          .run(batch.parent?1:0,batch.parent?count:0,batch.parent?0:1,batch.trial);
+      }
       this.db.prepare("UPDATE outbox SET receipt=?,body='' WHERE id=?").run(receipt,id);
       this.db.prepare('UPDATE seen SET done=1,member=NULL WHERE batch=?').run(id);
       this.db.prepare('UPDATE seen SET done=1,member=NULL WHERE batch IS NULL AND participant IN (SELECT participant FROM seen WHERE batch=?)').run(id);
     });
   }
   checked(id,ok){
-    this.db.prepare('UPDATE outbox SET checked=? WHERE id=? AND receipt IS NOT NULL').run(ok?1:0,id);
+    this.transaction(()=>{
+      const batch=this.batch(id);
+      if(ok&&batch.parent&&batch.receipt&&!batch.checked)
+        this.db.prepare('UPDATE trial_counts SET verified=verified+1 WHERE id=?').run(batch.trial);
+      this.db.prepare('UPDATE outbox SET checked=? WHERE id=? AND receipt IS NOT NULL').run(ok?1:0,id);
+    });
+  }
+  closePublicRetries(live){
+    const pending=this.db.prepare('SELECT id FROM outbox WHERE parent IS NOT NULL AND held=0 AND receipt IS NULL AND trial IS NOT ?').all(live??null);
+    for(const row of pending)this.hold(row.id);
   }
   purge(day){
     this.transaction(()=>{

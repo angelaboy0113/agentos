@@ -87,3 +87,48 @@ test('classifier receives only anonymous messages, no tools, and answers require
   const result=await engine.investigate(question);
   assert(!result.text.includes('伪造完成'));assert.equal(calls,2);
 });
+
+test('relay isolation uses explicit ephemeral tool isolation and fails closed on an older or inherited thread',async()=>{
+  const {checkIsolation,relayServerArgs,relayThread}=await import('../src/control-plane/relay-model.js');
+  const args=relayServerArgs();assert(!args.some(a=>a.includes('features.skills')));
+  for(const setting of ['features.shell_tool=false','features.apps=false','features.plugins=false','features.memories=false',
+    'mcp_servers={}','web_search="disabled"'])assert(args.includes(setting));
+  const params=relayThread('empty','model','only classify',[]);
+  assert(params.baseInstructions&&params.developerInstructions&&params.ephemeral&&params.isolatedDynamicTools);
+  assert.equal(params.sandbox,'read-only');assert.equal(params.approvalPolicy,'never');
+  assert.deepEqual(params.environments,[]);assert.deepEqual(params.dynamicTools,[]);
+  const good={thread:{ephemeral:true},isolatedDynamicTools:true,instructionSources:[],sandbox:{type:'readOnly'}};
+  checkIsolation(good);
+  for(const patch of [{thread:{}},{isolatedDynamicTools:false},{isolatedDynamicTools:undefined},
+    {instructionSources:['inherited']},{instructionSources:undefined},{sandbox:{type:'workspaceWrite'}}])
+    assert.throws(()=>checkIsolation({...good,...patch}),{code:'RELAY_ISOLATION'});
+});
+
+test('public review sees only inspected evidence, no recipient or tools, and fails closed while preserving a private answer',async t=>{
+  const evidence=await sourceFixture(t);
+  const q={...question,publicReview:true,text:'如何提交审核？',scope:{...question.scope,kind:'guide',cases:[]}};
+  evidence.question=q;
+  const steps=[];
+  let mode='approve';
+  const engine=new RelayModel(policy,{prepare:async()=>evidence,verify:async()=>{},run:async req=>{
+    steps.push(req.kind);
+    if(req.kind==='investigate'){
+      const result=await req.call('relay_search',{repository:'',literal:'提交审核',offset:0});
+      const ref=result.matches[0].ref;await req.call('relay_read',{ref,start:1});
+      return {answer:'选择文件，再点击提交审核。',refs:[ref],complete:mode!=='incomplete'};
+    }
+    assert.equal(req.kind,'review');assert.deepEqual(req.tools,[]);assert(!req.call);
+    assert.match(JSON.stringify(req.input.excerpts),/选择文件/);
+    assert.doesNotMatch(JSON.stringify(req.input),/neverReturn|ou_|om_|entry\.js/);
+    if(mode==='failure')throw Error('review failed');
+    return {approved:mode==='approve'};
+  }});
+  for(mode of ['approve','refuse','failure','incomplete']){
+    const a=await engine.investigate(q);
+    assert.equal(a.groupApproved===true,mode==='approve');
+    assert.equal(a.text,'选择文件，再点击提交审核。');
+    assert(!JSON.stringify(a).includes('neverReturn'));
+  }
+  assert.equal(steps.filter(s=>s==='review').length,3);
+  assert.equal(steps.filter(s=>s==='investigate').length,4);
+});

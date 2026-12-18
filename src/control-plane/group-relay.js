@@ -1,11 +1,19 @@
 import {randomUUID} from 'node:crypto';
 import {dayOf,digest,midnight,noEvidence,previewText,questionScope,relayInput,safePreview,unsafeText} from './relay-policy.js';
 import {RelayStore} from './relay-store.js';
+import {during,groupText,publicScope,safeGroupAnswer} from './relay-trial.js';
 
 const batchSize=12;
 const inFlight=(q,at)=>q.answered&&q.at<=at&&at<=q.answered;
 const inWindow=(q,now,at)=>!q.answer||q.answer.reusable&&now-q.answered<15*60000||inFlight(q,at);
 const rejected=()=>{throw Error('Invalid relay classification');};
+function failureReason(e){
+  if(/^RELAY_(?:ISOLATION|READ|IDENTITY|CHAT|INCOMPLETE|OUTPUT|RECEIPT|REPLY|WINDOW|RECHECK|BOT|MEMBERSHIP|GROUP|PERMISSION)$/.test(e?.code))return e.code;
+  if(e?.message==='Codex app-server disconnected')return 'codex-disconnected';
+  if(e?.message==='Invalid relay classification')return 'invalid-classification';
+  if(['initialize','thread/start','turn/start'].includes(e?.rpcMethod))return e.rpcMethod;
+  return null;
+}
 
 // Only attach self-contained qualifiers to the same speaker's nearby question.
 // Every constituent message remains independently subject to revocation.
@@ -14,7 +22,7 @@ function combineParts(rows){
   for(const row of rows){
     const base=latest.get(row.author);
     const qualifier=/^(?:补充[ :]*|是)?(?:(?:生产|正式|测试)(?:环境|服)|prd|sit|uat|web端|pc端|手机端|电脑端|安卓|ios|(?:(?:订单|门店|客户|业务|工单)?(?:号|编号|编码|单号)|追踪号)[ :]*\[已隐藏\])[,。 !]*$/i;
-    if(base&&!base.protected&&!row.protected&&!row.hasImage&&row.at-base.at<=90000&&
+    if(base&&base.trial===row.trial&&!base.protected&&!row.protected&&!row.hasImage&&row.at-base.at<=90000&&
       (!row.parent||row.parent===base.id)&&qualifier.test(row.text)&&
       (!row.trace||!base.trace)&&(!row.records.length||!base.records.length)&&base.text.length+row.text.length<3998){
       (base.parts??=[]).push({id:row.id,at:row.at,signature:row.signature});
@@ -55,8 +63,48 @@ export class GroupRelay {
     this.active=new Map();this.metrics={joined:0,accepted:0,classified:0,queries:0,scans:0,failures:0};
   }
   health(){
-    return {mode:'owner-preview',...this.metrics,...this.store.stats(),active:this.active.size,
-      scanning:Boolean(this.scanning),through:this.store.through,readError:this.readError??null,workError:this.workError??null};
+    const trial=this.window;
+    const live=this.trialStatus==='live'&&during(trial,this.now());
+    return {mode:live?'group-trial':'owner-preview',...this.metrics,...this.store.stats(),active:this.active.size,
+      trial:trial?{start:trial.start,end:trial.end,status:this.now()>=trial.end?'expired':this.trialStatus,
+        ...this.store.trialStats(trial.id)}:this.trialStatus?{status:this.trialStatus}:null,
+      scanning:Boolean(this.scanning),through:this.store.through,readError:this.readError??null,workError:this.workError??null,
+      readCause:this.readCause??null,workCause:this.workCause??null};
+  }
+  async refreshTrial(){
+    if(!this.options.trial)return;
+    let invalid=false;
+    try{this.window=await this.options.trial();}
+    catch{this.window=null;invalid=true;}
+    const trial=this.window,now=this.now(),live=during(trial,now);
+    if(!this.active.size)this.store.closePublicRetries(live?trial.id:null);
+    if(!trial){this.trialStatus=invalid?'invalid':null;return;}
+    if(now<trial.start){this.trialStatus='scheduled';return;}
+    if(!live){
+      this.trialStatus='expired';
+      // Never turn a timed-out public delivery into a second channel.
+      if(this.active.size||this.closed||!this.transport.summary)return;
+      const out=this.store.report(trial.id,now);
+      if(!out)return;
+      try{
+        const receipt=await this.transport.summary(out,trial.id);
+        if(!/^om_[a-zA-Z0-9]+$/.test(receipt))throw Error('Missing report receipt');
+        this.store.reported(trial.id,1);
+        if(this.transport.receipt&&await this.transport.receipt(receipt,out.text,null,true))this.store.reported(trial.id,2);
+      }catch{this.metrics.failures++;}
+      return;
+    }
+    this.store.recordTrial(trial);
+    try{await this.transport.verifyGroup();this.trialStatus='live';}
+    catch{this.trialStatus='unavailable';}
+  }
+  async permitted(id,members){
+    if(!id||this.closed||this.trialStatus!=='live'||this.window?.id!==id||!this.transport.reply)return false;
+    try{
+      const trial=await this.options.trial();
+      return trial?.id===id&&during(trial,this.now())&&members.length>0&&members.every(m=>
+        during(trial,m.at)&&(m.parts??[]).every(part=>during(trial,part.at)));
+    }catch{return false;}
   }
   start(){
     const tick=async()=>{
@@ -88,6 +136,7 @@ export class GroupRelay {
       this.store.purge(day);
       phase='identity';
       await this.transport.verify();
+      await this.refreshTrial();
       if(this.closed)return;
       this.pump();
       const from=Math.max(Date.parse(this.p.since),midnight(now),this.store.through-90000);
@@ -98,20 +147,27 @@ export class GroupRelay {
       for(const row of rows){
         const m=relayInput(row,this.p);
         if(!m||m.at<from||m.at>=to||this.store.seen(m))continue;
+        if(this.trialStatus==='live'&&during(this.window,m.at)&&during(this.window,this.now()))m.trial=this.window.id;
         inputs.set(m.id,m);
       }
       phase='classification';
       const fresh=combineParts([...inputs.values()].sort((a,b)=>a.at-b.at));
-      for(let i=0;i<fresh.length;i+=batchSize){
-        if(this.closed||this.options.admit?.()===false)return;
-        await this.admit(fresh.slice(i,i+batchSize),day);
-        this.pump();
+      // Don't offer questions with private answers as matches for a public
+      // audience. This also keeps a backlog from splitting a new cluster.
+      const audiences=Map.groupBy(fresh,m=>!m.trial?'preview':m.privateOnly?'directed':'trial');
+      for(const rows of audiences.values()){
+        for(let i=0;i<rows.length;i+=batchSize){
+          if(this.closed||this.options.admit?.()===false)return;
+          await this.admit(rows.slice(i,i+batchSize),day);
+          this.pump();
+        }
       }
-      if(!this.closed){this.store.advance(to);this.readError=null;this.metrics.scans++;}
-    }catch(e){this.metrics.failures++;this.readError=phase;throw e;}
+      if(!this.closed){this.store.advance(to);this.readError=this.readCause=null;this.metrics.scans++;}
+    }catch(e){this.metrics.failures++;this.readError=phase;this.readCause=failureReason(e);throw e;}
   }
   async admit(batch,day){
     const choices=this.store.candidates(day).filter(q=>!q.protected&&q.scope.kind!=='unclear'&&
+      q.trial===batch[0].trial&&!!q.privateOnly===(!!batch[0].trial&&batch[0].privateOnly)&&
       batch.some(m=>inWindow(q,this.now(),m.at)));
     const aliases=new Map(),authors=new Map();
     const author=id=>{if(!authors.has(id))authors.set(id,'a'+authors.size);return authors.get(id);};
@@ -122,7 +178,7 @@ export class GroupRelay {
       return {id,kind:q.scope.kind,environment:q.scope.explicit?q.scope.environment:'',text:q.text.slice(0,320),
         author:author(q.author),title:q.title};
     });
-    const messages=batch.filter(m=>!m.protected).map(m=>({id:ids.get(m.id),text:m.text,author:author(m.author),
+    const messages=batch.filter(m=>!m.protected).map(m=>({id:ids.get(m.id),text:m.text,author:author(m.author),addressed:m.addressed,
       replyTo:ids.get(m.parent)??null,hasImage:m.hasImage}));
     const classified=messages.length?await this.options.classify({messages,candidates}):[];
     if(!Array.isArray(classified)||classified.length!==messages.length
@@ -136,10 +192,12 @@ export class GroupRelay {
       const scope=questionScope(m,d,this.p);
       const safe=m.protected||d.kind==='safety';
       const q={id:randomUUID(),scope:scope??{kind:'unclear'},source:m.id,text:m.text,author:m.author,at:m.at,
+        trial:m.trial,privateOnly:!!m.trial&&m.privateOnly,
         protected:safe,title:safe?'账号安全':!unsafeText(d.title)&&d.title.trim()?d.title.slice(0,140):m.text.slice(0,140)};
       // References only point at already admitted questions from this scope.
       // An exact duplicate is safe even if the classifier omitted its pointer.
-      const eligible=prior=>prior&&scope&&!safe&&digest(prior.scope)===digest(scope)&&inWindow(prior,this.now(),m.at);
+      const eligible=prior=>prior&&scope&&!safe&&prior.trial===q.trial&&!!prior.privateOnly===q.privateOnly&&
+        digest(prior.scope)===digest(scope)&&inWindow(prior,this.now(),m.at);
       const exact=[...aliases.values(),...choices].find(other=>other.text===m.text&&eligible(other));
       let same=exact??(d.certainty==='same'?aliases.get(d.match):null);
       if(same)same=this.store.question(same.id);
@@ -190,7 +248,8 @@ export class GroupRelay {
         // user identity crosses into the analysis connection.
         const live=current.find(m=>m.id===q.source)??current[0];
         if(live.id!==q.source)this.store.replaceSource(q.id,live);
-        const result=await this.options.investigate({text:live.text,trace:live.trace,at:live.at,scope:q.scope});
+        const publicReview=!q.privateOnly&&publicScope(q.scope)&&await this.permitted(q.trial,current);
+        const result=await this.options.investigate({text:live.text,trace:live.trace,at:live.at,scope:q.scope,publicReview});
         if(this.closed)return;
         q.answer=(!result||unsafeText(result.text)||!result.text.trim()||result.text.length>2000||
           unsafeText(result.basis)||result.basis.length>500)?noEvidence:result;
@@ -219,22 +278,35 @@ export class GroupRelay {
         if(this.closed)return;
         this.store.cancel(page.filter(m=>!members.includes(m)));
         if(!members.length)continue;
-        const text=previewText(members.map(m=>m.author),q.title,q.scope.image?
+        const publish=!q.privateOnly&&publicScope(q.scope)&&q.answer.groupApproved===true&&
+          safeGroupAnswer(q.answer)&&await this.permitted(q.trial,members);
+        const text=publish?groupText(members,q.answer):previewText(members.map(m=>m.author),q.title,q.scope.image?
           {...q.answer,basis:q.answer.basis+'。仅处理配文，未读取图片'}:q.answer);
-        await this.send(this.store.prepare(q.id,members,text));
+        await this.send(this.store.prepare(q.id,members,text,publish?members[0].id:null));
       }
-      this.workError=null;
-    }catch(e){this.metrics.failures++;this.workError=stage;throw e;}
+      this.workError=this.workCause=null;
+    }catch(e){this.metrics.failures++;this.workError=stage;this.workCause=failureReason(e);throw e;}
   }
   async send(batch){
     if(this.closed)return;
+    let out={uuid:batch.id,text:batch.body};
+    if(batch.parent!==null){
+      const q=this.store.question(batch.question);
+      const members=this.store.members(batch.question,batch.id);
+      if(q?.privateOnly||!publicScope(q?.scope)||batch.trial!==q.trial||members[0]?.id!==batch.parent||
+        !await this.permitted(batch.trial,members)||batch.body!==groupText(members,q.answer)){
+        this.store.hold(batch.id);return;
+      }
+      out={...out,parent:batch.parent,trial:batch.trial,members,answer:q.answer};
+    }
+    if(this.closed)return;
     this.store.attempt(batch.id,this.now());
-    const id=await this.transport.send({uuid:batch.id,text:batch.body});
-    if(!/^om_[a-zA-Z0-9]+$/.test(id))throw Error('Missing DM acknowledgement');
+    const id=batch.parent!==null?await this.transport.reply(out):await this.transport.send(out);
+    if(!/^om_[a-zA-Z0-9]+$/.test(id))throw Error('Missing relay acknowledgement');
     this.store.delivered(batch.id,id);
     if(this.transport.receipt){
       let ok=false;
-      try{ok=await this.transport.receipt(id,batch.body);}catch{/* Never re-send after an acknowledged delivery. */}
+      try{ok=await this.transport.receipt(id,batch.body,batch.parent);}catch{/* Never re-send after an acknowledged delivery. */}
       this.store.checked(batch.id,ok);
     }
   }

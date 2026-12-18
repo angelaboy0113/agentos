@@ -72,7 +72,28 @@ export class RelayEvidence {
     const text=await git(await this.sourceDir(repo),['cat-file','blob',repo.commit+':'+match.file]);
     const lines=text.split(/\r?\n/);
     const page=lines.slice(start-1,start+58).map((s,i)=>({line:start+i,text:lineText(s)})).filter(s=>s.text);
+    if(this.question.publicReview){
+      this.contexts??=new Map();
+      const key=JSON.stringify([match.repository,match.file]);
+      if(!this.contexts.has(key))this.contexts.set(key,new Map());
+      for(const {line,text} of page)this.contexts.get(key).set(line,text);
+    }
     return {ref,lines:page,next:start+59<=lines.length?start+59:null};
+  }
+  // A second, tool-free reader sees only evidence already inspected during
+  // this investigation. These excerpts never enter SQLite or a reply body.
+  async excerpts(refs){
+    const files=new Set();
+    for(const ref of new Set(refs)){
+      const hit=this.refs.get(ref);
+      if(!hit?.file)continue;
+      const key=JSON.stringify([hit.repository,hit.file]);
+      // A literal hit may be only the button label. Check its surrounding
+      // menu, action and permission conditions in the same pinned commit.
+      if(!this.contexts?.get(key)?.has(hit.line))await this.read({ref,start:Math.max(1,hit.line-26)});
+      files.add(key);
+    }
+    return [...files].map(key=>[...this.contexts.get(key)].sort(([a],[b])=>a-b).map(([,text])=>text));
   }
   async log({id}){
     const summary=await this.logs.read(id);
@@ -93,6 +114,7 @@ export class RelayEvidence {
     const tier=sourceRuntimeTier(this.policy.project,this.report.environment);
     const basis=[source?(tier==='prd'?'正式':'测试')+'分支源码':'',matched?'同一追踪号的服务日志':'',
       matched?'仅核实已登记服务的有限时间段':'未核实线上实例、实际账号和单据状态'].filter(Boolean).join('，');
-    return {text:answer,basis,bindings,reusable:source&&!matched&&complete===true&&this.question.scope.kind==='guide'};
+    return {text:answer,basis,bindings,complete:source&&!matched&&complete===true,
+      reusable:source&&!matched&&complete===true&&this.question.scope.kind==='guide'};
   }
 }

@@ -2,7 +2,7 @@
 
 [生产数据库连接与释放](docs/production-database-connections.md)说明每张卡片、每个地址和整台机器的取数上限，以及如何检查空闲占用。
 
-指定一个群读取新增问题、合并相同诉求并只给操作者发私聊，见[群答疑私聊试运行](docs/group-relay.md)。默认关闭。
+指定一个群读取新增问题、合并同题并由机器人答疑，见[单群答疑与限时群回复](docs/group-relay.md)。功能默认关闭，启用后默认私聊预览。群回复需另行授权并设置期限。
 
 版本化公共资源及扫码会话复用见[网页登录导航](docs/login-navigation.md)；提交身份快速核对与独立参考固定祖先补取见[源码分支对照](docs/source-reference.md)。
 

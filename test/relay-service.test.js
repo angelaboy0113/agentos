@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {provisionRelay} from '../src/control-plane/relay-provision.js';
 import {createRelayService,readRelayConfig} from '../src/control-plane/relay-service.js';
+import {readTrial,trialFile} from '../src/control-plane/relay-trial.js';
 import {createControlPlane} from '../src/control-plane/server.js';
 import {maintenanceBusy} from '../src/shared/maintenance-backups.js';
 
@@ -24,11 +25,18 @@ async function fixture(t){
   const setApp=app=>write(path.join(configDir,'config.json'),{apps:[app]});
   const install=config=>write(file,config);
   await setApp(app);
-  const mock={sent:[],queries:[],runtime,install,setApp,phase:'ok',now:epoch,
+  const mock={sent:[],queries:[],runtime,install,setApp,phase:'ok',now:epoch,group:[],
     ctx:{...context,config:{runtimeDir:runtime,dataDir:path.join(runtime,'data'),feishu:{transport:'lark-cli'}},memoryAdmission:{check:()=>({allowed:true})}}};
   const user='ou_member';
   const row={chat_id:'oc_preview',create_time:String(epoch+5000),message_id:'om_new',msg_type:'text',deleted:false,
     sender:{id_type:'open_id',id:user,sender_type:'user',tenant_key:'org'},body:{content:JSON.stringify({text:'怎么查门店？'})}};
+  mock.arm=async(delta={})=>{
+    const {policy}=await readRelayConfig(runtime,context);
+    const raw={enabled:true,mode:'group-trial',scope:policy.scope,chatId:policy.chatId,appId:policy.appId,
+      startsAt:new Date(epoch+1000).toISOString(),endsAt:new Date(epoch+3600000).toISOString(),...delta};
+    mock.phase='joined';await write(path.join(runtime,trialFile),raw);
+    return readTrial(runtime,policy);
+  };
   const call=async(args,options)=>{
     const original=options.profile==='original';
     assert.equal(options.configDir,original?path.join(runtime,'lark-cli'):configDir);
@@ -45,6 +53,11 @@ async function fixture(t){
     assert.equal(args[0],'api');
     if(args[1]==='POST'){
       const body=JSON.parse(options.input);assert.equal(options.profile,request.profile);
+      if(args[2].endsWith('/reply')){
+        assert.equal(args[2],'/open-apis/im/v1/messages/om_new/reply');assert(args.includes('bot'));assert(!args.includes('user'));
+        assert(!args.includes('通过列表查询。'));assert.equal(body.msg_type,'text');assert(!body.receive_id);
+        mock.group.push(body);return {data:{chat_id:'oc_preview',message_id:'om_public',parent_id:'om_new'}};
+      }
       assert.equal(args[2],'/open-apis/im/v1/messages');assert(args.includes('bot'));assert(!args.includes('user'));
       assert.equal(body.receive_id,'ou_recipient');
       mock.sent.push(body);return {data:{chat_id:'oc_private',message_id:'om_preview'}};
@@ -54,6 +67,10 @@ async function fixture(t){
     if(args[2].includes('/bot/v3/'))return {data:{activate_status:2,open_id:'ou_bot'}};
     if(args[2].includes('/scopes'))return {data:{scopes:[{scope_type:'tenant',grant_status:1,scope_name:'im:message:send_as_bot'}]}};
     if(args[2].includes('/chats/')){
+      if(args.includes('bot')){
+        assert(args[2].endsWith('oc_preview'));
+        return {data:{tenant_key:'org',chat_status:'normal',name:request.chatName,chat_mode:'group',external:false,moderation_permission:'all_members'}};
+      }
       assert(args.includes('user'));assert(args[2].endsWith('oc_preview'));
       return {data:{tenant_key:'org',chat_status:'normal',name:mock.phase==='renamed'?'别的群':request.chatName,chat_mode:'group',external:false}};
     }
@@ -61,6 +78,11 @@ async function fixture(t){
       assert(args.includes('bot'));assert.equal(mock.sent.length,1);
       return {data:{items:[{message_id:'om_preview',chat_id:'oc_private',deleted:false,body:{content:mock.sent[0].content},
         sender:{sender_type:'app',id:app.appId},mentions:mock.phase==='lost'?[]:[{id:user}]}]}};
+    }
+    if(args[2].endsWith('/om_public')){
+      assert(args.includes('bot'));assert.equal(mock.group.length,1);
+      return {data:{items:[{message_id:'om_public',parent_id:'om_new',chat_id:'oc_preview',deleted:false,
+        body:{content:mock.group[0].content},sender:{sender_type:'app',id:app.appId},mentions:[{id:user}]}]}};
     }
     assert.equal(args[2],'/open-apis/im/v1/messages');assert(args.includes('user'));
     const params=JSON.parse(args[args.indexOf('--params')+1]);assert.equal(params.container_id,'oc_preview');
@@ -73,7 +95,7 @@ async function fixture(t){
   },investigate:async q=>{
     mock.queries.push(q);
     if(mock.phase==='disabled')await install({enabled:false});
-    return {text:'通过列表查询。',basis:'参考源码',reusable:false};
+    return {text:'通过列表查询。',basis:'参考源码',reusable:false,complete:true,groupApproved:true,bindings:[{repository:'demo'}]};
   },close:async()=>{}};
   mock.adapters={call,model,now:()=>mock.now};
   mock.prepare=async(input=request)=>provisionRelay(input,context,{runtime,call,now:mock.adapters.now});
@@ -134,4 +156,35 @@ test('missing mention on readback is visible and never causes a duplicate DM',as
   await relay.scan();await relay.drain();f.now+=60000;
   await relay.scan();await relay.drain();
   assert.equal(f.sent.length,1);assert.equal(relay.health().unverified,1);assert.equal(relay.health().pending,0);
+});
+
+test('the service requires a separately pinned trial and a joined bot, joins no group itself and posts one native reply',async t=>{
+  const f=await fixture(t);const relay=await f.open();
+  const window=await f.arm();await relay.scan();await relay.drain();
+  assert.equal(f.group.length,1);assert.equal(f.sent.length,0);
+  assert.equal(JSON.parse(f.group[0].content).text,'<at user_id="ou_member"></at>\n\n通过列表查询。');
+  assert.equal(relay.health().mode,'group-trial');assert.equal(relay.health().trial.verified,1);
+  f.now=window.end;await relay.scan();await relay.drain();
+  assert.equal(relay.health().mode,'owner-preview');assert.equal(f.group.length,1);
+  assert.equal(f.sent.length,1);assert.match(JSON.parse(f.sent[0].content).text,/试运行结束/);
+  assert.equal(f.sent[0].receive_id,'ou_recipient');
+});
+
+test('a malformed, foreign or missing trial cannot send to the group or change the private binding',async t=>{
+  const f=await fixture(t);const relay=await f.open();
+  for(const delta of [{mode:'public'},{scope:'wrong'},{chatId:'oc_other'},{appId:'cli_other'},{recipient:'ou_other'},
+    {startsAt:'today'},{endsAt:new Date(epoch+1000).toISOString()},{startsAt:new Date(epoch-1).toISOString()}])
+    await assert.rejects(f.arm(delta));
+  await relay.scan();await relay.drain();
+  assert.equal(relay.health().mode,'owner-preview');assert.equal(relay.health().trial.status,'invalid');
+  assert.equal(f.group.length,0);assert.equal(f.sent.length,1);
+});
+
+test('revoking a trial after the source recheck cannot create a group write',async t=>{
+  const f=await fixture(t);const relay=await f.open();await f.arm();
+  const reply=relay.transport.reply;
+  relay.transport.reply=async out=>{await rm(path.join(f.runtime,trialFile));return reply(out);};
+  await relay.scan();await relay.drain();assert.equal(f.group.length,0);
+  f.now+=60000;await relay.scan();await relay.drain();
+  assert.equal(f.group.length,0);assert.equal(relay.health().mode,'owner-preview');
 });

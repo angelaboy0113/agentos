@@ -93,11 +93,15 @@ export function relayInput(row,policy) {
   if(privateValue.test(text)||passwordLike.test(text)||/^[a-zA-Z0-9_.@!#$%*-]+$/.test(text)
     ||/^(?:收到|好的?|谢谢|多谢|明白|可以了|已处理|已解决|辛苦了|[嗯哦哈]+|ok|感谢|[\s\p{P}\p{S}])+$/iu.test(text))return null;
   const sensitive=credential.test(text);
-  if(sensitive&&!/(?:初始|默认|登录|忘记|重置|找回|新号|新开|新用户|新客户).{0,12}密码(?:是?什么|忘了|怎么|如何|在哪|找谁|多少|[?]|$)|密码(?:是?什么|怎么(?:改|重置|找回)|忘了|多少)[?。!]*$/i.test(text))return null;
+  if(sensitive&&!/(?:初始|默认|登录|忘记|重置|找回|新号|新开|新用户|新客户).{0,12}密码(?:是?什么|忘了|怎么|如何|在哪|找谁|是?多少|[?]|$)|密码(?:是?什么|怎么(?:改|重置|找回)|忘了|是?多少)[?。!]*$/i.test(text))return null;
   if(sensitive&&/[a-z0-9]{3,}|[@=:$!]/i.test(text))return null;
   const records=[...text.matchAll(recordPattern)].map(m=>digest(m[2]));
   const refs=[...text.match(/[a-zA-Z]*\d{7,}[a-zA-Z0-9_-]*/g)??[]].map(digest);
+  const addressed=(row.mentions??[]).some(m=>m?.id===policy.botId);
+  const privateOnly=!addressed&&!!(row.mentions?.length||row.parent_id||row.root_id||row.thread_id||
+    /"tag"\s*:\s*"at"/.test(row.body.content)||text.includes('@'));
   return {id:row.message_id,author:sender.id,at,text:sensitive?'账号密码与安全重置':publicText(text),protected:sensitive,
+    privateOnly,addressed,
     trace:sensitive?null:trace,records:sensitive?[]:[...new Set([...records,...refs])].sort(),
     parent:row.parent_id||row.root_id||null,hasImage:row.msg_type==='post'&&/"tag"\s*:\s*"img"/.test(row.body.content),
     signature:digest([row.message_id,sender.id,at,row.body.content])};
