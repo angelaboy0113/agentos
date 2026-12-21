@@ -3,6 +3,7 @@ import {dayOf,digest,midnight,noEvidence,previewText,questionScope,relayInput,sa
 import {RelayStore} from './relay-store.js';
 import {during,groupText,publicScope,safeGroupAnswer} from './relay-trial.js';
 import {isRelayCard,previewCard} from './relay-card.js';
+import {RelayFeedback} from './relay-feedback.js';
 
 const batchSize=12;
 const inFlight=(q,at)=>q.answered&&q.at<=at&&at<=q.answered;
@@ -61,20 +62,24 @@ function shortlist(choices,batch,running){
 }
 export class GroupRelay {
   static async open(policy,options){
-    const store=await RelayStore.open(options.dataDir,policy.scope);
-    return new GroupRelay(policy,store,options);
+    const store=await RelayStore.open(options.dataDir,policy.scope,policy.mode==='group-live'?policy.chatId:null);
+    try{return new GroupRelay(policy,store,options);}catch(e){store.close();throw e;}
   }
   constructor(policy,store,options){
     this.p=policy;this.store=store;this.file=store.file;this.options=options;
     this.now=options.now??Date.now;this.transport=options.transport;
+    this.permanent=policy.mode==='group-live';
+    if(this.permanent)this.feedback=new RelayFeedback(store);
     this.active=new Map();this.metrics={joined:0,accepted:0,classified:0,queries:0,scans:0,failures:0};
   }
   health(){
     const trial=this.window;
     const live=this.trialStatus==='live'&&during(trial,this.now());
-    return {mode:live?'group-trial':'owner-preview',...this.metrics,...this.store.stats(),active:this.active.size,
-      trial:trial?{start:trial.start,end:trial.end,status:this.now()>=trial.end?'expired':this.trialStatus,
-        ...this.store.trialStats(trial.id)}:this.trialStatus?{status:this.trialStatus}:null,
+    const state=this.permanent?{mode:'group-live',status:this.readError?'unavailable':this.trialStatus??'starting',
+      since:Date.parse(this.p.since),feedback:this.feedback.stats(),suppressed:this.suppressed??0}:
+      {mode:live?'group-trial':'owner-preview',trial:trial?{start:trial.start,end:trial.end,status:this.now()>=trial.end?'expired':this.trialStatus,
+        ...this.store.trialStats(trial.id)}:this.trialStatus?{status:this.trialStatus}:null};
+    return {...state,...this.metrics,...this.store.stats(),active:this.active.size,
       scanning:Boolean(this.scanning),through:this.store.through,readError:this.readError??null,workError:this.workError??null,
       readCause:this.readCause??null,workCause:this.workCause??null};
   }
@@ -84,6 +89,7 @@ export class GroupRelay {
     try{this.window=await this.options.trial();}
     catch{this.window=null;invalid=true;}
     const trial=this.window,now=this.now(),live=during(trial,now);
+    if(trial&&this.permanent!==(trial.permanent===true)){this.trialStatus='invalid';return;}
     if(!this.active.size)this.store.closePublicRetries(live?trial.id:null);
     if(!trial){this.trialStatus=invalid?'invalid':null;return;}
     if(now<trial.start){this.trialStatus='scheduled';return;}
@@ -101,7 +107,7 @@ export class GroupRelay {
       }catch{this.metrics.failures++;}
       return;
     }
-    this.store.recordTrial(trial);
+    if(!this.permanent)this.store.recordTrial(trial);
     try{await this.transport.verifyGroup();this.trialStatus='live';}
     catch{this.trialStatus='unavailable';}
   }
@@ -109,7 +115,7 @@ export class GroupRelay {
     if(!id||this.closed||this.trialStatus!=='live'||this.window?.id!==id||!this.transport.reply)return false;
     try{
       const trial=await this.options.trial();
-      return trial?.id===id&&during(trial,this.now())&&members.length>0&&members.every(m=>
+      return trial?.id===id&&this.permanent===(trial.permanent===true)&&during(trial,this.now())&&members.length>0&&members.every(m=>
         during(trial,m.at)&&(m.parts??[]).every(part=>during(trial,part.at)));
     }catch{return false;}
   }
@@ -141,10 +147,12 @@ export class GroupRelay {
     let phase='storage';
     try{
       this.store.purge(day);
+      this.feedback?.purge();
       phase='identity';
       await this.transport.verify();
       await this.refreshTrial();
       if(this.closed)return;
+      if(this.permanent&&this.trialStatus!=='live')return;
       this.pump();
       const from=Math.max(Date.parse(this.p.since),midnight(now),this.store.through-90000);
       if(to<=from||this.options.admit?.()===false)return;
@@ -152,9 +160,14 @@ export class GroupRelay {
       const rows=await this.transport.list(from,to);
       const inputs=new Map();
       for(const row of rows){
+        if(row?.chat_id!==this.p.chatId||!/^om_[a-zA-Z0-9]+$/.test(row.message_id))continue;
         const m=relayInput(row,this.p);
+        if(this.feedback?.observe(row,m))continue;
         if(!m||m.at<from||m.at>=to||this.store.seen(m))continue;
         if(this.trialStatus==='live'&&during(this.window,m.at)&&during(this.window,this.now()))m.trial=this.window.id;
+        if(this.permanent&&(!m.trial||m.protected)){
+          this.store.accept(m,day,null,false);continue;
+        }
         inputs.set(m.id,m);
       }
       phase='classification';
@@ -163,6 +176,10 @@ export class GroupRelay {
       // audience. This also keeps a backlog from splitting a new cluster.
       const audiences=Map.groupBy(fresh,m=>!m.trial?'preview':m.privateOnly?'directed':'trial');
       for(const rows of audiences.values()){
+        if(this.permanent&&rows[0].privateOnly){
+          for(const m of rows)this.store.accept(m,day,null,false);
+          continue;
+        }
         for(let i=0;i<rows.length;i+=batchSize){
           if(this.closed||this.options.admit?.()===false)return;
           await this.admit(rows.slice(i,i+batchSize),day);
@@ -170,12 +187,14 @@ export class GroupRelay {
         }
       }
       if(!this.closed){this.store.advance(to);this.readError=this.readCause=null;this.metrics.scans++;}
+      if(!this.closed&&this.feedback&&this.transport.likes)await this.feedback.poll(now,id=>this.transport.likes(id));
     }catch(e){this.metrics.failures++;this.readError=phase;this.readCause=failureReason(e);throw e;}
   }
   async admit(batch,day){
     const choices=this.store.candidates(day).filter(q=>!q.protected&&q.scope.kind!=='unclear'&&
       q.trial===batch[0].trial&&!!q.privateOnly===(!!batch[0].trial&&batch[0].privateOnly)&&
-      batch.some(m=>inWindow(q,this.now(),m.at)));
+      (!this.permanent||!q.answer||q.answer.card&&q.answer.groupApproved===true&&safeGroupAnswer(q.answer))&&
+      batch.some(m=>inWindow(q,this.now(),m.at))&&!this.feedback?.blocked(q.id));
     const aliases=new Map(),authors=new Map();
     const author=id=>{if(!authors.has(id))authors.set(id,'a'+authors.size);return authors.get(id);};
     const ids=new Map(batch.map((m,i)=>[m.id,'m'+i]));
@@ -197,6 +216,7 @@ export class GroupRelay {
       if(!['ignore','personal','guide','incident','shared','safety'].includes(d.kind))rejected();
       if(d.kind==='ignore'){this.store.accept(m,day,null,false);continue;}
       const scope=questionScope(m,d,this.p);
+      if(this.permanent&&!publicScope(scope)){this.store.accept(m,day,null,false);continue;}
       const safe=m.protected||d.kind==='safety';
       const q={id:randomUUID(),scope:scope??{kind:'unclear'},source:m.id,text:m.text,author:m.author,at:m.at,
         trial:m.trial,privateOnly:!!m.trial&&m.privateOnly,
@@ -250,12 +270,14 @@ export class GroupRelay {
         const current=await this.current(pending);
         this.store.cancel(pending.filter(m=>!current.includes(m)));
         if(this.closed||!current.length)return;
-        stage='investigation';this.metrics.queries++;
+        stage='investigation';
         // No conversation, Job, attachment workspace, reply address or stable
         // user identity crosses into the analysis connection.
         const live=current.find(m=>m.id===q.source)??current[0];
         if(live.id!==q.source)this.store.replaceSource(q.id,live);
         const publicReview=!q.privateOnly&&publicScope(q.scope)&&await this.permitted(q.trial,current);
+        if(this.permanent&&!publicReview){this.store.cancel(current);return;}
+        this.metrics.queries++;
         const result=await this.options.investigate({text:live.text,trace:live.trace,at:live.at,scope:q.scope,publicReview});
         if(this.closed)return;
         q.answer=(!result||unsafeText(result.text)||!result.text.trim()||result.text.length>2000||
@@ -287,7 +309,11 @@ export class GroupRelay {
         if(!members.length)continue;
         const publish=!q.privateOnly&&publicScope(q.scope)&&q.answer.groupApproved===true&&
           safeGroupAnswer(q.answer)&&await this.permitted(q.trial,members);
-        const text=publish?groupText(members,q.answer):privateReply(members,q);
+        if(this.permanent&&(!publish||!q.answer.card||this.feedback.blocked(q.id))){
+          this.suppressed=(this.suppressed??0)+members.length;
+          this.store.cancel(members);continue;
+        }
+        const text=publish?groupText(members,q.answer,this.permanent):privateReply(members,q);
         await this.send(this.store.prepare(q.id,members,text,publish?members[0].id:null));
       }
       this.workError=this.workCause=null;
@@ -296,11 +322,14 @@ export class GroupRelay {
   async send(batch){
     if(this.closed)return;
     let out={uuid:batch.id,text:batch.body};
+    if(this.permanent&&(batch.parent===null||!isRelayCard(batch.body)||this.feedback.blocked(batch.question))){
+      this.store.hold(batch.id);return;
+    }
     if(batch.parent!==null){
       const q=this.store.question(batch.question);
       const members=this.store.members(batch.question,batch.id);
       if(q?.privateOnly||!publicScope(q?.scope)||batch.trial!==q.trial||members[0]?.id!==batch.parent||
-        !await this.permitted(batch.trial,members)||batch.body!==groupText(members,q.answer)){
+        !await this.permitted(batch.trial,members)||batch.body!==groupText(members,q.answer,this.permanent)){
         this.store.hold(batch.id);return;
       }
       out={...out,parent:batch.parent,trial:batch.trial,members,answer:q.answer};

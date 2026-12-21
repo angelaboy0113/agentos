@@ -59,9 +59,9 @@ if(mode==='--check'&&await access(path.join(runtime,'group-relay.local.json')).t
     const {readRelayConfig}=await import('../src/control-plane/relay-service.js');
     const relay=await readRelayConfig(runtime,{projects,agents:{agents}});
     const {readTrial}=await import('../src/control-plane/relay-trial.js');
-    if(relay)await readTrial(runtime,relay.policy);
+    if(relay&&relay.policy.mode!=='group-live')await readTrial(runtime,relay.policy);
   }
-  catch{pending.push('群答疑试运行配置或身份未通过核对');}
+  catch{pending.push('群答疑配置或身份未通过核对');}
 }
 for (const [key, agent] of Object.entries(agents)) {
   if (!agent.systemAssistant || !agent.profile || !agent.allowedChatIds?.length) throw new Error(`无效系统助手配置：${key}`);

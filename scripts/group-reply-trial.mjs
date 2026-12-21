@@ -11,6 +11,7 @@ try{
   const root=await realpath(values.runtime),dir=await realpath(values.config);
   const context={agents:await loadAgents(path.join(dir,'agents.local.json')),projects:await loadProjects(path.join(dir,'projects.local.json'))};
   const {policy,configDir}=await readRelayConfig(root,context);
+  if(policy.mode==='group-live')throw Object.assign(Error(),{code:'RELAY_LIVE'});
   const api=new RelayTransport(policy,{configDir});
   const chat=await api.preflight();
   const original=await readTrial(root,policy);

@@ -227,3 +227,18 @@ test('a refused native card stays in the private channel with a plain warning',a
   assert.equal(f.group.length,0);assert.equal(f.sent.length,1);
   assert.equal(f.sent[0].msg_type,'interactive');assert.match(f.sent[0].content,/先别转发/);
 });
+
+test('preparing live groups requires existing membership in each exact group without writing a production config',async t=>{
+  const f=await fixture(t);
+  const {chatName,...rest}=request;
+  const spec={...rest,mode:'group-live',chatNames:[chatName]};
+  await assert.rejects(f.prepare(spec));
+  f.phase='joined';
+  const candidate=await f.prepare(spec);
+  assert.equal(candidate.config.mode,'group-live');
+  assert.deepEqual(candidate.config.groups,[{chatId:'oc_preview',chatName}]);
+  assert.equal(await readRelayConfig(f.runtime,context),null);
+  assert.equal(f.sent.length,0);assert.equal(f.group.length,0);
+  for(const patch of [{chatNames:[]},{chatName},{chatNames:[chatName,chatName]},{chatId:'oc_weird'},
+    {groups:[{chatId:'oc_weird'}]},{recipient:'ou_other'}])await assert.rejects(f.prepare({...spec,...patch}));
+});

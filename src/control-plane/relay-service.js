@@ -5,6 +5,7 @@ import {RelayModel} from './relay-model.js';
 import {validateRelay} from './relay-policy.js';
 import {RelayTransport} from './relay-transport.js';
 import {readTrial} from './relay-trial.js';
+import {liveAuthorization,livePolicies,LiveRelays} from './relay-live.js';
 
 export async function relayProfile(root){
   const configDir=path.join(root,'relay-lark'),cli=path.join(configDir,'config.json');
@@ -31,12 +32,14 @@ export async function readRelayConfig(runtime,context){
   if(!stat.isFile()||stat.nlink!==1||process.platform!=='win32'&&(stat.mode&0o077))
     throw Error('Unsafe relay configuration');
   const raw=JSON.parse(await readFile(file,'utf8'));
-  const policy=validateRelay(raw,context);
+  if(raw?.enabled===false)return null;
+  const policies=raw?.mode==='group-live'?livePolicies(raw,context):[validateRelay(raw,context)];
+  const [policy]=policies;
   if(!policy.enabled)return null;
   const {profile,appId,recipient,configDir}=await relayProfile(root);
   if(profile!==policy.profile||appId!==policy.appId||recipient!==policy.recipient)
     throw Error('Relay app or operator mismatch');
-  return {policy,configDir};
+  return {policy,policies,configDir};
 }
 
 export async function createRelayService(context,adapters={}){
@@ -45,12 +48,23 @@ export async function createRelayService(context,adapters={}){
   const binding=await current();
   if(!binding)return null;
   if(config.feishu.transport!=='lark-cli')throw Error('Relay requires CLI transport');
-  const {policy,configDir}=binding;
+  const {policies,configDir}=binding;
+  const rooms=[];
+  try{
+    for(const policy of policies)rooms.push(await openRoom(policy,configDir,current,config,memoryAdmission,adapters));
+  }catch(e){
+    await Promise.allSettled(rooms.map(r=>r.close()));throw e;
+  }
+  return binding.policy.mode==='group-live'?new LiveRelays(rooms):rooms[0];
+}
+
+async function openRoom(policy,configDir,current,config,memoryAdmission,adapters){
+  const live=policy.mode==='group-live';
   const model=adapters.model??new RelayModel(policy,{runtimeFile:config.codexRuntimeFile});
   const check=async()=>{
-    if((await current())?.policy.scope!==policy.scope)throw Error('Private relay configuration changed');
+    if(!(await current())?.policies.some(p=>p.scope===policy.scope&&p.mode===policy.mode))throw Error('Relay configuration changed');
   };
-  const trial=async()=>{await check();return readTrial(config.runtimeDir,policy);};
+  const trial=async()=>{await check();return live?liveAuthorization(policy):readTrial(config.runtimeDir,policy);};
   const now=adapters.now??Date.now;
   const api=new RelayTransport(policy,{configDir,cliEntry:config.feishu.cliEntry,call:adapters.call,trial,now});
   let checkedAt=0;
@@ -60,13 +74,15 @@ export async function createRelayService(context,adapters={}){
       async verify(){await check();await api.verify();},
       async list(from,to){await check();return api.list(from,to);},
       async confirm(members){await check();return api.confirm(members);},
-      async send(out){await check();return api.send(out);},
+      async send(out){if(live)throw Error('Live relay has no DM channel');await check();return api.send(out);},
+      async likes(id){await check();return api.likes(id);},
       async verifyGroup(){
         // Check admission periodically, then recheck the exact chat again on every reply.
         if(!checkedAt||now()-checkedAt>=300000){await api.preflight();checkedAt=now();}
       },
       async reply(out){await check();return api.reply(out);},
       async summary(out,id){
+        if(live)throw Error('Live relay has no DM channel');
         const window=await trial();
         if(window?.id!==id||now()<window.end)throw Error('Trial has not ended');
         return api.send(out);

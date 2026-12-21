@@ -7,13 +7,13 @@ import {trialSummary} from './relay-trial.js';
 // Each mutation commits before the next external effect. A crash can repeat a
 // read, never turn a delivery retry into a second business query.
 export class RelayStore {
-  static async open(dataDir,scope) {
+  static async open(dataDir,scope,liveChat=null) {
     const dir=path.resolve(dataDir,'group-relay');
     await mkdir(dir,{recursive:true,mode:0o700});
     if((await lstat(dir)).isSymbolicLink()||await realpath(dir)!==path.join(await realpath(dataDir),'group-relay'))
       throw Error('Invalid relay directory');
     await chmod(dir,0o700);
-    const file=path.join(dir,'preview.sqlite');
+    const file=path.join(dir,liveChat?'live-'+digest(liveChat)+'.sqlite':'preview.sqlite');
     try{await (await open(file,'wx',0o600)).close();}catch(e){if(e.code!=='EEXIST')throw e;}
     const stat=await lstat(file);
     if(!stat.isFile()||stat.nlink!==1)throw Error('Invalid relay file');

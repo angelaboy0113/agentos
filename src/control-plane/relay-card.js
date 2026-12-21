@@ -7,6 +7,7 @@ export const isRelayCard=body=>typeof body==='string'&&body.startsWith(prefix);
 const fail=()=>{throw Object.assign(Error('RELAY_OUTPUT'),{code:'RELAY_OUTPUT'});};
 const safety={title:'登录时不知道密码？',lead:'请找负责账号的同事帮忙重置密码。',steps:['别在群里发密码或验证码。']};
 const notices={
+  feedback:'有用请点个赞，没解决请回复“没解决”。',
   partial:'这次的具体情况还没查清。',
   review:'这条建议还要核对，先别转发。',
   photo:'只看到了文字，没核对图片。',

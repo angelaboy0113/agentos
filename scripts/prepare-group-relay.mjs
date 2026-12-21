@@ -14,7 +14,7 @@ try{
   const context={agents:await loadAgents(path.join(dir,'agents.local.json')),projects:await loadProjects(path.join(dir,'projects.local.json'))};
   const {config,members,bots}=await provisionRelay(JSON.parse(await readFile(request,'utf8')),context,{runtime:root});
   await writeFile(dest,JSON.stringify(config,null,2)+'\n',{flag:'wx',mode:0o600});
-  console.log(JSON.stringify({prepared:true,matched:1,members,bots,mode:config.mode,active:false}));
+  console.log(JSON.stringify({prepared:true,matched:config.groups?.length??1,members,bots,mode:config.mode,active:false}));
 }catch(error){
   const step=error.step??(/^RELAY_[A-Z_]+$/.test(error.code)?error.code:'settings-or-api');
   console.error(JSON.stringify({prepared:false,step}));process.exitCode=1;

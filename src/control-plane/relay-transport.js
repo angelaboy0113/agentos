@@ -118,7 +118,7 @@ export class RelayTransport {
   }
   async send({uuid,text}){
     const {recipient,chatId}=this.policy;
-    if(!/^ou_[a-zA-Z0-9]+$/.test(recipient)||typeof text!=='string'||!text||Buffer.byteLength(text)>14000
+    if(this.policy.mode==='group-live'||!/^ou_[a-zA-Z0-9]+$/.test(recipient)||typeof text!=='string'||!text||Buffer.byteLength(text)>14000
        ||!/^relay-[a-z0-9-]{8,43}$/.test(uuid))throw failure('RELAY_OUTPUT');
     // No caller-provided destination. User identity can never POST.
     const sent=await this.cli(['api','POST',messages,'--as','bot','--data','-','--params','{"receive_id_type":"open_id"}'],
@@ -128,12 +128,13 @@ export class RelayTransport {
     return sent.data.message_id;
   }
   async reply({uuid,text,parent,trial,members,answer}){
+    const live=this.policy.mode==='group-live';
     if(!this.trial||!/^relay-[a-z0-9-]{8,43}$/.test(uuid)||!/^om_[a-zA-Z0-9]+$/.test(parent)||
-      parent!==members?.[0]?.id||text!==groupText(members,answer)||Buffer.byteLength(text)>14000)
+      parent!==members?.[0]?.id||text!==groupText(members,answer,live)||Buffer.byteLength(text)>14000)
       throw failure('RELAY_REPLY');
     const valid=async()=>{
       const window=await this.trial();
-      return window?.id===trial&&during(window,this.now())&&members.every(m=>during(window,m.at)&&
+      return !!window&&live===(window.permanent===true)&&window.id===trial&&during(window,this.now())&&members.every(m=>during(window,m.at)&&
         (m.parts??[]).every(part=>during(window,part.at)));
     };
     if(!await valid())throw failure('RELAY_WINDOW');
@@ -147,5 +148,28 @@ export class RelayTransport {
     if(!/^om_[a-zA-Z0-9]+$/.test(sent.data?.message_id)||sent.data.chat_id!==this.policy.chatId||
       sent.data.parent_id&&sent.data.parent_id!==parent)throw failure('RELAY_RECEIPT');
     return sent.data.message_id;
+  }
+  // Called only with this room's read-back-verified receipt, never an ID
+  // from a comment. Partial or failed pages cannot erase an earlier vote.
+  async likes(id){
+    if(this.policy.mode!=='group-live'||typeof id!=='string'||!/^om_[a-zA-Z0-9]+$/.test(id))throw failure('RELAY_READ');
+    const users=new Set(),tokens=new Set();
+    let cursor;
+    do{
+      const params={user_id_type:'open_id',reaction_type:'THUMBSUP',page_size:50,...(cursor?{page_token:cursor}:{})};
+      const {data}=await this.cli(['api','GET',messages+'/'+id+'/reactions','--as','bot','--params',JSON.stringify(params)]);
+      if(!Array.isArray(data?.items)||typeof data.has_more!=='boolean')throw failure('RELAY_INCOMPLETE');
+      for(const item of data.items){
+        const actor=item?.operator;
+        if(item?.reaction_type?.emoji_type==='THUMBSUP'&&actor?.operator_type==='user'&&
+          typeof actor.operator_id==='string'&&/^ou_[a-zA-Z0-9]+$/.test(actor.operator_id))
+          users.add(actor.operator_id);
+      }
+      if(!data.has_more)break;
+      cursor=data.page_token;
+      if(typeof cursor!=='string'||!cursor||tokens.has(cursor))throw failure('RELAY_INCOMPLETE');
+      tokens.add(cursor);
+    }while(cursor);
+    return [...users];
   }
 }

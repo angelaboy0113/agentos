@@ -26,7 +26,7 @@ export async function readTrial(runtime,policy){
   return parseTrial(policy,JSON.parse(await readFile(file,'utf8')));
 }
 
-export const during=(trial,at)=>!!trial&&at>=trial.start&&at<trial.end;
+export const during=(trial,at)=>!!trial&&at>=trial.start&&(trial.permanent===true&&trial.end===undefined||at<trial.end);
 export const publicScope=scope=>!!scope&&['guide','shared','incident'].includes(scope.kind)&&
   !scope.image&&!scope.cases?.length&&!(scope.kind==='guide'&&scope.individual)&&!!scope.environment;
 
@@ -34,9 +34,10 @@ export function safeGroupAnswer(answer){
   return answer?.complete===true&&!!answer.bindings?.length&&safeReplyText(answer.text)&&
     (answer.card===undefined||cardText(answer.card)===answer.text);
 }
-export function groupText(members,answer){
+export function groupText(members,answer,live=false){
   if(answer?.groupApproved!==true||!safeGroupAnswer(answer))throw Error('Group answer not approved');
-  if(answer.card)return encodeCard(members,answer.card);
+  if(live&&!answer.card)throw Error('A live reply requires a verified card');
+  if(answer.card)return encodeCard(members,answer.card,live?'feedback':'');
   const authors=[...new Set(members.map(m=>m.author))];
   if(!authors.length||authors.length>20||authors.some(id=>!/^ou_[a-zA-Z0-9]+$/.test(id)))
     throw Error('Invalid group participants');

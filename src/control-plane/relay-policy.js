@@ -88,6 +88,12 @@ export function relayInput(row,policy) {
   for(const mention of row.mentions??[])if(/^@_user_\d+$/.test(mention?.key))text=text.replaceAll(mention.key,' ');
   text=text.replace(/\s+/g,' ').trim();
   if(!text||text.length>4000||instruction.test(text))return null;
+  if(policy.mode==='group-live'&&/^om_[a-zA-Z0-9]+$/.test(row.parent_id)&&row.msg_type==='text'){
+    const vote=text.replace(/[。.!！]+$/,'');
+    const feedback=/^(?:没解决|未解决|没用|没帮助|没看懂|不管用|还是不行)$/.test(vote)?'unresolved':
+      /^(?:有用|有帮助|解决了|已解决|可以了)$/.test(vote)?'helpful':null;
+    if(feedback)return {id:row.message_id,author:sender.id,at,parent:row.parent_id,feedback};
+  }
   const trace=traceFor(text);
   if(trace)text=text.replace(tracePattern,'追踪号[已隐藏]');
   if(privateValue.test(text)||passwordLike.test(text)||/^[a-zA-Z0-9_.@!#$%*-]+$/.test(text)

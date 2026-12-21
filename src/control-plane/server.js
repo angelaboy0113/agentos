@@ -149,9 +149,9 @@ export async function createControlPlane(overrides = {}) {
   const receptionPolicy=await loadReceptionPolicy(config.receptionFile);store.receptionPolicy=receptionPolicy;context.reception=new ReceptionService(context,receptionPolicy,overrides.receptionOptions);
   context.retention = new HistoryRetention(context);
   context.backupMaintenance = new BackupMaintenance(context);
-  // A disabled or misconfigured preview must never take down normal bots.
+  // A disabled or misconfigured relay must never take down normal bots.
   try{context.groupRelay=await createRelayService(context,overrides.relayAdapters);}
-  catch{context.relayConfigError=true;console.error('[group-relay] 已隔离，检查本机试运行配置、身份和存储');}
+  catch{context.relayConfigError=true;console.error('[group-relay] 已隔离，检查本机群答疑配置、身份和存储');}
   const server = http.createServer(async (request, response) => {
     try {
       if(!await durableControl(context,request,response))await route({ ...context, request, response });

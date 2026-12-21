@@ -16,7 +16,8 @@ required.unshift('test/mysql-floating-report.test.js');
 required.unshift('src/control-plane/card-message-location.js','test/card-message-location.test.js','docs/card-message-location.md');
 required.unshift('src/shared/website-exclusions.js','test/website-exclusions.test.js','docs/website-exclusions.md');
 required.unshift('src/shared/report-row-expansion.js','src/shared/report-enum.js');
-required.unshift('src/control-plane/relay-card.js','test/relay-card.test.js',
+required.unshift('src/control-plane/relay-live.js','src/control-plane/relay-feedback.js','test/relay-live.test.js',
+ 'config/group-relay-live.example.json','src/control-plane/relay-card.js','test/relay-card.test.js',
  'src/control-plane/group-relay.js','src/control-plane/relay-policy.js','src/control-plane/relay-service.js',
  'src/control-plane/relay-store.js','src/control-plane/relay-provision.js','src/control-plane/relay-transport.js',
  'src/control-plane/relay-model.js','src/runner/relay-evidence.js','src/runner/relay-log-read.js','scripts/prepare-group-relay.mjs',
@@ -65,7 +66,7 @@ required.unshift('src/shared/prd-design-review.js','src/runner/prd-design-review
 required.unshift('config/design-skills/prd-process-design/SKILL.md','src/shared/prd-workspace.js','src/control-plane/prd-workspace.js','src/control-plane/prd-cloud-delivery.js','src/control-plane/prd-drafts.js','src/control-plane/prd-public-draft.js','test/prd-workspace.test.js','config/prd-workspace.example.json','docs/prd-workspace.md');
 required.unshift('src/control-plane/website-pdf-preview.js','test/website-link-inspection.test.js');
 for(const name of required){const info=await lstat(path.join(root,name));if(!info.isFile()||info.isSymbolicLink())throw new Error('Missing/unsafe package member: '+name);}
-for(const name of ['config/multi-repository-project.example.json','config/capabilities.example.json','config/task-result.schema.json','config/group-relay.example.json','package.json','package-lock.json'])JSON.parse(await readFile(path.join(root,name),'utf8'));
+for(const name of ['config/multi-repository-project.example.json','config/capabilities.example.json','config/task-result.schema.json','config/group-relay.example.json','config/group-relay-live.example.json','package.json','package-lock.json'])JSON.parse(await readFile(path.join(root,name),'utf8'));
 // Read-only packaging check. Do not import or run the release under test.
 const manifest=JSON.parse(await readFile(path.join(root,'src/runner/mysql-stream.release.json'),'utf8'));
 const engine=await readFile(path.join(root,'src/runner/mysql-stream.js'));
