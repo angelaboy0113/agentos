@@ -137,3 +137,13 @@ export function previewText(authors,title,answer){
   const mentions=[...new Set(authors)].map(id=>'<at user_id="'+id+'"></at>').join(' ');
   return ['【答疑试运行 · 仅你可见】',mentions,'问题  '+printable(publicText(title)),'',printable(publicText(answer.text)),'','依据  '+printable(publicText(answer.basis))].join('\n');
 }
+
+// Never put a copied question, source locator, internal address, credential,
+// personal case identifier or model-selected mention in the public payload.
+const restricted=/(?:[\x00-\x1f\x7f@<>\x60\\{}]|[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|(?:\d[ .-]*){6}|(?:\d{1,3}\.){3}\d{1,3}|\b[a-z0-9-]+\.[a-z]{2,}\b|(?:[a-z0-9._-]+\/){1,}[a-z0-9._-]+|[a-z0-9_]{18,}|\b(?:sql|curl|select|insert|update|delete|trace[_ -]?id|request[_ -]?id|bearer|access[_ -]?key)\b|源码|堆栈|追踪号|已隐藏|代码路径|仅你可见|待人工核实|仅供预览|银行卡|身份证|微信号|联系方式|私钥|手机号|联系电话|开户行|工号[为是:]|密码|验证码)/i;
+export function safeReplyText(value){
+  if(typeof value!=='string')return false;
+  const text=value.normalize('NFKC');
+  return text.trim().length>0&&text.length<=480&&!unsafeText(text)&&!restricted.test(text)&&
+    publicText(text)===text&&publicText(value)===value;
+}

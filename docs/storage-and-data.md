@@ -12,6 +12,8 @@
 
 [单群答疑](group-relay.md)单独使用实例的 `runtime/group-relay.local.json`、`runtime/relay-lark/` 和 `数据目录/group-relay/preview.sqlite`。可选的 `runtime/group-relay-trial.local.json` 绑定一次限时群回复。旧投递保持私聊，新增群投递固定原消息和试运行标识。按北京时间跨日清理已完成的问题、成员和投递记录，未完成的工作保留到处理完毕。仅按次保留无原文、无个人标识的计数和汇总投递状态。不要把该库复制到长期历史、对话记忆或发布包。飞书会话里的消息遵循飞书自己的留存规则。
 
+答疑短卡使用现有待投递表，以 `relay-card-v1` 标明文案、名单和固定提示的格式。投递后清空待发正文。旧版已排队的文字仍按原格式和 UUID 发送。回退到不识别短卡的版本前，先核对待发项和已发回执，避免把卡片记录当作文本或重复投递。
+
 源码按实际提交复用、并发远端核对合并与空间核算边界见[源码准备效率](source-efficiency.md)。
 
 用户指定HTML/PPT/Word等格式、实际核验、原话题交付与文件追问见[通用文件输出](document-artifacts.md)。

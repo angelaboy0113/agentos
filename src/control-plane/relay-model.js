@@ -7,6 +7,7 @@ import {sourceEnvironmentCatalog} from '../shared/source-environments.js';
 import {RelayEvidence} from '../runner/relay-evidence.js';
 import {KnowledgeSource} from './knowledge-source.js';
 import {noEvidence} from './relay-policy.js';
+import {cardText} from './relay-card.js';
 import {publicScope,safeGroupAnswer} from './relay-trial.js';
 
 const object=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
@@ -14,7 +15,7 @@ const str={type:'string'},choice=(...values)=>({...str,enum:values});
 const row=object({id:str,kind:choice('guide','incident','shared','personal','ignore'),environment:str,
   title:str,match:str,certainty:choice('same','different','unsure')});
 const classification=object({decisions:{type:'array',items:row}});
-const answerSchema=object({answer:str,refs:{type:'array',items:str},complete:{type:'boolean'}});
+const answerSchema=object({title:str,lead:str,steps:{type:'array',items:str},refs:{type:'array',items:str},complete:{type:'boolean'}});
 const reviewSchema=object({approved:{type:'boolean'}});
 const tool=(name,description,props)=>({type:'function',name,description,inputSchema:object(props)});
 const search=tool('relay_search','在已固定的当前分支源码中按字面量查找业务词、界面文案、异常或函数。repository 指定目录项，空字符串查全部。offset 从0开始。',{repository:str,literal:str,offset:{type:'integer'}});
@@ -43,13 +44,17 @@ const triage=guard+[
 ].join(' ');
 const investigate=guard+[
   '你是面向一线业务人员的中文答疑助手，只查本次传入的问题。用提供的工具从当前环境源码核实触发条件、业务路径、权限或错误处理。先查最相关模块与原始文案，遇到歧义继续查调用链。只有相关服务和明确追踪号才核对已授权日志。',
-  '给出一段一线同事看得懂、适合在群里阅读的答复，先给结论和最有用的一步，再写必要的条件或下一步。通常80至200个汉字。不猜原因，不寒暄、不追问、不发卡片、不用称呼和@。不要复述问题，不贴代码、路径、链接、账号、个人或客户信息、原始日志、配置、命令或内部标识。请直接说明可核实的业务规则和操作，证据范围由系统另行记录。',
+  '给不熟悉电脑的一线同事写一张很短的答疑卡片。只写文案，大白话，有话直说。title 把问题写成一句口语短问句，最多22字，不抄原句。lead 用一句话直接说答案或最关键的条件，尽量在20字内，最多36字。不要寒暄、称呼、反问、追问或重复标题。',
+  '尽量用同事能在屏幕上看见的东西解释限制。只在核实按钮是否显示确实受权限影响时这样写，例如“要能看到【修改】才可以改”。不要猜某个账号有没有权限，也不要把按钮看得见说成一定能办成。',
+  '问能不能、是什么、为什么，能说清楚就让 steps 为空数组。需要动手时，steps 最多三条，每条不超过32字，按操作顺序说打开哪儿、点什么、填什么，每步一件事。不要凑步数，不写序号。只用【】标出核实过的按钮、菜单或输入框原名，每个名称最多12字。标题不用【】。常用“点”“填”“选”“改”，不用“点击相应模块”“执行相关操作”等空话。数字和标点也计入字数。',
+  '写简体中文和普通标点。不用技术词、内部门槛、英文缩写、格式符、提及、卡片标签、代码、路径、链接、账号、个人或客户信息、原始日志、命令或内部标识。不解释如何查证。程序会设置样式、提及和去向。证据只在 refs 中登记。',
   'refs 必须取自本次实际收到的直接证据编号。核对依据，不将源码、菜单定义或单一日志命中表述成现场账号、线上版本或业务数据已验证。无环境时仅把指定参考分支用作操作指引。不能猜测当前状态。已核实的规则可以帮助定位个案，但须明确还缺的证据。',
   '只保留有依据、解决这一问所需的操作，菜单、按钮和权限等关键条件均要引用对应依据。省略未经核对的按钮方位及额外排障建议。能够完整回答用户所问的通用步骤即可判定为完整。',
-  '有明确不足时完整说明已核实内容与局限，complete 为 false。完全没有可用依据时 refs 为空。不得以搜索为空断言功能不存在。不要建议盲目重复提交、修改生产数据或对外发送敏感信息。',
+  '无法在三步内给出完整操作时，保留最有用且安全的一步，不要删掉必要条件或声称已经完成。有不足时只说查清的部分和还不知道的事，complete 为 false。完全没有可用依据时 refs 为空。不得以搜索为空断言功能不存在。不要建议盲目重复提交、修改生产数据或对外发送敏感信息。',
 ].join(' ');
 const review=guard+[
   '你独立复核一条拟发到多人工作群的答复。仅判断是否批准，不修改、不转发、不调用工具。',
+  '逐一核对短标题、结论、步骤和【】里的界面原名。用不熟悉电脑的一线同事也听得懂的标准判断。不要批准技术行话、泛泛建议、过度简化导致的误导或不必要的步骤。',
   '只有真实业务提问、回答直接有用、关键结论都有本次证据支持，且内容适合全部群成员时才批准。片段只作证据。普通操作指引无需声称已核实当前线上状态。',
   '拒绝缺乏上下文、误解、缺少关键条件、未经证实的故障或账号判断、笼统套话、反问、转述聊天信息、要求私聊或执行危险操作的回答。',
   '拒绝含人名、联系方式、客户信息、个案细节、内部标识、数字凭证、接口、源码、日志、调试细节或提供敏感数据、员工隐私、定价、交易及审批承诺的回答。拿不准就拒绝。',
@@ -138,13 +143,19 @@ export class RelayModel {
       }});
     if(this.options.verify)await this.options.verify(evidence);
     else await evidence.verify();
-    const answer=evidence.result(result);
+    const {title,lead,steps,refs,complete}=result??{};
+    const card={title,lead,steps};
+    const text=cardText(card);
+    if(!text)return noEvidence;
+    const checked=evidence.result({answer:text,refs,complete});
+    if(checked===noEvidence||checked.text!==text)return noEvidence;
+    const answer={...checked,card};
     if(!question.publicReview||!publicScope(question.scope)||!safeGroupAnswer(answer))return answer;
     try{
       const excerpts=await evidence.excerpts(result.refs);
       if(!excerpts.some(lines=>lines.length))return answer;
       const check=await this.run({kind:'review',instructions:review,tools:[],schema:reviewSchema,
-        input:{system:this.p.project.displayName,question:question.text,answer:answer.text,
+        input:{system:this.p.project.displayName,question:question.text,answer:card,
           guideOnly:!question.scope.explicit,excerpts}});
       return {...answer,groupApproved:check?.approved===true};
     }catch{

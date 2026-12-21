@@ -4,7 +4,7 @@
 
 [生产数据库连接与释放](docs/production-database-connections.md)说明每张卡片、每个地址和整台机器的取数上限，以及如何检查空闲占用。
 
-指定一个群读取新增问题、合并同题并由机器人答疑，见[单群答疑与限时群回复](docs/group-relay.md)。功能默认关闭，启用后默认私聊预览。群回复需另行授权并设置期限。
+指定一个群读取新增问题、合并同题，用一句结论和最多三步的飞书短卡答疑，见[单群答疑与限时群回复](docs/group-relay.md)。功能默认关闭，启用后默认私聊预览。群回复需另行授权并设置期限。
 
 版本化公共资源及扫码会话复用见[网页登录导航](docs/login-navigation.md)；提交身份快速核对与独立参考固定祖先补取见[源码分支对照](docs/source-reference.md)。
 
@@ -28,7 +28,7 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.173.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.174.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
 
 在原话题指定已交付 Excel 的数据页、筛选条件和待核对字段。多助手各自核验后，相同行范围的结果可合成一个工作簿，保留未匹配项和原表行号。使用方法、授权边界与故障排查见[工作簿追问与联合交付](docs/verified-workbook-followup.md)。
 

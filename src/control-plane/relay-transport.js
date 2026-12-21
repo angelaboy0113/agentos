@@ -1,6 +1,7 @@
 import {runLarkCli} from './lark-cli.js';
 import {relayInput} from './relay-policy.js';
 import {during,groupText} from './relay-trial.js';
+import {cardReceipt,relayPayload} from './relay-card.js';
 
 export const readerScopes=['im:chat:read','im:message:readonly','im:message.group_msg:get_as_user'];
 const messages='/open-apis/im/v1/messages';
@@ -95,11 +96,18 @@ export class RelayTransport {
   async receipt(messageId,text,parent=null,summary=false){
     if(!/^om_[a-zA-Z0-9]+$/.test(messageId))return false;
     // Only the just-acknowledged bot delivery, never the recipient's inbox.
-    const result=await this.cli(['api','GET',messages+'/'+messageId,'--as','bot','--params','{"user_id_type":"open_id"}']);
+    const payload=relayPayload(text);
+    const card=payload.msg_type==='interactive';
+    const params={user_id_type:'open_id',...(card?{card_msg_content_type:'user_card_content'}:{})};
+    const result=await this.cli(['api','GET',messages+'/'+messageId,'--as','bot','--params',JSON.stringify(params)]);
     const row=result.data?.items?.find(r=>r.message_id===messageId);
     if(row?.deleted!==false||!/^oc_[a-zA-Z0-9]+$/.test(row.chat_id)||row.sender?.sender_type!=='app'||
       ![this.policy.appId,this.policy.botId].includes(row.sender.id))return false;
     if(parent?row.chat_id!==this.policy.chatId||row.parent_id!==parent:row.chat_id===this.policy.chatId)return false;
+    if(card){
+      if(summary||row.msg_type!=='interactive')return false;
+      try{return cardReceipt(JSON.parse(row.body.content),JSON.parse(payload.content));}catch{return false;}
+    }
     if(summary)return !parent&&!row.mentions?.length&&JSON.parse(row.body.content).text===text;
     const expected=[...text.matchAll(/<at user_id="(ou_[a-zA-Z0-9]+)"><\/at>/g)].map(m=>m[1]);
     const mentions=row.mentions?.map(m=>m.id)??[];
@@ -114,7 +122,7 @@ export class RelayTransport {
        ||!/^relay-[a-z0-9-]{8,43}$/.test(uuid))throw failure('RELAY_OUTPUT');
     // No caller-provided destination. User identity can never POST.
     const sent=await this.cli(['api','POST',messages,'--as','bot','--data','-','--params','{"receive_id_type":"open_id"}'],
-      {input:JSON.stringify({receive_id:recipient,msg_type:'text',content:JSON.stringify({text}),uuid})});
+      {input:JSON.stringify({receive_id:recipient,...relayPayload(text),uuid})});
     if(!/^om_[a-zA-Z0-9]+$/.test(sent.data?.message_id)||!/^oc_[a-zA-Z0-9]+$/.test(sent.data?.chat_id)
       ||sent.data.chat_id===chatId)throw failure('RELAY_RECEIPT');
     return sent.data.message_id;
@@ -135,7 +143,7 @@ export class RelayTransport {
     // The only group write is a bot reply to a verified, unchanged source
     // message in this group. Never accept an address from a caller or model.
     const sent=await this.cli(['api','POST',messages+'/'+parent+'/reply','--as','bot','--data','-'],
-      {input:JSON.stringify({msg_type:'text',content:JSON.stringify({text}),uuid})});
+      {input:JSON.stringify({...relayPayload(text),uuid})});
     if(!/^om_[a-zA-Z0-9]+$/.test(sent.data?.message_id)||sent.data.chat_id!==this.policy.chatId||
       sent.data.parent_id&&sent.data.parent_id!==parent)throw failure('RELAY_RECEIPT');
     return sent.data.message_id;

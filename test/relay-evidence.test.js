@@ -81,7 +81,7 @@ test('classifier receives only anonymous messages, no tools, and answers require
     calls++;
     if(input.kind==='classify'){assert.equal(input.tools.length,0);return {decisions:[{id:'m0',kind:'guide'}]};}
     assert.deepEqual(input.tools.map(t=>t.name).sort(),['relay_read','relay_search']);
-    return {answer:'伪造完成',refs:['fake']};
+    return {title:'提交成功了吗？',lead:'伪造完成',steps:[],refs:['fake'],complete:true};
   },prepare:async()=>evidence,verify:async()=>{}});
   assert.equal((await engine.classify({messages:[{id:'m0',text:'如何退货？'}],candidates:[]}))[0].kind,'guide');
   const result=await engine.investigate(question);
@@ -115,9 +115,12 @@ test('public review sees only inspected evidence, no recipient or tools, and fai
     if(req.kind==='investigate'){
       const result=await req.call('relay_search',{repository:'',literal:'提交审核',offset:0});
       const ref=result.matches[0].ref;await req.call('relay_read',{ref,start:1});
-      return {answer:'选择文件，再点击提交审核。',refs:[ref],complete:mode!=='incomplete'};
+      assert.deepEqual(req.schema.required,['title','lead','steps','refs','complete']);
+      return {title:'怎么提交审核？',lead:'选好文件就能提交。',steps:['点【选择文件】。','点【提交审核】。'],
+        refs:[ref],complete:mode!=='incomplete'};
     }
     assert.equal(req.kind,'review');assert.deepEqual(req.tools,[]);assert(!req.call);
+    assert.deepEqual(req.input.answer,{title:'怎么提交审核？',lead:'选好文件就能提交。',steps:['点【选择文件】。','点【提交审核】。']});
     assert.match(JSON.stringify(req.input.excerpts),/选择文件/);
     assert.doesNotMatch(JSON.stringify(req.input),/neverReturn|ou_|om_|entry\.js/);
     if(mode==='failure')throw Error('review failed');
@@ -126,7 +129,8 @@ test('public review sees only inspected evidence, no recipient or tools, and fai
   for(mode of ['approve','refuse','failure','incomplete']){
     const a=await engine.investigate(q);
     assert.equal(a.groupApproved===true,mode==='approve');
-    assert.equal(a.text,'选择文件，再点击提交审核。');
+    assert.equal(a.text,'怎么提交审核？ 选好文件就能提交。 点【选择文件】。 点【提交审核】。');
+    assert.equal(a.card.steps.length,2);
     assert(!JSON.stringify(a).includes('neverReturn'));
   }
   assert.equal(steps.filter(s=>s==='review').length,3);

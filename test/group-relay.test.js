@@ -6,6 +6,7 @@ import path from 'node:path';
 import {GroupRelay} from '../src/control-plane/group-relay.js';
 import {relayInput, validateRelay, previewText} from '../src/control-plane/relay-policy.js';
 import {RelayTransport} from '../src/control-plane/relay-transport.js';
+import {cardText,relayPayload} from '../src/control-plane/relay-card.js';
 
 const chat='oc_sales', owner='ou_owner', profile='helper',sourceOwner='ou_original';
 const start=Date.parse('2026-12-12T07:00:00Z');
@@ -250,6 +251,8 @@ test('a paginated read refuses incomplete pages, foreign results, or expired and
 });
 
 const trialReply={...reply,complete:true,groupApproved:true,bindings:[{repository:'demo',branch:'release'}]};
+const card={title:'怎么申请退货？',lead:'找到原订单就可以申请。',steps:['打开【订单详情】。','点【申请退货】。']};
+const cardAnswer={...trialReply,card,text:cardText(card)};
 async function trialFixture(t,options={}){
   const f=await fixture(t,{investigate:async q=>{f.queries.push(q);return trialReply;},...options});
   f.trial={id:'a'.repeat(64),start:start+5000,end:start+3600000};
@@ -432,5 +435,42 @@ test('CLI startup failures identify a safe stage without leaking chat text or ad
     await assert.rejects(f.relay.scan());
     const h=f.relay.health();assert.equal(h.readCause,cause);assert.equal(h.through,0);assert.equal(h.readError,'classification');
     assert.doesNotMatch(JSON.stringify(h),/如何|private example|ou_alice/);
+  }
+});
+
+test('same-question card retries preserve all current authors, reviewed copy, identity and UUID across restart',async t=>{
+  const f=await trialFixture(t);
+  f.options.investigate=async q=>{f.queries.push(q);return cardAnswer;};
+  f.options.transport.reply=async out=>{f.public.push(out);if(f.public.length===1)throw Error('interrupted');return 'om_answer';};
+  f.rows=[row(1,'哪里退货？'),row(2,'退货怎么申请？','bob'),row(3,'怎样把货退了？','chen'),row(4,'哪里退货？')];
+  await f.step();await f.relay.close();f.now+=60000;await f.open();await f.step();await f.step();
+  assert.equal(f.queries.length,1);assert.equal(f.sent.length,0);assert.equal(f.public.length,2);
+  assert.deepEqual(f.public[0],f.public[1]);assert.equal(f.public[1].parent,'om_1');
+  const payload=relayPayload(f.public[0].text);
+  assert.equal(payload.msg_type,'interactive');
+  const actual=JSON.parse(payload.content);
+  assert.equal(actual.header.title.content,card.title);
+  assert.equal(actual.body.elements[0].content,'<at id=ou_alice></at> <at id=ou_bob></at> <at id=ou_chen></at>  '+card.lead);
+  assert.equal(f.relay.health().trial.mentions,3);assert.equal(f.relay.health().trial.verified,1);
+});
+
+test('a private card never changes authors on retry and cannot be redirected to a new trial',async t=>{
+  for(const tamper of [false,true]){
+    const f=await fixture(t);
+    f.options.investigate=async q=>{f.queries.push(q);return cardAnswer;};
+    f.options.transport.send=async out=>{f.sent.push(out);if(f.sent.length===1)throw Error('network');return 'om_answer';};
+    f.rows=[row(1,'退货在哪里？')];
+    await f.relay.scan();await f.relay.drain();
+    if(tamper)f.relay.store.db.exec("UPDATE outbox SET body=replace(body,'ou_alice','ou_other')");
+    await f.relay.close();f.now+=60000;
+    f.options.trial=async()=>({id:'new',start:f.now-100,end:f.now+60000});
+    f.options.transport.verifyGroup=async()=>{};
+    f.options.transport.reply=async()=>assert.fail('private preview was promoted');
+    await f.open();await f.relay.scan();await f.relay.drain();
+    assert.equal(f.queries.length,1);assert.equal(f.relay.health().pending,0);
+    assert.equal(f.sent.length,tamper?1:2);assert.equal(f.relay.health().uncertain,tamper?1:0);
+    if(!tamper)assert.deepEqual(f.sent[1],f.sent[0]);
+    assert.equal(relayPayload(f.sent[0].text).msg_type,'interactive');
+    assert.equal(f.relay.health().trial.replies,0);
   }
 });

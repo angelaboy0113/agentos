@@ -16,7 +16,8 @@ required.unshift('test/mysql-floating-report.test.js');
 required.unshift('src/control-plane/card-message-location.js','test/card-message-location.test.js','docs/card-message-location.md');
 required.unshift('src/shared/website-exclusions.js','test/website-exclusions.test.js','docs/website-exclusions.md');
 required.unshift('src/shared/report-row-expansion.js','src/shared/report-enum.js');
-required.unshift('src/control-plane/group-relay.js','src/control-plane/relay-policy.js','src/control-plane/relay-service.js',
+required.unshift('src/control-plane/relay-card.js','test/relay-card.test.js',
+ 'src/control-plane/group-relay.js','src/control-plane/relay-policy.js','src/control-plane/relay-service.js',
  'src/control-plane/relay-store.js','src/control-plane/relay-provision.js','src/control-plane/relay-transport.js',
  'src/control-plane/relay-model.js','src/runner/relay-evidence.js','src/runner/relay-log-read.js','scripts/prepare-group-relay.mjs',
  'config/group-relay.example.json','docs/group-relay.md','docs/group-relay.spec.md','test/group-relay.test.js',

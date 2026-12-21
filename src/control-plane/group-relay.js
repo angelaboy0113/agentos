@@ -2,11 +2,18 @@ import {randomUUID} from 'node:crypto';
 import {dayOf,digest,midnight,noEvidence,previewText,questionScope,relayInput,safePreview,unsafeText} from './relay-policy.js';
 import {RelayStore} from './relay-store.js';
 import {during,groupText,publicScope,safeGroupAnswer} from './relay-trial.js';
+import {isRelayCard,previewCard} from './relay-card.js';
 
 const batchSize=12;
 const inFlight=(q,at)=>q.answered&&q.at<=at&&at<=q.answered;
 const inWindow=(q,now,at)=>!q.answer||q.answer.reusable&&now-q.answered<15*60000||inFlight(q,at);
 const rejected=()=>{throw Error('Invalid relay classification');};
+function privateReply(members,q){
+  if(q.protected||q.answer.card||q.answer.text===noEvidence.text)return previewCard(members,q);
+  // A still-reusable legacy answer has no reviewed card copy.
+  const answer=q.scope.image?{...q.answer,basis:q.answer.basis+'。仅处理配文，未读取图片'}:q.answer;
+  return previewText(members.map(m=>m.author),q.title,answer);
+}
 function failureReason(e){
   if(/^RELAY_(?:ISOLATION|READ|IDENTITY|CHAT|INCOMPLETE|OUTPUT|RECEIPT|REPLY|WINDOW|RECHECK|BOT|MEMBERSHIP|GROUP|PERMISSION)$/.test(e?.code))return e.code;
   if(e?.message==='Codex app-server disconnected')return 'codex-disconnected';
@@ -280,8 +287,7 @@ export class GroupRelay {
         if(!members.length)continue;
         const publish=!q.privateOnly&&publicScope(q.scope)&&q.answer.groupApproved===true&&
           safeGroupAnswer(q.answer)&&await this.permitted(q.trial,members);
-        const text=publish?groupText(members,q.answer):previewText(members.map(m=>m.author),q.title,q.scope.image?
-          {...q.answer,basis:q.answer.basis+'。仅处理配文，未读取图片'}:q.answer);
+        const text=publish?groupText(members,q.answer):privateReply(members,q);
         await this.send(this.store.prepare(q.id,members,text,publish?members[0].id:null));
       }
       this.workError=this.workCause=null;
@@ -298,6 +304,12 @@ export class GroupRelay {
         this.store.hold(batch.id);return;
       }
       out={...out,parent:batch.parent,trial:batch.trial,members,answer:q.answer};
+    }else if(isRelayCard(batch.body)){
+      const q=this.store.question(batch.question);
+      const members=this.store.members(batch.question,batch.id);
+      if(!q?.answer||!members.length||batch.body!==privateReply(members,q)){
+        this.store.hold(batch.id);return;
+      }
     }
     if(this.closed)return;
     this.store.attempt(batch.id,this.now());

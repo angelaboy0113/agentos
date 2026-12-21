@@ -1,6 +1,7 @@
 import {lstat,readFile,realpath} from 'node:fs/promises';
 import path from 'node:path';
-import {digest,printable,publicText,unsafeText} from './relay-policy.js';
+import {digest,printable,safeReplyText} from './relay-policy.js';
+import {cardText,encodeCard} from './relay-card.js';
 
 export const trialFile='group-relay-trial.local.json';
 const instant=value=>typeof value==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
@@ -29,17 +30,13 @@ export const during=(trial,at)=>!!trial&&at>=trial.start&&at<trial.end;
 export const publicScope=scope=>!!scope&&['guide','shared','incident'].includes(scope.kind)&&
   !scope.image&&!scope.cases?.length&&!(scope.kind==='guide'&&scope.individual)&&!!scope.environment;
 
-// Never put a copied question, source locator, internal address, credential,
-// personal case identifier or model-selected mention in the public payload.
-const restricted=/(?:[\x00-\x1f\x7f@<>\x60\\{}]|[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|(?:\d[ .-]*){6}|(?:\d{1,3}\.){3}\d{1,3}|\b[a-z0-9-]+\.[a-z]{2,}\b|(?:[a-z0-9._-]+\/){1,}[a-z0-9._-]+|[a-z0-9_]{18,}|\b(?:sql|curl|select|insert|update|delete|trace[_ -]?id|request[_ -]?id|bearer|access[_ -]?key)\b|源码|堆栈|追踪号|已隐藏|代码路径|仅你可见|待人工核实|仅供预览|银行卡|身份证|微信号|联系方式|私钥|手机号|联系电话|开户行|工号[为是:]|密码|验证码)/i;
 export function safeGroupAnswer(answer){
-  if(answer?.complete!==true||!answer.bindings?.length||typeof answer.text!=='string')return false;
-  const text=answer.text.normalize('NFKC');
-  return text.trim().length>0&&text.length<=480&&!unsafeText(text)&&!restricted.test(text)&&
-    publicText(text)===text&&publicText(answer.text)===answer.text;
+  return answer?.complete===true&&!!answer.bindings?.length&&safeReplyText(answer.text)&&
+    (answer.card===undefined||cardText(answer.card)===answer.text);
 }
 export function groupText(members,answer){
   if(answer?.groupApproved!==true||!safeGroupAnswer(answer))throw Error('Group answer not approved');
+  if(answer.card)return encodeCard(members,answer.card);
   const authors=[...new Set(members.map(m=>m.author))];
   if(!authors.length||authors.length>20||authors.some(id=>!/^ou_[a-zA-Z0-9]+$/.test(id)))
     throw Error('Invalid group participants');
