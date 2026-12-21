@@ -4,7 +4,7 @@ import {copyFile,mkdtemp,open,stat,rm,writeFile,readdir,readFile} from 'node:fs/
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {hashFile} from './file-digest.js';
-import {reportCsvRecord} from './report-revision.js';
+import {planCsvSheets,writeCsvWorkbook} from './csv-workbook-stream.js';
 // Feishu IM upload accepts at most 30 MB per file. This is a transport chunk,
 // never a maximum report size. Leave room for the multipart envelope.
 export const FEISHU_FILE_PART_BYTES=29_000_000;
@@ -52,6 +52,16 @@ export function reportDisplayStem(question, originalQuestion, title){
   return '';
  }
  const latest=topic(question);
+ // For a comparison follow-up the first export-shaped clause in the original
+ // prompt may describe someone else's earlier attachment.
+ if(!latest){
+  const comparison=String(question??'').match(/(?:核对|比对|对比|比较|核查)(?:一下|下)?\s*([^\n，。；;、！!？?]{2,50})/u);
+  const subject=comparison?.[1].replace(/(?:的信息|信息|数据)?(?:是否一致|有何不同|有无差异|有哪些差异|的差异).*$/u,'').trim();
+  if(subject&&!/(?:密码|口令|凭据|token|secret|https?:|帮我|这个|哪些|一下|^是否)/i.test(subject)&&/(?:差异|不同|一致|比对|对比|比较)/.test(question)){
+   const stem=displayText(subject.replace(/(?:主数据信息|明细信息)$/u,s=>s.slice(0,-2)));
+   if(stem.length>=2)return stem+'差异核对';
+  }
+ }
  const previous=originalQuestion===question?'':topic(originalQuestion);
  if(/^(?:追加|补充|新增|加上)/.test(latest)&&previous)return displayText(previous+' - '+latest);
  return latest||previous||'业务导出清单';
@@ -94,12 +104,13 @@ export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_P
  }catch(error){await close();throw error;}
 }
 
-const excelRows=1_048_576,excelColumns=16_384,excelCellLength=32_767;
 
 async function combineTables(files,target,maxBytes){
  const {default:ExcelJS}=await import('exceljs');
  const used=new Set();
- const expected=[];
+ const expected=[],plans=[];
+ const shell=files.some(f=>path.extname(f.file).toLowerCase()==='.csv')?target+'.shell':target;
+ const csvInput=file=>records(file,FEISHU_FILE_PART_BYTES);
  function reserve(label){
   const clean=String(label).replace(/[\\/?*:\[\]\x00-\x1f]/g,' ').trim().replace(/^'+|'+$/g,'')||'数据';
   let name=clean.slice(0,31),index=2;
@@ -110,7 +121,7 @@ async function combineTables(files,target,maxBytes){
   used.add(name.toLowerCase());
   return name;
  }
- const output=new ExcelJS.stream.xlsx.WorkbookWriter({filename:target,useStyles:true,useSharedStrings:false,created:new Date('2000-01-01T00:00:00Z')});
+ const output=new ExcelJS.stream.xlsx.WorkbookWriter({filename:shell,useStyles:true,useSharedStrings:false,created:new Date('2000-01-01T00:00:00Z')});
  try{
   for(const [index,file] of files.entries()){
    if(path.extname(file.file).toLowerCase()==='.xlsx'){
@@ -145,37 +156,18 @@ async function combineTables(files,target,maxBytes){
     continue;
    }
    const label=file.name||(index===0?'主表':'附表 '+(index+1));
-   let header,tab,part=0,audit;
-   function startSheet(){
-    const name=reserve(label+(++part===1?'':' '+part));
-    tab=output.addWorksheet(name,{views:[{state:'frozen',ySplit:1}]});
-    audit={name,columns:header.length,rows:0,hash:createHash('sha256')};
-    expected.push(audit);
-    add(header);
+   const plan=await planCsvSheets(file,csvInput,reserve,label);
+   plans.push(plan);
+   for(const part of plan.sheets){
+    const tab=output.addWorksheet(part.name,{views:[{state:'frozen',ySplit:1}]});
+    part.id=tab.id;
+    const header=tab.getCell('A1');
+    header.value='Header';
+    header.font={bold:true,color:{argb:'FFFFFFFF'}};
+    header.fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF164E72'}};
+    tab.commit();
+    expected.push({name:part.name});
    }
-   function add(row){
-    audit.hash.update(JSON.stringify(row)+'\n');
-    audit.rows++;
-    tab.addRow(row).commit();
-   }
-   for await(const raw of records(file.file,FEISHU_FILE_PART_BYTES)){
-    const row=reportCsvRecord(raw,{first:!header});
-    if(row.length>excelColumns||row.some(cell=>cell.length>excelCellLength))
-     throw Object.assign(new Error('表格内容超过 Excel 单工作表列数或单元格字符容量'),{code:'DELIVERY_WORKBOOK_LAYOUT'});
-    if(!header){
-     header=row;
-     startSheet();
-     continue;
-    }
-    if(row.length!==header.length)throw Error('已核验 CSV 表头与数据列数不一致');
-    if(audit.rows===excelRows){
-     tab.commit();
-     startSheet();
-    }
-    add(row);
-   }
-   if(!tab)throw Error('合并工作簿缺少已核验表头');
-   tab.commit();
   }
   await output.commit();
  }catch(error){
@@ -183,34 +175,16 @@ async function combineTables(files,target,maxBytes){
   output.stream.destroy();
   throw error;
  }
- if((await stat(target)).size>maxBytes)
-  throw Object.assign(new Error('交付文件超过飞书单附件上限'),{code:'DELIVERY_ATTACHMENT_TOO_LARGE'});
- // Read each generated sheet from the ZIP directory. Reading the whole XLSX
- // into the ExcelJS document model would retain every row at the same time.
- const [{default:JSZip},{default:WorkbookXform},{default:WorksheetReader}]=await Promise.all([
-  import('jszip'),
-  import('exceljs/lib/xlsx/xform/book/workbook-xform.js'),
-  import('exceljs/lib/stream/xlsx/worksheet-reader.js'),
+ // Only the shell, never millions of CSV rows, goes through the object model.
+ const [{default:JSZip},{default:WorkbookXform}]=await Promise.all([
+  import('jszip'),import('exceljs/lib/xlsx/xform/book/workbook-xform.js')
  ]);
- const archive=await JSZip.loadAsync(await readFile(target));
+ const buffer=await readFile(shell);
+ const archive=await JSZip.loadAsync(buffer);
  const model=await new WorkbookXform().parseStream(archive.file('xl/workbook.xml').nodeStream().setEncoding('utf8'));
- if(model.sheets.length!==expected.length||model.sheets.some((sheet,index)=>sheet.name!==expected[index].name))
-  throw Error('合并后工作表数量或顺序与预期不符');
- for(const [index,audit] of expected.entries()){
-  const id=model.sheets[index].id,sheet=archive.file('xl/worksheets/sheet'+id+'.xml');
-  if(!sheet)throw Error('合并后遗漏工作表');
-  if(!audit.hash)continue;
-  const workbook={};
-  const reader=new WorksheetReader({workbook,id,iterator:sheet.nodeStream().setEncoding('utf8'),options:{worksheets:'emit'}});
-  const actual=createHash('sha256');
-  let count=0;
-  for await(const row of reader){
-   if(row.number!==++count||row.cellCount>audit.columns)throw Error('合并后实际工作表行号或列数不符');
-   const values=Array.from({length:audit.columns},(_,column)=>row.getCell(column+1).value??'');
-   actual.update(JSON.stringify(values)+'\n');
-  }
-  if(count!==audit.rows||actual.digest('hex')!==audit.hash.digest('hex'))throw Error('合并后实际工作表内容与原表不符 ('+count+'/'+audit.rows+')');
- }
+ if(model.sheets.length!==expected.length||model.sheets.some((sheet,index)=>sheet.name!==expected[index].name||!archive.file('xl/worksheets/sheet'+sheet.id+'.xml')))
+  throw Object.assign(Error('合并后工作表缺失或顺序与预期不符'),{code:'DELIVERY_WORKBOOK_LAYOUT'});
+ if(plans.length)await writeCsvWorkbook({target,shell:buffer,plans,maxBytes});
 }
 class WideRecord extends Error {}
 export async function* records(file,maxBytes){

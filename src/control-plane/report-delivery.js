@@ -61,13 +61,14 @@ export class ReportDelivery {
     const displayStem=stem+suffix;
     const resolveTitle=items.length===1&&!explicitReportStem(latest);
     state.reportDeliveries[key]={...first,...(items.length>1?{items}:{}),displayStem,...(resolveTitle?{resolveTitle:true,nameSuffix:suffix}:{}),
+     dispatchJobId:current.id,...(q&&items.every(({item})=>item.kind!=='document')&&(items.length>1||items.some(({item})=>item.bytes>=FEISHU_FILE_PART_BYTES))?{deliveryProgress:true}:{}),
      questionId:job.questionId,questionGeneration:q?.generation,partialDelivery:current.result?.outcome==='partial',
      destination:{messageId,privateRecipient:privateRecipient(state,current),profile:q?.profile??current.originProfile??current.agentProfile,replyInThread:q?.replyInThread??current.originReplyInThread??false},createdAt:new Date().toISOString()};
     if(q&&!separate&&items.length===1)markLookup(this.context,state,current,q,state.reportDeliveries[key],explicitSeparateReports);
    }
    for(const [oldKey,e] of entries)if(!keys.has(oldKey)&&!retained.some(([k])=>k===oldKey))e.superseded=true;
   });
-  await this.retry();
+  await this.retry(undefined,job);
  }
  async recoverDocumentReviews(){
   const candidates=await stateView(this.context.store,s=>s.jobs.filter(j=>recoverableDocumentReview(j,s)&&reviewRouteCurrent(this.context,j,s)).map(j=>({id:j.id,projectId:j.projectId,questionId:j.questionId,reportFiles:j.reportFiles.filter(f=>j.result.reportAssessment.deliverables.some(d=>d.fileId===f.id)),fingerprint:reviewFingerprint(j),generation:s.questions?.[j.questionId]?.generation})));
@@ -93,7 +94,7 @@ export class ReportDelivery {
   const latestIds=await stateView(this.context.store,s=>[...new Set(s.jobs.filter(j=>j.reportFiles?.length).map(j=>j.questionId))].map(id=>s.jobs.filter(j=>j.questionId===id).at(-1)?.id).filter(Boolean));
   for(const id of latestIds){const latest=await stateView(this.context.store,s=>s.jobs.find(j=>j.id===id));if(latest)await this.enqueue(latest);}
  }
- async retry(snapshot){
+ async retry(snapshot,requester){
   if(this.closed||typeof this.context.feishu.replyFile!=='function')return;
   if(await settleLookups(this.context,explicitSeparateReports))snapshot=null;
   const state=snapshot??await stateView(this.context.store,s=>{const entries=Object.entries(s.reportDeliveries??{}).filter(([,e])=>!deliveryHeld('reportDeliveries',e)&&!e.messageId&&!e.superseded);const ids=new Set(entries.map(([,e])=>e.questionId));return {reportDeliveries:Object.fromEntries(entries),jobs:entries.length?(s.jobs??[]).filter(j=>ids.has(j.questionId)||entries.some(([,e])=>e.sourceJobId===j.id)):[],questions:s.questions};});
@@ -102,11 +103,18 @@ export class ReportDelivery {
    if(entry.questionId&&state.questions?.[entry.questionId]?.generation!==entry.questionGeneration){await this.context.store.transact(s=>{s.reportDeliveries[key].superseded=true;});continue;}
    const work=this.deliver(key,entry);this.workers.set(key,work);work.finally(()=>this.workers.delete(key)).catch(()=>{});
   }
-  await Promise.allSettled([...this.workers.values()]);
+  // A terminal notification waits only for its own question. Scheduled drains and shutdown still await all work.
+  const waiting=requester?Object.entries(state.reportDeliveries??{})
+   .filter(([,e])=>requester.questionId?e.questionId===requester.questionId&&(e.dispatchJobId??requester.id)===requester.id:e.sourceJobId===requester.id)
+   .map(([key,e])=>this.workers.get(e.jointKeys?.[0]??key)).filter(Boolean):[...this.workers.values()];
+  await Promise.allSettled(waiting);
  }
  async deliver(key,entry){
   if(deliveryHeld('reportDeliveries',entry))return;
+  const ordinary=!entry.lookupOffer&&!entry.lookupSolo&&!entry.jointKeys;
+  let refresh=ordinary&&Boolean(entry.deliveryProgress||entry.failures||entry.deliveryRetry);
   try{
+   if(refresh&&entry.deliveryProgress&&!entry.failures)void refreshLookupCards(this.context,key,entry,{ordinary:true}).catch(()=>console.error('[report] progress refresh incomplete'));
    const jointFile=entry.jointKeys?await prepareJoint(this.context,key,entry,explicitSeparateReports):null;
    const components=jointFile?[{sourceJobId:entry.sourceJobId,item:jointFile}]:reportDeliveryItems(entry);
    if(components.some(({item})=>!/^[a-f0-9]{64}$/.test(item.verificationHash??''))){await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{superseded:true,error:'旧文件无最终核验记录，保留本地，不自动发送'}));return;}
@@ -114,7 +122,7 @@ export class ReportDelivery {
    for(const {sourceJobId,item} of components){
     const {file,receipt}=await reportFile(this.context.config.dataDir,sourceJobId,item,{includeContent:false,includeReceipt:true});
     const title=receipt.file?.title??item.title;
-    files.push({file,bytes:item.bytes,sha256:item.sha256,name:verifiedReportStem(title)||null});
+    files.push({file,bytes:item.bytes,sha256:item.sha256,...(item.kind==='document'?{}:{rowCount:item.rowCount}),name:verifiedReportStem(title)||null});
    }
    if(entry.resolveTitle){
     const named=await this.context.store.transact(state=>{
@@ -171,10 +179,11 @@ export class ReportDelivery {
     await this.context.store.transact(state=>{Object.assign(state.reportDeliveries[key],{messageId:ids[0],messageIds:ids,deliveryRetry:undefined,partCount:ids.length,deliveredAt:new Date().toISOString(),failures:0,retryAt:0});recordJointReceipt(state,key,entry);});
    }finally{await prepared.close();}
   }catch(error){
+   if(ordinary)refresh=true;
    await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);reflectLookupFailure(state,key,entry);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='成品超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}if(error.code==='DELIVERY_WORKBOOK_LAYOUT'){e.workbookLayoutIssue=true;e.error='合并工作簿需要确认工作表布局，已保留全部源表。';}});
   }finally{
    // Card edits have their own outbox. They can never cause another file send.
-   await refreshLookupCards(this.context,key,entry).catch(()=>console.error('[report] joined card refresh incomplete'));
+   await refreshLookupCards(this.context,key,entry,{ordinary:refresh}).catch(()=>console.error('[report] card refresh incomplete'));
   }
  }
  async deliverDownload(key,entry,current,part,options){

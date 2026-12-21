@@ -18,8 +18,29 @@ const sensitive = /password|passwd|secret|token|credential|private.?key|身份�
 export const fingerprint = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export function queryTimeout(config,e,q){return q.mode==='investigate'&&['mysql','mongodb'].includes(e.kind) ? (e.kind==='mongodb'?config.executionPolicy?.mongodbQueryTimeoutMs:config.executionPolicy?.mysqlQueryTimeoutMs)??q.timeoutMs : q.timeoutMs;}
 export async function loadEnvironments(file = environmentFile()) {
-  let v;
-  try { v = JSON.parse(await readFile(file, 'utf8')); }
+  return readEnvironments(file);
+}
+// The same task can perform thousands of access checks while processing
+// local blocks. Always reread bytes; only reuse parsing and static schema
+// validation. No project, actor, plan, expiry or credential decision is cached.
+export function taskEnvironmentReader() {
+  const last={};
+  return (file = environmentFile()) => readEnvironments(file,last);
+}
+function freezeConfig(value){
+  if(value&&typeof value==='object'){
+    for(const child of Object.values(value))freezeConfig(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+async function readEnvironments(file,last) {
+  let v,bytes;
+  try {
+    bytes=await readFile(file);
+    if(last?.file===file&&last?.bytes?.equals(bytes))return last.value;
+    v=JSON.parse(bytes.toString('utf8'));
+  }
   catch (e) { if (e.code === 'ENOENT') return { version: 1, environments: {} }; throw new Error('环境配置无法读取或解析；未执行查询'); }
   if (v.version !== 1 || !v.environments || typeof v.environments !== 'object' || Array.isArray(v.environments)) throw new Error('环境配置版本错误');
   if(v.executionPolicy?.mysqlQueryTimeoutMs!==undefined&&(!Number.isSafeInteger(v.executionPolicy.mysqlQueryTimeoutMs)||v.executionPolicy.mysqlQueryTimeoutMs<100))throw new Error('查询执行时限须为有效毫秒数');
@@ -57,6 +78,7 @@ export async function loadEnvironments(file = environmentFile()) {
       } else if (typeof q.dataId !== 'string' || !q.dataId || typeof q.group !== 'string' || typeof q.namespace !== 'string' || q.parameters.length) throw new Error('Nacos 必须固定 namespace/group/dataId，不能由模型指定 URL');
     }
   }
+  if(last)Object.assign(last,{file,bytes,value:freezeConfig(v)});
   return v;
 }
 export function isEnvironmentOwner(e, actor) { return (e.ownerOpenIdsByProfile?.[actor.profile] ?? []).includes(actor.senderId); }

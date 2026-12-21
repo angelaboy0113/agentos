@@ -284,12 +284,12 @@ export function reflectLookupFailure(state,key,entry){
  }
 }
 
-export async function refreshLookupCards(context,key,entry){
- if(!context.cards?.enabled||!entry.jointKeys&&!entry.lookupSolo)return;
+export async function refreshLookupCards(context,key,entry,{ordinary=false}={}){
+ if(!context.cards?.enabled||!ordinary&&!entry.jointKeys&&!entry.lookupSolo)return;
  const ids=await stateView(context.store,s=>(entry.jointKeys??[key]).flatMap(k=>{
   const e=s.reportDeliveries?.[k],q=s.questions?.[e?.questionId];
   if(!e||e.superseded||!q||q.generation!==e.questionGeneration||q.withdrawnAt||q.archivedAt||
-     !s.cardMessages?.['question:'+q.id]?.messageId||byQuestion(s,q.id)?.id!==e.sourceJobId)return [];
+     !s.cardMessages?.['question:'+q.id]?.messageId||byQuestion(s,q.id)?.id!==(e.dispatchJobId??e.sourceJobId))return [];
   return [q.id];
  }));
  const {publishQuestion}=await import('./questions.js');

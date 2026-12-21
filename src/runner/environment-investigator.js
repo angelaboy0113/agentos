@@ -22,7 +22,7 @@ export function reportProgress(p){
     if(p.phase==='local-waiting')return '正在等待本机计算名额，未占用生产库连接';
     const action={compose:'生成报表',inspect:'复核文件',recover:'核对接续记录',finalize:'核对范围与金额',relate:'关联明细',compare:'比对数据',summarize:'汇总数据'}[p.operation]??'处理已保存的数据';
     const suffix=p.phase==='local-complete'?'，本步已完成':p.phase==='local-interrupted'?'，本步中断，已完成的分块保留':'';
-    return '本地分块'+action+' · 累计读取 '+Math.round(p.readBytes/1048576)+' MiB · 峰值内存 '+Math.round(p.peakRssBytes/1048576)+' MiB · 临时索引 '+Math.round(p.scratchBytes/1048576)+' MiB'+(p.resumed?' · 已复用 '+p.resumed+' 块':'')+suffix;
+    return '本地分块'+action+' · 累计读取 '+Math.round(p.readBytes/1048576)+' MiB · 峰值内存 '+Math.round(p.peakRssBytes/1048576)+' MiB · 临时索引 '+Math.round(p.scratchBytes/1048576)+' MiB'+(p.resumed?' · 已复用 '+p.resumed+' 块':'')+(p.relationReuses?' · 来源已复核，复用 '+p.relationReuses+' 组关联结果':'')+(p.summaryReuses?' · 已复核并复用 '+p.summaryReuses+' 组汇总':'')+suffix;
   }
   return readProgress(p);
 }

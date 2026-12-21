@@ -12,7 +12,7 @@ import { connectionEndpoints } from '../shared/connection-endpoints.js';
 import { failureDiagnostic,failureDetails } from '../shared/failure-diagnostic.js';
 import { presentEnvironmentResult } from './environment-result-presentation.js';
 import { investigateEnvironment } from './environment-investigator.js';
-import { loadEnvironments } from '../shared/environment-access.js';
+import { taskEnvironmentReader } from '../shared/environment-access.js';
 import {priorToolResults} from '../shared/job-tool-results.js';
 import {verifiedPriorDatasetScopes} from '../shared/job-dataset-scopes.js';
 import { readEnvironment } from './environment-connector.js';
@@ -35,10 +35,11 @@ export async function executeEnvironmentJob(job, config, emit, {planner} = {}) {
   let result, environment;
   const sourceQueryContext=await buildTaskSourceQueryContext(job);
   const renewPlan=async current=>(await controlPost(config,`/api/v1/jobs/${encodeURIComponent(job.id)}/environment-renew`,{leaseId:job.lease.id,runnerId:job.lease.runnerId,scopeHash:current.scopeHash})).plan;
+  const loadEnvironments=taskEnvironmentReader();
   try { const cfg=await loadEnvironments();environment=cfg.environments[plan.environmentId];const authorizeTaskScope=async()=>assertTaskReadScope(await loadIntegrationProjects(config.projectsFile),job,await loadEnvironments(),plan);if(plan.projectId!==job.projectId)await authorizeTaskScope();
     job={...job,businessDefinitions:await readBusinessDefinitions({dataDir:config.dataDir??path.dirname(config.worktreeRoot),file:config.knowledgeFile,actor:definitionActor(job),projectId:job.projectId,environment:job.sourceEnvironment}).catch(()=>[{unavailable:true,rule:'共享口径暂不可读，不代表此前没有确认；保留已有成果，报告具体读取缺口，不要求用户重定已有口径。'}])};
     const subjectJob=plan.projectId===job.projectId?job:{...job,projectId:plan.projectId,requestingProjectId:job.projectId,businessDefinitions:[]};
-    const adapters={priorToolResultCatalog:[...priorToolResults(job,cfg,plan)].map(([resultRef,p])=>({resultRef,tool:p.tool,...(p.applicationId?{applicationId:p.applicationId}:{}),...(p.groupId?{groupId:p.groupId}:{}),provenance:p})),authorizePriorToolResult:async(ref,scope)=>{const current=await loadEnvironments();const p=priorToolResults(job,current,plan).get(ref);if(!p||p.scope!==scope)return null;await assertTaskReadScope(await loadIntegrationProjects(config.projectsFile),job,current,{environmentId:p.environmentId,queryId:p.queryId});return p;},continuationJob:job,hasTaskSheetInputs:plan.projectId===job.projectId&&questionCloudSheets(job).some(source=>source.kind==='sheets'),priorDatasetScopes:verifiedPriorDatasetScopes(job,cfg,plan),loadIntegrationProjects:()=>loadIntegrationProjects(config.projectsFile),readReportLineage:async (id,{offset=0,limit=4}={})=>{
+    const adapters={load:loadEnvironments,priorToolResultCatalog:[...priorToolResults(job,cfg,plan)].map(([resultRef,p])=>({resultRef,tool:p.tool,...(p.applicationId?{applicationId:p.applicationId}:{}),...(p.groupId?{groupId:p.groupId}:{}),provenance:p})),authorizePriorToolResult:async(ref,scope)=>{const current=await loadEnvironments();const p=priorToolResults(job,current,plan).get(ref);if(!p||p.scope!==scope)return null;await assertTaskReadScope(await loadIntegrationProjects(config.projectsFile),job,current,{environmentId:p.environmentId,queryId:p.queryId});return p;},continuationJob:job,hasTaskSheetInputs:plan.projectId===job.projectId&&questionCloudSheets(job).some(source=>source.kind==='sheets'),priorDatasetScopes:verifiedPriorDatasetScopes(job,cfg,plan),loadIntegrationProjects:()=>loadIntegrationProjects(config.projectsFile),readReportLineage:async (id,{offset=0,limit=4}={})=>{
       if(!subjectJob.attachments?.some(a=>a.id===id&&a.source?.kind==='delivered-report'))throw new Error('报表来源未绑定当前任务');
       const params=new URLSearchParams({view:'report-lineage',offset:String(offset),limit:String(limit)});
       const response=await fetch(`${config.serverUrl}/api/v1/jobs/${encodeURIComponent(job.id)}/attachments/${encodeURIComponent(id)}?${params}`,{headers:{authorization:`Bearer ${config.runnerToken}`}});

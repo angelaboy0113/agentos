@@ -26,7 +26,15 @@ import {reportColumns,validateReportHeaders} from '../shared/report-headers.js';
 export class ReportInputError extends Error {constructor(message){super(message);this.code='REPORT_INPUT';}}
 
 // Task-scoped evidence can resume under renewed authorization; never shared as knowledge.
+// An operation can contain nested work by more than one scoped dataset owner.
+// Never share a handle just because a ref string happens to match.
+function localSources(owner){
+ const w=workspace();if(!w)return;
+ if(!w.sources.has(owner))w.sources.set(owner,{handles:new Map(),metadata:new Map(),receipts:new WeakMap()});
+ return w.sources.get(owner);
+}
 export class ReportDatasets {
+ #verifiedDerivations=new Map();
  constructor({dataDir,reportJob,forceExternal=false,signal,maxRows,previewRows=20,directory,authorize=async()=>{},active=()=>true,secrets=[],scope,datasetScopes=[],originalQuestion='',cacheBytes=16_000_000,snapshotWindowMs=null,dataBudgetBytes=Number.MAX_SAFE_INTEGER,reuseQueries=false,deploymentScope={},onProgress=async()=>{}}){
   this.job=reportJob;this.dataDir=dataDir;this.signal=signal;this.forceExternal=forceExternal||reportJob?.executorRecovery?.reason==='task_worker_memory';
   this.cachedDigests=new WeakMap();this.scanCounts=new Map();this.onProgress=onProgress;this.scope=scope;this.sourceScopes=new Map();this.datasetScopes=[...new Set([scope,...datasetScopes].filter(Boolean))];this.deploymentScope=deploymentScope;this.reuseQueries=reuseQueries;this.cacheBytes=cacheBytes;this.snapshotWindowMs=snapshotWindowMs;this.originalQuestion=originalQuestion;this.snapshotId=randomUUID();this.storage=directory&&scope?new TaskDatasetStore(directory,scope,{maxBytes:dataBudgetBytes,additionalScopes:datasetScopes}):null;
@@ -67,7 +75,7 @@ export class ReportDatasets {
   const ref='dataset-'+randomUUID(),saved=await this.storage.save(ref,data,this.snapshotId);await this.check();this.remember(ref,{...data,snapshotId:saved.snapshotId,readAt:saved.readAt});this.sourceScopes.set(ref,this.scope);
   return {datasetRef:ref,kind:'input',columns:data.columns,rowCount:data.rows.length,readAt:saved.readAt,dataHash:saved.dataHash,complete:true,inputEvidence:data.inputEvidence,preview:preview(data.rows,this.previewRows),note:'原始用户输入，不是SQL查询、独立金额基准或同事务快照；没有自动表头、去重或补零。用collect_dataset_values完整生成in_set，再从当前已批准数据库取证。'};
  }
- newSnapshot(){this.snapshotId=randomUUID();this.collected.clear();}
+ newSnapshot(){this.snapshotId=randomUUID();this.collected.clear();this.#verifiedDerivations.clear();}
  cleanRow(statement,row){
     const clean=Object.fromEntries(statement.columns.map(c=>{const v=statement.jsonColumns?.includes(c)&&row[c]!==null?mysqlJsonText(row[c]):row[c];if(v!==null&&!['string','number','bigint'].includes(typeof v))throw new ReportInputError(`报表含不支持的字段值：列${c}，类型${v instanceof Date?'Date':Array.isArray(v)?'array':typeof v}；日期应由驱动dateStrings保留原值，结构化字段须先核实类型，不可猜值或删列`);if(typeof v==='number'&&!Number.isSafeInteger(v))throw new ReportInputError('报表数值未以精确字符串返回，停止导出');return [c,v===null?null:this.secrets.reduce((text,secret)=>text.split(secret).join('[已隐藏]'),String(v))];}));
     if(statement.rowKey)clean[statement.rowKey.column]=hash(statement.rowKey.fields.map(c=>clean[c]));
@@ -261,7 +269,7 @@ export class ReportDatasets {
   return result;
  }
  async restore(ref){
-  const memo=workspace()?.sources;
+  const local=localSources(this),memo=local?.handles;
   if(memo?.has(ref)){await this.check();return memo.get(ref);}
   const cached=this.datasets.get(ref);
   if(cached){
@@ -284,7 +292,16 @@ export class ReportDatasets {
    data.readAt=cached.readAt;
    data.readThroughAt=new Date(Math.max(recorded,Date.parse(data.readThroughAt??saved.readAt))).toISOString();
   }
-  if(isSequence(data.rows))memo?.set(ref,data);else this.remember(ref,data);
+  if(isSequence(data.rows)){
+   memo?.set(ref,data);
+   if(local&&!data.reportDraft){
+    // Issued only after TaskDatasetStore has checked all chunk paths, bytes,
+    // hashes, scope and complete logical digest, in this operation.
+    local.receipts.set(data,{ref,rows:Object.freeze(data.rows),signature:datasetHash([
+     ref,saved.scope,saved.snapshotId,saved.readAt,saved.dataHash,saved.storage
+    ])});
+   }
+  }else this.remember(ref,data);
   return data;
  }
  async readDatasetRange(ref,offset,limit,allowPartial=false,previewOnly=false){
@@ -366,6 +383,15 @@ export class ReportDatasets {
   catch{throw new ReportInputError('来源数据集文件或授权范围无法核验，请用list_datasets确认任务已保存的引用');}
   if(source.rowCount>this.maxRows)throw new ReportInputError('恢复数据集超过当前授权行数上限');
   this.sourceScopes.set(ref,source.scope);
+  // Only a complete digest-checked disk sequence can be bound to a prior
+  // derivation proof. Arbitrary streams keep their own end-of-stream checks.
+  if(external()&&['dataset_relation','dataset_summary'].includes(source.data.derivation?.kind)){
+   const data=await this.restore(ref);
+   if(data?.complete&&isSequence(data.rows)){
+    if(data.rows.length!==source.rowCount||source.scope!==this.sourceScopes.get(ref))throw new ReportInputError('数据集在校验期间已变更');
+    return {data,scope:source.scope,rowCount:source.rowCount,rows:()=>data.rows,verifiedSequence:true};
+   }
+  }
   return source;
  }
  async transform(args){return this.work('transform',args,()=>this._transform(args));}
@@ -375,7 +401,7 @@ export class ReportDatasets {
   let data,samples=[],dataHash;
   if(this.storage&&!args.hierarchy){
    const base=await this.openTransformRows(args.datasetRef);
-   await this.verifyDerived(base.data,{ref:args.datasetRef,rowStream:base.rows});
+   await this.verifyDerived(base.data,{ref:args.datasetRef,rowStream:base.verifiedSequence?undefined:base.rows});
    const transform=streamDatasetTransform(args,base.data,base.rows());
    const write=async function*(rows,previewRows){
     let bytes=0;
@@ -452,7 +478,27 @@ export class ReportDatasets {
   if(this.storage)await this.storage.save(ref,data,data.snapshotId,data.readAt);await this.check();this.remember(ref,data);
   return {datasetRef:ref,dataHash:(await datasetJsonStatsCooperative(data,tick)).hash,complete:true,rowCount:data.rows.length,columns:data.columns,numericColumns:data.numericColumns,readAt:data.readAt,snapshotId:data.snapshotId,audit:data.derivation.audit,preview:preview(data.rows,this.previewRows),stage:'完整主对象的所有显式窗口已一次去重统计，保留零发生组；仍需独立核验与原问题审阅'};
  }
- async verifyDerived(data,validation={}){await verifyPeriodDataset(data,ref=>this.restore(ref),Object.assign(validation,{check:()=>this.check(),maxRows:this.maxRows,openRows:this.storage?ref=>this.openTransformRows(ref):undefined}));}
+ // Keep only one digest per verified derived ref, never rows or an on-disk
+ // "trusted" flag. The next operation must revalidate the files and grant.
+ #derivationReceipt(output,inputs){
+  const local=localSources(this);
+  if(!local||!this.storage)return;
+  const signatures=[];
+  for(const data of [output,...inputs]){
+   const receipt=local.receipts.get(data);
+   if(!receipt||receipt.rows!==data.rows)return;
+   signatures.push([receipt.signature,{...data,rows:undefined}]);
+  }
+  const ref=local.receipts.get(output).ref;
+  const digest=datasetHash([this.snapshotId,this.maxRows,signatures]);
+  return {reusable:this.#verifiedDerivations.get(ref)===digest,record:()=>this.#verifiedDerivations.set(ref,digest)};
+ }
+ async verifyDerived(data,validation={}){
+  await verifyPeriodDataset(data,ref=>this.restore(ref),Object.assign(validation,{
+   check:()=>this.check(),maxRows:this.maxRows,openRows:this.storage?ref=>this.openTransformRows(ref):undefined,
+   derivationReceipt:(output,inputs)=>this.#derivationReceipt(output,inputs)
+  }));
+ }
  async rawEvidence(data,column,validation={},ref){
   await this.verifyDerived(data,ref?{...validation,ref}:validation);
   if(data.derivation?.kind==='window_counts'){
@@ -484,7 +530,18 @@ export class ReportDatasets {
  }
  async describeEvidence(ref){
   if(!this.storage)return this.restore(ref);
-  return this.readDatasetRange(ref,0,0);
+  const local=localSources(this);
+  if(!local)return this.readDatasetRange(ref,0,0);
+  await this.check();
+  const data=local.handles.get(ref);
+  if(data){
+   workspace().metadataReuses++;
+   return {...data,rowCount:data.rows.length,rows:[]};
+  }
+  if(local.metadata.has(ref)){workspace().metadataReuses++;return local.metadata.get(ref);}
+  const verified=this.readDatasetRange(ref,0,0);
+  local.metadata.set(ref,verified);
+  try{return await verified;}catch(e){local.metadata.delete(ref);throw e;}
  }
  async windowEvidence(data,column,validation={}){
   const d=data.derivation;
@@ -869,7 +926,7 @@ export class ReportDatasets {
   const registered=await publishReceipt(this,receipt,args);
   return {...registered,coverage:receipt.coverage,totals,readWindow:receipt.readWindow,snapshotNote:receipt.snapshotNote,stage:'列、对象覆盖和计算分量合计核验通过；业务语义仍以所列依据为准，可在最终任务通过后回复文件'};
  }
- clear(){this.collected.clear();this.datasets.clear();this.bytes=0;}
+ clear(){this.#verifiedDerivations.clear();this.collected.clear();this.datasets.clear();this.bytes=0;}
 }
 const scale=10n**12n;
 function decimal(value){const s=String(value);if(!/^-?\d{1,40}(?:\.\d{1,12})?$/.test(s))throw new ReportInputError('金额必须为最多12位小数的精确十进制值');const negative=s[0]==='-',parts=s.replace(/^-/,'').split('.');return (negative?-1n:1n)*(BigInt(parts[0])*scale+BigInt((parts[1]??'').padEnd(12,'0')));}

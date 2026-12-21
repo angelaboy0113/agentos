@@ -1,4 +1,4 @@
-import {localeEntries,rowList,rowMap,rowSet,rowGroups,tick} from './report-workspace.js';
+import {localeEntries,rowList,rowMap,rowSet,rowGroups,tick,workspace} from './report-workspace.js';
 import {sampleDataset} from './dataset-sample.js';
 import {extendDimension} from './dimension-extension.js';
 import {datasetHash} from './dataset-json.js';
@@ -120,11 +120,25 @@ export async function verifyPeriodDataset(data,load,options={}){
    for(const k of ['rows','columns','numericColumns','readAt','readThroughAt','snapshotId','derivation'])if(!sameJSON(data[k],rebuilt[k]))bad('显式维度与完整原始来源重算不一致');
   }else if(kind==='dataset_relation'){
    if(data.derivation.version!==1)bad('不支持的关联展开配方版本');
-   const rebuilt=await buildRelationalDataset(data.derivation.args,read,{...options,writeRows:async(rows,finish)=>{
+   let proof;
+   const args=data.derivation.args,w=workspace();
+   if(w&&options.derivationReceipt&&!options.rowStream&&Array.isArray(args?.joins)){
+    const refs=new Set([args.datasetRef,...args.joins.map(j=>j?.datasetRef)]);
+    for(const ref of refs)await read(ref);
+    await options.check?.();
+    proof=options.derivationReceipt(data,dependencies.values());
+   }
+   if(proof?.reusable){
+    w.relationReuses++;
+    state.done.add(token);return;
+   }
+   if(w)w.relationReplays++;
+   const rebuilt=await buildRelationalDataset(args,read,{...options,writeRows:async(rows,finish)=>{
     await compareTransformRows(rows,options.rowStream?.()??data.rows,'关联展开与完整原始来源重算不一致');
     return finish([]);
    }});
    for(const k of ['columns','numericColumns','readAt','readThroughAt','snapshotId','derivation'])if(!sameJSON(data[k],rebuilt[k]))bad('关联展开与完整原始来源重算不一致');
+   if(proof){await options.check?.();proof.record();}
   }else if(kind==='window_counts'){
    if(data.derivation.version!==1)bad('不支持的窗口配方版本');const args=data.derivation.args;
    await read(args.populationRef);for(const source of args.sources)await read(source.datasetRef);
@@ -134,16 +148,23 @@ export async function verifyPeriodDataset(data,load,options={}){
    const args=data.derivation.args;
    if(kind==='dataset_transform'&&!args.hierarchy&&options.openRows){
     const base=await options.openRows(args.datasetRef);
-    await verifyPeriodDataset(base.data,load,{...options,state,ref:args.datasetRef,rowStream:base.rows});
+    await verifyPeriodDataset(base.data,load,{...options,state,ref:args.datasetRef,rowStream:base.verifiedSequence?undefined:base.rows});
     const rebuilt=streamDatasetTransform(args,base.data,base.rows());
     await compareTransformRows(rebuilt.rows(),options.rowStream?.()??data.rows);
     const metadata=rebuilt.finish([]);
     for(const key of ['columns','numericColumns','readAt','readThroughAt','snapshotId','derivation'])if(!sameJSON(data[key],metadata[key]))bad('整理数据与完整来源重算不一致');
    }else{
-    const base=await read(args.datasetRef),rebuilt=await (kind==='dataset_summary'?summarizeInWorkspace:transformDataset)(args,base);
+    const base=await read(args.datasetRef),w=workspace();
+    const proof=w&&kind==='dataset_summary'&&!options.rowStream&&options.derivationReceipt?.(data,[base]);
+    if(proof?.reusable){
+     await options.check?.();w.summaryReuses++;state.done.add(token);return;
+    }
+    if(w&&kind==='dataset_summary')w.summaryReplays++;
+    const rebuilt=await (kind==='dataset_summary'?summarizeInWorkspace:transformDataset)(args,base);
     const rows=data.rows;
     if(!sameJSON(rows,rebuilt.rows))bad('整理数据与完整来源重算不一致');
     for(const key of ['columns','numericColumns','readAt','readThroughAt','snapshotId','derivation'])if(!sameJSON(data[key],rebuilt[key]))bad('整理数据与完整来源重算不一致');
+    if(proof){await options.check?.();proof.record();}
    }
   }else if(kind==='left_lookup'){await read(data.derivation.datasetRef);for(const l of data.derivation.lookups)await read(l.datasetRef);}
   else {

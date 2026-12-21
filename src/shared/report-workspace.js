@@ -52,7 +52,7 @@ class Workspace {
   this.onProgress=opts.onProgress;this.signal=opts.signal;this.estimatedBytes=opts.estimatedBytes??0;
   this.start=Date.now();this.serial=0;this.readBytes=0;this.readRows=0;this.partitions=0;
   this.committed=0;this.resumed=0;this.peakRssBytes=0;this.peakHeapBytes=0;this.scratchBytes=0;
-  this.sources=new Map();this.last=0;this.lastCheck=0;this.lastYield=0;
+  this.sources=new Map();this.relationReplays=0;this.relationReuses=0;this.summaryReplays=0;this.summaryReuses=0;this.metadataReuses=0;this.last=0;this.lastCheck=0;this.lastYield=0;
  }
  database(){
   if(!this.db){
@@ -72,6 +72,7 @@ class Workspace {
   this.last=Date.now();
   const event={phase,operation:this.operation,strategy:this.external?'external':'memory',estimatedBytes:this.estimatedBytes,
    readBytes:this.readBytes,rows:this.readRows,pages:this.partitions,committed:this.committed,resumed:this.resumed,elapsedMs:this.last-this.start,
+   relationReplays:this.relationReplays,relationReuses:this.relationReuses,summaryReuses:this.summaryReuses,summaryReplays:this.summaryReplays,metadataReuses:this.metadataReuses,
    peakRssBytes:this.peakRssBytes,peakHeapBytes:this.peakHeapBytes,scratchBytes:this.scratchBytes};
   try{await this.onProgress?.(event);}catch{/* A transient display failure is not authority to bypass validation. */}
  }

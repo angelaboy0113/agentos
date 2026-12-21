@@ -1,15 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, stat, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { planQuery, verifyPlan, verifyApprovedPlan, verifyCompletedPlan, loadEnvironments, catalog } from '../src/shared/environment-access.js';
+import { planQuery, verifyPlan, verifyApprovedPlan, verifyCompletedPlan, loadEnvironments, taskEnvironmentReader, catalog } from '../src/shared/environment-access.js';
 import { mysqlRead, nacosRead, databaseEndpoints, assertReadOnlyGrants, readEnvironment } from '../src/runner/environment-connector.js';
 import { createControlPlane } from '../src/control-plane/server.js';
 import { handleCardAction } from '../src/control-plane/card-actions.js';
 import { jobActionVersion } from '../src/control-plane/message-cards.js';
 import { publishQuestion } from '../src/control-plane/questions.js';
 import { memorySources } from '../src/control-plane/memory.js';
+test('task policy parser reuses only identical bytes, never approval, rejects same-size changes and removal',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'task-environment-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const file=path.join(dir,'rules.json'),load=taskEnvironmentReader();
+ const text=JSON.stringify(config());await writeFile(file,text);
+ const snapshot=await load(file),stamp=await stat(file);
+ assert.equal(await load(file),snapshot);
+ assert.notEqual(await taskEnvironmentReader()(file),snapshot);
+ assert.throws(()=>snapshot.environments.prd.ownerOpenIdsByProfile.owner.push('ou_extra'),TypeError);
+ assert.deepEqual(snapshot,await loadEnvironments(file));
+ await writeFile(file,text.replace('ou_owner','ou_other'));await utimes(file,stamp.atime,stamp.mtime);
+ assert.deepEqual((await load(file)).environments.prd.ownerOpenIdsByProfile.owner,['ou_other']);
+ await writeFile(file,text.replace('SELECT','DROP  '));
+ await assert.rejects(load(file),/SELECT/);
+ await writeFile(file,'{');await assert.rejects(load(file),/解析/);
+ await rm(file);assert.deepEqual((await load(file)).environments,{});
+});
 const config = () => ({ version: 1, environments: { prd: { projectId: 'demo', tier: 'prd', kind: 'mysql', host: '127.0.0.1', port: 3306, database: 'demo', credentialRef: 'demo_readonly', membersRead: false,
   ownerOpenIdsByProfile: { owner: ['ou_owner'] }, queries: { order: { reviewed: true, description: '按订单号查询状态', sql: 'SELECT order_id, status FROM orders WHERE order_id = ?',
     parameters: [{ name: 'orderId', type: 'string', maxLength: 40 }], outputColumns: ['order_id', 'status'], maxRows: 5, timeoutMs: 1000 } } } } });
