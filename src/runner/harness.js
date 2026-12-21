@@ -73,7 +73,13 @@ export async function validateHandoff(job, result, workspace, {dataDir} = {}) {
   }
   if (h.artifacts.length > 60 || h.checks.length > 60 || h.risks.length > 30) return { issues: ['交接材料超过条目上限'], verifiedArtifacts };
   if (h.risks.some((risk) => !nonempty(risk))) issues.push('风险必须为非空描述');
-  const root = await realpath(workspace);
+  // Retention may remove an analysis checkout before a verified report is
+  // redelivered. Only exact registered reports use the independent task store.
+  // Mixed handoffs and all source references still need their original root.
+  const reportOnly = job.taskIntent === 'analysis' && dataDir && job.id && h.artifacts.length > 0
+    && h.artifacts.every(item => item?.kind === 'report' && nonempty(item.path)
+      && job.reportFiles?.some(f => item.path === f.filename || item.path === f.id));
+  const root = reportOnly ? null : await realpath(workspace);
   for (const item of h.artifacts) {
     try {
       if (!kinds.has(item.kind) || !nonempty(item.path)) throw new Error();
@@ -126,6 +132,7 @@ export async function validateHandoff(job, result, workspace, {dataDir} = {}) {
         verifiedArtifacts.push({kind:item.kind,path:item.path,namespace:'task-source-reference',sha256:await hashFile(ref.file),bytes:ref.bytes,branch:ref.branch,commit:ref.commit,repository:ref.repository,deploymentVerified:false});
         continue;
       }
+      if (!root) throw Error('REPORT_UNREGISTERED');
       const candidate = path.resolve(root, item.path);
       if (!inside(root, candidate)) throw new Error();
       const resolved = await realpath(candidate);

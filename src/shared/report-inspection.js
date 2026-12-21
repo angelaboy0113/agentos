@@ -32,7 +32,7 @@ async function inspectBoundReport(dataDir,job,{fileId,section='summary',offset=0
  const verified=await reportFile(dataDir,sourceJobId,item,{includeContent:item.kind==='document',includeReceipt:true});
  const {receipt}=verified;
  if(item.kind==='document'){
-  const workbook=receipt.workbookRevision?await (await import('./workbook-revision.js')).inspectWorkbookRevision(dataDir,sourceJobId,item,verified):null;
+  const workbook=receipt.workbookRevision?await (await import('./workbook-revision.js')).inspectWorkbookRevision(dataDir,sourceJobId,item,verified):receipt.lookupWorkbook?await (await import('./lookup-workbook.js')).inspectLookup(dataDir,sourceJobId,verified):null;
   const {officePreviewEvidence}=await import('./office-preview.js');
   const preview=await officePreviewEvidence(verified.content,item.format,path.dirname(verified.file),item.id,receipt.contentAudit?.preview);
   return {status:'verified',binding:{sourceJobId,fileId:item.id,sha256:item.sha256,verificationHash:item.verificationHash,rowCount:0},contentAudit:{...receipt.contentAudit,...(preview?{preview}:{})},purpose:receipt.purpose,format:item.format,note:receipt.businessVerification,...workbook};

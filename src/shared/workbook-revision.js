@@ -1,3 +1,4 @@
+import {openValueSheets,worksheetBindings} from './workbook-values.js';
 import {isDeepStrictEqual} from 'node:util';
 import {reportFile} from './report-files.js';
 import {projectReport} from './report-revision.js';
@@ -36,22 +37,25 @@ function worksheetTable(sheet,width){
 }
 
 async function projectWorkbook(source,recipe){
- const sheets=source.receipt.contentAudit?.worksheets?.filter(sheet=>sheet.role==='data')??[];
+ const sheets=worksheetBindings(source.receipt);
  const {sheetNames,...projection}=recipe;
  const names=sheetNames??(sheets.length===1?[sheets[0].name]:null);
  if(!Array.isArray(names)||!names.length||names.some(name=>typeof name!=='string')||new Set(names).size!==names.length){
   fail('多工作表修订需用 sheetNames 指定实际数据工作表，不能把说明页当作数据');
  }
- const workbook=await openWorkbook(source.content);
- return names.map(name=>{
-  const binding=sheets.find(sheet=>sheet.name===name);
-  const sheet=workbook.getWorksheet(name);
-  if(!binding||!sheet||sheet.state!=='visible'||!Number.isSafeInteger(binding.columnCount)||binding.columnCount<1||sheet.rowCount!==binding.rowCount+1)fail('所选工作表没有匹配的已核验数据范围');
-  const input=worksheetTable(sheet,binding.columnCount);
+ const reader=await openValueSheets(source);
+ const tables=[];
+ for(const name of names){
+  const binding=reader.select(name);
+  const input={headers:null,rows:[]};
+  for await(const row of reader.rows(name)){
+   if(!input.headers)input.headers=row;else input.rows.push(row);
+  }
   const output=projectReport(input,projection,{typed:true});
   if(output.rows.some(row=>row.every(value=>value===null)))fail('选列后存在全空数据行，无法与工作簿空行区分；请保留至少一个非空字段');
-  return {name,binding,input,output};
- });
+  tables.push({name,binding,input,output});
+ }
+ return tables;
 }
 
 async function verifyCells(bytes,tables){
@@ -72,11 +76,9 @@ function worksheetProof(tables,sourceJobId,sourceFile){
  }));
 }
 
-async function loadSource(dataDir,sourceJobId,sourceFile,visited){
+export async function loadWorkbookSource(dataDir,sourceJobId,sourceFile,visited=new Set()){
  const source=await reportFile(dataDir,sourceJobId,sourceFile,{includeReceipt:true});
- if(source.receipt.contentAudit?.structure!=='passed'||source.receipt.contentAudit?.actualCellsVerified!==true){
-  fail('工作簿需要已通过实际单元格核验的数据工作表');
- }
+ worksheetBindings(source.receipt);
  if(source.receipt.workbookRevision)await inspectWorkbookRevision(dataDir,sourceJobId,sourceFile,source,visited);
  return source;
 }
@@ -84,7 +86,7 @@ async function loadSource(dataDir,sourceJobId,sourceFile,visited){
 export async function reviseWorkbook(dataDir,job,attachmentSource,args){
  const {attachmentId:_,...projection}=args;
  const {sourceJobId,report:sourceFile}=attachmentSource;
- const source=await loadSource(dataDir,sourceJobId,sourceFile,new Set());
+ const source=await loadWorkbookSource(dataDir,sourceJobId,sourceFile,new Set());
  const tables=await projectWorkbook(source,projection);
  const selected=tables.map(t=>t.name);
  const recipe={...projection,sheetNames:selected};
@@ -114,7 +116,7 @@ export async function inspectWorkbookRevision(dataDir,sourceJobId,item,file,visi
  const key=sourceJobId+':'+item.id;
  if(item.format!=='xlsx'||revision?.version!==1||visited.has(key))fail('工作簿修订来源循环或版本无效');
  visited.add(key);
- const source=await loadSource(dataDir,revision.sourceJobId,revision.sourceFile,visited);
+ const source=await loadWorkbookSource(dataDir,revision.sourceJobId,revision.sourceFile,visited);
  const tables=await projectWorkbook(source,revision.recipe);
  await verifyCells(file.content,tables);
  const worksheets=worksheetProof(tables,revision.sourceJobId,revision.sourceFile);

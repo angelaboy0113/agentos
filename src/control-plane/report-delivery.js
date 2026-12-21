@@ -1,3 +1,4 @@
+import {markLookup,settleLookups,maySendLookup,checkJoint,prepareJoint,recordJointReceipt,reflectLookupFailure,refreshLookupCards} from './joint-workbook.js';
 import {applicationActor} from "../shared/app-inquiry-scope.js";
 import{deliveryHeld,deliveryFailure,deliveryFingerprint}from'../shared/delivery-retry.js';
 import {inspectReport} from '../shared/report-inspection.js';
@@ -62,6 +63,7 @@ export class ReportDelivery {
     state.reportDeliveries[key]={...first,...(items.length>1?{items}:{}),displayStem,...(resolveTitle?{resolveTitle:true,nameSuffix:suffix}:{}),
      questionId:job.questionId,questionGeneration:q?.generation,partialDelivery:current.result?.outcome==='partial',
      destination:{messageId,privateRecipient:privateRecipient(state,current),profile:q?.profile??current.originProfile??current.agentProfile,replyInThread:q?.replyInThread??current.originReplyInThread??false},createdAt:new Date().toISOString()};
+    if(q&&!separate&&items.length===1)markLookup(this.context,state,current,q,state.reportDeliveries[key],explicitSeparateReports);
    }
    for(const [oldKey,e] of entries)if(!keys.has(oldKey)&&!retained.some(([k])=>k===oldKey))e.superseded=true;
   });
@@ -93,8 +95,9 @@ export class ReportDelivery {
  }
  async retry(snapshot){
   if(this.closed||typeof this.context.feishu.replyFile!=='function')return;
+  if(await settleLookups(this.context,explicitSeparateReports))snapshot=null;
   const state=snapshot??await stateView(this.context.store,s=>{const entries=Object.entries(s.reportDeliveries??{}).filter(([,e])=>!deliveryHeld('reportDeliveries',e)&&!e.messageId&&!e.superseded);const ids=new Set(entries.map(([,e])=>e.questionId));return {reportDeliveries:Object.fromEntries(entries),jobs:entries.length?(s.jobs??[]).filter(j=>ids.has(j.questionId)||entries.some(([,e])=>e.sourceJobId===j.id)):[],questions:s.questions};});
-  for(const [key,entry] of Object.entries(state.reportDeliveries??{}))if(!deliveryHeld('reportDeliveries',entry)&&!entry.messageId&&!entry.superseded&&Date.now()>=(entry.retryAt??0)&&!this.workers.has(key)){
+  for(const [key,entry] of Object.entries(state.reportDeliveries??{}))if(maySendLookup(key,entry)&&!deliveryHeld('reportDeliveries',entry)&&!entry.messageId&&!entry.superseded&&Date.now()>=(entry.retryAt??0)&&!this.workers.has(key)){
    if(!deliveryEligible(state,entry)){await this.context.store.transact(s=>{s.reportDeliveries[key].superseded=true;});continue;}
    if(entry.questionId&&state.questions?.[entry.questionId]?.generation!==entry.questionGeneration){await this.context.store.transact(s=>{s.reportDeliveries[key].superseded=true;});continue;}
    const work=this.deliver(key,entry);this.workers.set(key,work);work.finally(()=>this.workers.delete(key)).catch(()=>{});
@@ -104,7 +107,8 @@ export class ReportDelivery {
  async deliver(key,entry){
   if(deliveryHeld('reportDeliveries',entry))return;
   try{
-   const components=reportDeliveryItems(entry);
+   const jointFile=entry.jointKeys?await prepareJoint(this.context,key,entry,explicitSeparateReports):null;
+   const components=jointFile?[{sourceJobId:entry.sourceJobId,item:jointFile}]:reportDeliveryItems(entry);
    if(components.some(({item})=>!/^[a-f0-9]{64}$/.test(item.verificationHash??''))){await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{superseded:true,error:'旧文件无最终核验记录，保留本地，不自动发送'}));return;}
    const files=[];
    for(const {sourceJobId,item} of components){
@@ -133,6 +137,7 @@ export class ReportDelivery {
     if(!entry.displayStem&&await hashFile(files[0].file)!==entry.item.sha256)throw new Error('文件在分卷时发生变化');
     const ids=[];
     for(const [index,part] of prepared.parts.entries()){
+     await checkJoint(this.context,key,entry,explicitSeparateReports);
      const current=await questionStateView(this.context.store,{id:entry.sourceJobId,questionId:entry.questionId});
      if(deliveryHeld('reportDeliveries',current.reportDeliveries?.[key])||!deliveryEligible(current,entry)||current.reportDeliveries[key]?.superseded||!current.reportDeliveries[key]||deliveryFingerprint('reportDeliveries',current.reportDeliveries[key])!==deliveryFingerprint('reportDeliveries',entry)||(entry.questionId&&current.questions?.[entry.questionId]?.generation!==entry.questionGeneration))return;
      const recipient=privateRecipient(current,current.jobs.find(j=>j.id===entry.sourceJobId));if(entry.destination.privateRecipient&&entry.destination.privateRecipient!==recipient)throw new Error('Private recipient changed');
@@ -140,6 +145,7 @@ export class ReportDelivery {
      if(prior&&(prior.sha256!==part.sha256||prior.name!==part.name))throw new Error('投递分卷内容发生变化');
      if(prior?.messageId){ids.push(prior.messageId);continue;}
      if(part.file&&await hashFile(part.file)!==part.sha256)throw new Error('投递分卷摘要不符');
+     await checkJoint(this.context,key,entry,explicitSeparateReports);
      const identity=prepared.parts.length===1?key:key+':'+index+':'+part.sha256;
      const options={...entry.destination,privateRecipient:recipient,idempotencyKey:'aos-report-'+createHash('sha256').update(identity).digest('hex').slice(0,32)};
      let result;
@@ -162,10 +168,13 @@ export class ReportDelivery {
      const id=messageIdOf(result);if(!id)throw new Error('没有文件消息编号');ids.push(id);
      await this.context.store.transact(state=>{const e=state.reportDeliveries[key];e.parts??=[];e.parts[index]={name:part.name,sha256:part.sha256,bytes:part.bytes,messageId:id,deliveredAt:new Date().toISOString()};});
     }
-    await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{messageId:ids[0],messageIds:ids,deliveryRetry:undefined,partCount:ids.length,deliveredAt:new Date().toISOString(),failures:0,retryAt:0}));
+    await this.context.store.transact(state=>{Object.assign(state.reportDeliveries[key],{messageId:ids[0],messageIds:ids,deliveryRetry:undefined,partCount:ids.length,deliveredAt:new Date().toISOString(),failures:0,retryAt:0});recordJointReceipt(state,key,entry);});
    }finally{await prepared.close();}
   }catch(error){
-   await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='成品超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}if(error.code==='DELIVERY_WORKBOOK_LAYOUT'){e.workbookLayoutIssue=true;e.error='合并工作簿需要确认工作表布局，已保留全部源表。';}});
+   await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);reflectLookupFailure(state,key,entry);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='成品超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}if(error.code==='DELIVERY_WORKBOOK_LAYOUT'){e.workbookLayoutIssue=true;e.error='合并工作簿需要确认工作表布局，已保留全部源表。';}});
+  }finally{
+   // Card edits have their own outbox. They can never cause another file send.
+   await refreshLookupCards(this.context,key,entry).catch(()=>console.error('[report] joined card refresh incomplete'));
   }
  }
  async deliverDownload(key,entry,current,part,options){
@@ -179,7 +188,7 @@ export class ReportDelivery {
     ||privateRecipient(state,state.jobs.find(j=>j.id===entry.sourceJobId))!==options.privateRecipient)
     throw Error('投递原任务或接收范围已变化');
   };
-  const checkCurrent=async()=>checkState(await questionStateView(this.context.store,{id:entry.sourceJobId,questionId:entry.questionId}));
+  const checkCurrent=async()=>{await checkJoint(this.context,key,entry,explicitSeparateReports);checkState(await questionStateView(this.context.store,{id:entry.sourceJobId,questionId:entry.questionId}));};
   let checkpoint=current.reportDeliveries[key].cloudUpload;
   if(checkpoint&&(checkpoint.sha256!==part.sha256||checkpoint.audience.id!==audience.id||checkpoint.audience.type!==audience.type))
    throw Error('已上传文件或接收范围发生变化');
@@ -188,6 +197,7 @@ export class ReportDelivery {
    checkpoint={sha256:part.sha256,part:{name:part.name,bytes:part.bytes,sha256:part.sha256},audience,upload:await feishu.uploadReportLink(part,options)};
    await this.context.store.transact(state=>{checkState(state);state.reportDeliveries[key].cloudUpload=checkpoint;});
   }
+  await checkCurrent();
   const url=await feishu.shareReportLink(checkpoint.upload,part,{...options,audience,checkCurrent});
   await checkCurrent();
   return feishu.replyReportLink(options.messageId,'完整文件「'+part.name+'」已核验，可在飞书云空间下载。\n'+url,{...options,idempotencyKey:options.idempotencyKey+'-link'});
@@ -199,7 +209,7 @@ function explicitSeparateReports(question){
  const request=String(question??'');
  if(/(?:合并(?:成|到|在)|只(?:要|发|交付)|放在(?:同|一)|用同一个)\s*(?:一(?:个|份)|同一(?:个|份))?\s*(?:Excel|工作簿|文件|附件)|(?:one|single)\s+(?:workbook|attachment)|同一(?:个|份)\s*(?:Excel|工作簿)/i.test(request))return false;
  const clauses=request.split(/[，。！？；\n.,;!?]/);
- return clauses.some(text=>!/(?:不要|不用|不必|无需|别|不需要|不想|不希望|只要一|\b(?:do not|don't|without|no)\b)/i.test(text)
+ return clauses.some(text=>!/(?:不要|不用|不必|无需|(?<!分)别|不需要|不想|不希望|只要一|\b(?:do not|don't|without|no)\b)/i.test(text)
   &&/(?:分开(?:发|交付|发送)|分开导出.*(?:文件|附件)|分别(?:发|交付|导出)(?:送)?.*?(?:文件|附件)|每(?:个表|张表|份明细)(?:各)?(?:单独|单列)(?:交付|导出|发送|一个文件)|各(?:自)?(?:单独)?(?:发|交付|导出).*?(?:一个|一份).*?(?:文件|附件)|拆成(?:两个|两份|多个|多份|[2-9]个).*?(?:文件|附件)|\bseparate\s+(?:files|attachments|workbooks)\b|\b(?:one|a)\s+(?:file|attachment|workbook)\s+(?:per|for each)\b)/i.test(text));
 }
 

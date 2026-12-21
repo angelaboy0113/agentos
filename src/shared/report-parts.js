@@ -213,7 +213,7 @@ async function combineTables(files,target,maxBytes){
  }
 }
 class WideRecord extends Error {}
-async function* records(file,maxBytes){
+export async function* records(file,maxBytes){
  let quoted=false,fragments=[],length=0;
  for await(const chunk of createReadStream(file)){
   let start=0;

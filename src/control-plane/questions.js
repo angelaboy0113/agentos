@@ -117,6 +117,20 @@ export function questionView(state, questionId, projects = {}) {
   const label = card.header.title.content;
   card.header.title.content = questionTitle(q.title);
   card.header.subtitle.content = `${q.id} · ${label}`;
+  const comparison=useJob&&!q.prd&&job.status==='completed'&&comparisonDisplay(state,q,job.id);
+  if(comparison){
+    if(comparison!=='sent'){
+      card.header.template=comparison==='attention'?'orange':'blue';
+      card.header.subtitle.content=q.id+' · '+(comparison==='attention'?'文件待复核':'文件待发送');
+    }
+    const text={
+      pending:'本系统明细已核对，等待同一话题的其他助手完成后核对合并范围。',
+      retry:'文件发送未完成，正在等待重试。已核对的数据会保留。',
+      attention:'文件未发出，已保留核对结果，需要维护者检查投递记录。',
+      sent:'各系统对照结果已合并，同一份 Excel 已发至本话题。'
+    };
+    card.body.elements.unshift({tag:'markdown',content:text[comparison]});
+  }
   const fileDeliveryBlock=!q.prd&&reportDeliveryBlock(state,q);
   if (fileDeliveryBlock) {
     card.header.template = 'orange';
@@ -226,7 +240,7 @@ export function questionView(state, questionId, projects = {}) {
     }
   }
   if (!q.prd) mention=failureNotice(mention,{card,terminal,profile:q.profile,chatType:root.chatType,visibility:q.visibility,occurredAt:useJob?job.updatedAt:turn.completedAt??turn.aiCompletedAt??turn.createdAt},projects);
-  if (sequence?.phase==='pending'||applicationActor(q)) mention=null;
+  if (sequence?.phase==='pending'||applicationActor(q)||comparison&&comparison!=='sent') mention=null;
   if (mention && q.replyInThread) mention.replyInThread = true;
   const currentResult=useJob ? shown.result?.finalMessage ?? '' : shown.response ?? '';
   const priorJobs=state.jobs.filter(j=>j.questionId===q.id && j.id!== (useJob?job.id:null) && j.result?.finalMessage);
@@ -245,13 +259,20 @@ export function questionView(state, questionId, projects = {}) {
     destination: cardDestination(q) };
 }
 // Fence a snapshot against incoming replies, transitions and result changes between read and publish.
+function comparisonDisplay(state,q,jobId){
+  const e=Object.values(state.reportDeliveries??{}).find(e=>(e.lookupOffer||e.lookupSolo)&&!e.superseded&&
+    e.questionId===q.id&&e.questionGeneration===q.generation&&e.sourceJobId===jobId);
+  if(!e)return null;
+  if(e.messageId)return e.jointKeys&&e.publishedWorkbook?'sent':null;
+  return e.lookupIssue??(e.lookupOffer?'pending':null);
+}
 function reportDeliveryBlock(state,q) {
   const issue=Object.values(state.reportDeliveries??{}).find(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&!e.messageId&&(e.attachmentTooLarge||e.workbookLayoutIssue));
   return issue?.workbookLayoutIssue?'layout':issue?.attachmentTooLarge?'capacity':null;
 }
 function sourceVersion(state, id) {
   const q = state.questions[id];
-  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, reportDeliveryBlock(state,q), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.designDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
+  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, reportDeliveryBlock(state,q), comparisonDisplay(state,q,questionJob(state,id)?.id), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.designDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
     // Heartbeats/progress may arrive during name lookup. They must not starve
     // publication; question rounds, status and accepted results still fence it.
     state.jobs.filter((j) => j.questionId === id).map((j) => [j.id, j.status, j.stage, j.nextJobId, jobActionVersion(j), j.result]),
@@ -271,7 +292,7 @@ export function publishQuestion(context, id, {forceRevision=false, progressOnly=
   const entry = {pendingDisplay:mergeable};
   const work = (prior?.work ?? Promise.resolve()).catch(() => {}).then(async () => {
     entry.pendingDisplay = false;
-    const snapshot = await stateView(context.store,s=>({questions:{[id]:s.questions[id]},recoveryEvents:Object.fromEntries(Object.entries(s.recoveryEvents??{}).filter(([,e])=>e.questionId===id)),jobs:(s.jobs??[]).filter(j=>j.questionId===id),conversations:(s.conversations??[]).filter(t=>t.questionId===id||t.id===s.questions[id]?.rootTurnId||t.id===s.questions[id]?.latestTurnId),environmentEnrollments:Object.fromEntries(Object.entries(s.environmentEnrollments??{}).filter(([,e])=>e.questionId===id)),reportDeliveries:Object.fromEntries(Object.entries(s.reportDeliveries??{}).filter(([,e])=>e.questionId===id&&(e.attachmentTooLarge||e.workbookLayoutIssue))),cardMessages:{['question:'+id]:s.cardMessages?.['question:'+id]}}));
+    const snapshot = await stateView(context.store,s=>({questions:{[id]:s.questions[id]},recoveryEvents:Object.fromEntries(Object.entries(s.recoveryEvents??{}).filter(([,e])=>e.questionId===id)),jobs:(s.jobs??[]).filter(j=>j.questionId===id),conversations:(s.conversations??[]).filter(t=>t.questionId===id||t.id===s.questions[id]?.rootTurnId||t.id===s.questions[id]?.latestTurnId),environmentEnrollments:Object.fromEntries(Object.entries(s.environmentEnrollments??{}).filter(([,e])=>e.questionId===id)),reportDeliveries:Object.fromEntries(Object.entries(s.reportDeliveries??{}).filter(([,e])=>e.questionId===id&&(e.attachmentTooLarge||e.workbookLayoutIssue||e.lookupOffer||e.lookupSolo))),cardMessages:{['question:'+id]:s.cardMessages?.['question:'+id]}}));
     if(snapshot.questions[id]?.withdrawnAt||snapshot.questions[id]?.archivedAt)return null;
     const version = sourceVersion(snapshot, id);
     const view = questionView(snapshot, id, context.projects);

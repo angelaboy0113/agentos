@@ -39,6 +39,29 @@ export class ReportDatasets {
   return runWorkspace({...plan,operation,dataDir:this.dataDir,signal:this.signal,onProgress:this.onProgress,check:()=>this.check()},fn);
  }
  async check(){if(!this.active())throw new ReportInputError('报表查询已结束');await this.authorize();if(!this.active())throw new ReportInputError('报表查询已结束');}
+ async importWorkbook(input){
+  await this.check();
+  if(input.kind==='workbook_catalog')return input;
+  if(!this.storage||!input.inputEvidence)throw new ReportInputError('工作簿导入需要当前任务已授权的数据集目录');
+  const ref='dataset-'+randomUUID(),trial=[],self=this;
+  const {inputEvidence,columns}=input;
+  async function* rows(){
+   let count=0;
+   for await(const row of input.rows){
+    if(++count>self.maxRows)throw new ReportInputError('展开后的行数超过当前授权范围，未保存部分结果');
+    if(trial.length<self.previewRows)trial.push(row);
+    yield row;
+   }
+  }
+  // The manifest is published only after the reader has verified EOF, not
+  // when the last matching row (possibly long before EOF) was observed.
+  const saved=await this.storage.saveQueryRows(ref,rows(),this.snapshotId,
+   ()=>({columns,numericColumns:[],complete:true,inputEvidence,rows:[]}),()=>this.check());
+  this.sourceScopes.set(ref,this.scope);
+  return {datasetRef:ref,kind:'input',columns,rowCount:saved.storage.rowCount,readAt:saved.readAt,
+   dataHash:saved.dataHash,complete:true,inputEvidence,preview:preview(trial,this.previewRows),
+   note:'工作簿完整回读。行号对应原工作表，展开项次从 1 开始。输入用于限定范围和关联，不能用作独立金额基准或当前数据库快照。'};
+ }
  async importInput(data){
   await this.check();if(!this.storage||!data.inputEvidence||!data.complete)throw new ReportInputError('缺少本任务已核验的输入数据集');
   const ref='dataset-'+randomUUID(),saved=await this.storage.save(ref,data,this.snapshotId);await this.check();this.remember(ref,{...data,snapshotId:saved.snapshotId,readAt:saved.readAt});this.sourceScopes.set(ref,this.scope);

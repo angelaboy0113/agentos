@@ -1,6 +1,6 @@
 {
   "name": "angel-agent-os",
-  "version": "1.172.0",
+  "version": "1.173.0",
   "description": "A Feishu-driven local AgentOS that coordinates role-based Codex development workflows.",
   "private": true,
   "repository": {
@@ -29,6 +29,7 @@
     "mysql2": "3.24.4",
     "playwright": "1.63.0",
     "pptxgenjs": "4.0.0",
+    "saxes": "5.0.1",
     "yaml": "2.9.1"
   },
   "overrides": {

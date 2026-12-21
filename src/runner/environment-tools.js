@@ -1,9 +1,10 @@
-import {memoryAllowance,tick} from '../shared/report-workspace.js';
+import {memoryAllowance,tick,runWorkspace} from '../shared/report-workspace.js';
 import {streamReader} from './mysql-stream.js';
 import {createMysqlCollector} from './mysql-reader-upgrade.js';
 import {DatabaseReadSession,openLocalMysql} from './database-read-session.js';
 import {mysqlJsonText} from '../shared/mysql-json-text.js';
 import {reportFile} from '../shared/report-files.js';
+import {workbookInput} from '../shared/workbook-input.js';
 import {nativeInputDataset} from '../shared/feishu-cloud-sheet.js';
 import {enumColumnHelp} from '../shared/report-enum.js';
 import {revisableReportFormat,reviseReportFile} from '../shared/report-revision.js';
@@ -432,13 +433,18 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
   if (q.browser === true && e.kind === 'nacos') { browser = await (adapters.browser ?? createNacosBrowser)(e,q,cred,adapters); spec.push(...browser.spec); }
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows){const final=spec.find(x=>x.tool==='finalize_report');spec.push({...final,tool:'refresh_report',description:'参数与finalize_report相同。仅当当前口径变更或取数时点超窗需要重算时使用：预检已有来源recipe及派生依赖，在一个新只读事务里集中刷新完整来源、独立基准、维度和对象范围，再重做草稿并核验。不能执行保存SQL；旧数据无recipe或含临时in_set须先补齐。历史快照差异本身不要求重算。返回新文件供原问题审阅，不自动发群。'});}
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows)spec.push({tool:'inspect_report',args:{fileId:'本任务已登记的report-ID',attachmentId:'已交付报表附件 ID，与 fileId 二选一；只读其历史取数与核验链',section:'fileId可选summary/columns/sources/checks/scope/rows；attachmentId只支持缺省或sources',offset:'可选非负整数',limit:'元信息1至4；rows为正整数按输出字节分页',columns:['rows可选实际表头']},description:'补查已交付、改名或另存报表，先用 attachmentId 查历史取数范围及独立核验，不因CSV不含查询条件就重查或要求用户重传。可按nextOffset沿来源分页。只读查看与某份已登记报表和核验记录；XLSX用summary查看数据页范围与核验结果，CSV可查看实际表头、完整公式、来源、预览、主键范围对照及全文件逐行重算校验；不查数据库，不执行路径，不用另一个数据集冒充该文件。默认摘要，长文本用section分页；逐行审阅显式section=rows、offset/limit并沿nextOffset读完，返回实际文件行号/键/单元格，不再把summary前三行当全部。新文件审阅优先使用，不重新compose或让用户上传已有CSV。'});
-  if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.readTaskInput&&(adapters.hasTaskSheetInputs||adapters.reportJob?.attachments?.some(x=>['authorized-native-cloud-sheet','delivered-report'].includes(x.source?.kind))))spec.push({tool:'import_task_input',args:{attachmentId:'current task attachment ID',columns:[{index:0,as:'original_identifier',type:'string',normalization:'none'}],rowKey:'input_row'},description:'把本任务已登记的完整原生表格或已交付CSV输入按实际0-based列索引转为持久数据集，无新查询。原生表格不猜表头；CSV有已核验表头，索引从首列0开始且不把表头当数据行，单元格保留字符串和行序，不自动把空串转null、去重或转数字。CSV只支持normalization=none；原生表格仍支持type=string和明确integer_decimal整数值匹配，不改变旧配方。保留原始来源/完整范围与转换配方；未知参数报错。用collect_dataset_values完整建立in_set，再在当前已授权库补查缺少字段；append_report_columns可保留原文件全部单元格并关联新增列。输入不是SQL或独立金额基准。'});
+  if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.readTaskInput&&(adapters.hasTaskSheetInputs||adapters.reportJob?.attachments?.some(x=>['authorized-native-cloud-sheet','delivered-report'].includes(x.source?.kind))))spec.push({tool:'import_task_input',args:{attachmentId:'current task attachment ID',columns:[{index:0,as:'original_identifier',type:'string',normalization:'none'}],rowKey:'input_row',sheetName:'仅已交付 XLSX，按原表实际名称选一页',filters:[{column:'实际表头',op:'eq 或 ne',value:'按原类型',normalization:'可选 ignore_spaces'}],expand:{column:'已选列的 as',separator:'明确分隔符',as:'entity',ordinal:'position',unwrapSingleton:true}},description:'已交付 XLSX 优先选 source.kind=delivered-report 的工作簿附件 ID，勿选同名普通附件。先单独传 attachmentId 和 describe:true 看目录与表头。再传 sheetName、columns，选择性提供 filters、expand。按原表头逐项精确过滤，明确忽略半角和全角空格时才用 ignore_spaces。默认保留文本和空值，布尔或安全整数需 type=scalar_text。展开保留原行号和原列，项次从 1 开始，trim 与 unwrapSingleton 仅明确要求时启用，不猜多元素数组。行数见 originalRows、filteredRows、rowCount。CSV 和原生表格不传 XLSX 专用参数。把本任务已登记的完整原生表格或已交付CSV输入按实际0-based列索引转为持久数据集，无新查询。原生表格不猜表头；CSV有已核验表头，索引从首列0开始且不把表头当数据行，单元格保留字符串和行序，不自动把空串转null、去重或转数字。CSV只支持normalization=none；原生表格仍支持type=string和明确integer_decimal整数值匹配，不改变旧配方。保留原始来源/完整范围与转换配方；未知参数报错。用collect_dataset_values完整建立in_set，再在当前已授权库补查缺少字段；append_report_columns可保留原文件全部单元格并关联新增列。输入不是SQL或独立金额基准。'});
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.readTaskInput&&adapters.reportJob?.attachments?.some(a=>a.source?.kind==='delivered-report'&&revisableReportFormat(a.source.report)))spec.push({
    tool:'revise_report_file',
    args:{attachmentId:'已交付文件输入ID',requirement:'本次用户修改要求',sheetNames:['仅多工作表XLSX指定实际数据工作表名称'],columns:[{from:'原表头',label:'新表头',format:{kind:'datetime',inputTimeZone:'可选UTC约束',timeZone:'Asia/Shanghai',pattern:'YYYY-MM-DD HH:mm:ss 或 HH:mm:ss'}}],annotations:[{label:'用户原文指定的新备注列名',constant:'用户原文指定的固定文字'}],filters:[{column:'原表头',op:'eq或ne',value:'精确值；CSV用字符串，XLSX按实际单元格类型'}],orderBy:[{column:'原表头',direction:'asc或desc'}]},
    description:'复用同问题已交付的核验CSV或数据XLSX，保持原格式，选列、改表头、精确筛选和文本排序。CSV可在指定列用可选format把带Z/明确偏移的ISO时间戳转换到指定时区；空值保留，时区不明或非法日期报错。普通列省略format。多数据页XLSX用sheetNames选择数据页，说明页不是记录；保留选中工作表的原始标量值和真空。公式、合并或日期单元格需可核验的值表。可省略columns保留原列；annotations只追加用户原文指定的新固定文字。无查询或最新取数，无业务数值改写，逐格核验并保存可重放来源；之后inspect_report审阅新文件，再按正常交付流程发送。'+enumColumnHelp+' 只改展示时 columns 需按原顺序列全所有 {from,label}，仅目标列带 format。changed=false 时不能视为转换成功，未明确要求更名时不登记等值副本。'
   });
   if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.reportJob&&adapters.dataDir)spec.push({tool:'append_report_columns',args:{attachmentId:'已交付原CSV输入ID，或本任务finalize_report返回的fileId',datasetRef:'本任务完整补查数据集',leftKey:'原CSV实际关联表头',rightKey:'补查数据集实际唯一键',columns:[{column:'补查字段',label:'追加表头',format:{kind:'month_compact或day_compact',inputType:'civil_datetime或civil_day或month'}}],missing:'error或empty，未匹配',nulls:'error或empty，真实空值',outside:'error或exclude，来源范围外',requirement:'用户补列要求'},description:'来源可为已交付CSV附件，或当前任务刚经finalize_report核验登记的fileId；后者不必先投递给用户，也不必重查原数据。保留原CSV所有列、原行序及重复行，按明确键左关联完整补充数据，追加字段并独立生成核验文件；原件不变，不刷新旧列。先import_task_input只导入所需关联键，collect_dataset_values完整in_set，再仅补查缺少字段，已有完整补查数据直接复用。format可省略保留原字符串；month_compact输出yyyyMM，day_compact输出yyyyMMdd且不允许只有月份时补造日期；明确输入为month、civil_day或无时区civil_datetime，非法日期和时间戳歧义报错。未匹配、真null与范围外分别显式处理；右键重复报错、不静默取第一条、不丢原行、不补假零。新增数值/金额列走既有独立计算核验。生成后仍须按原用户要求审阅并由outbox送达，不把复制旧文件当作新增字段已完成。'});
+  if(['mysql','mongodb'].includes(e.kind)&&q.exportMaxRows&&adapters.readTaskInput&&adapters.dataDir&&adapters.reportJob?.attachments?.some(a=>a.source?.kind==='delivered-report'&&revisableReportFormat(a.source.report)==='xlsx')){
+    spec.push({tool:'compose_lookup_workbook',
+     args:{datasetRef:'已交付 XLSX 经 import_task_input 生成的完整数据集',inputKey:'导入后的对象键列',fileId:'本任务 finalize_report 已核验 CSV',rightKey:'CSV 唯一键的实际表头',valueColumn:'需逐项回填的分类列实际表头',missing:'error 或 keep',missingEvidence:'keep 时逐项核实未匹配的依据',title:'业务文件标题'},
+     description:'用户要对照工作簿中一批对象时使用。按原行号、项次、原始字段、业务编码左关联已核验的当前系统结果。输出对象核对与原表关联两张数据页，保留原始重复关系和未匹配键，拒绝重复右键及范围外键。对照列限分类，不要将金额重复累计。先由受控 CSV 把枚举转为可核对的业务显示值。有同消息分工时各自使用同一输入页、筛选和原列范围独立完成，不能互读文件或互借权限。交付时只审阅新 XLSX，不能仅提交命中子集。'});
+  }
   const reload=async(recipe,source={})=>{
     if(source.scope && source.scope!==datasets.scope){
       if(!adapters.reloadDataset)throw new ReportInputError('跨来源刷新需要当前授权路由，不能在错误数据库重放');
@@ -529,7 +535,47 @@ export async function createEnvironmentTools(e, q, cred, adapters = {}) {
             return {setRef,count:values.length,excluded,truncated:false,sourceReadAt:d.readAt,sample:values.slice(0,q.maxRows)};
           });
         }
-        if(tool==='import_task_input'){await adapters.authorize?.();const attachment=adapters.reportJob.attachments.find(x=>x.id===args.attachmentId);if(!attachment)throw new ReportInputError('附件不属于当前任务');const bytes=await adapters.readTaskInput(attachment.id);let data;try{data=attachment.source?.kind==='delivered-report'?deliveredCsvDataset(attachment,bytes,args,adapters.reportJob):nativeInputDataset(attachment,bytes,args,adapters.reportJob);}catch(error){if(error.code==='REPORT_INPUT')throw new ReportInputError(error.message);throw error;}await adapters.authorize?.();return datasets.importInput(data);}
+        if(tool==='import_task_input'){
+          await adapters.authorize?.();
+          const job=adapters.reportJob,attachment=job?.attachments?.find(x=>x.id===args.attachmentId);
+          if(!attachment||!adapters.readTaskInput)throw new ReportInputError('附件不属于当前任务或读取入口不可用');
+          const delivered=attachment.source?.kind==='delivered-report';
+          const format=delivered?revisableReportFormat(attachment.source.report):null;
+          if(delivered&&!format)throw new ReportInputError('已交付数据只支持已核验 CSV 或 XLSX');
+          if(!delivered&&attachment.source?.kind!=='authorized-native-cloud-sheet'&&job.attachments.some(a=>a.source?.kind==='delivered-report'&&a.source.report?.format==='xlsx')){
+            throw new ReportInputError('普通附件不是已核验工作簿。请改用本任务 source.kind=delivered-report 的 XLSX 附件 ID，先用 describe:true 查看数据页');
+          }
+          try{
+            if(format==='xlsx')return await runWorkspace({
+              operation:'workbook-input',external:true,dataDir:adapters.dataDir,signal:adapters.signal,
+              check:()=>datasets.check(),onProgress:adapters.onProgress
+            },async()=>{
+              const bytes=await adapters.readTaskInput(attachment.id);
+              const input=await workbookInput(adapters.dataDir,job,attachment,bytes,args,adapters.signal);
+              return datasets.importWorkbook(input);
+            });
+            const bytes=await adapters.readTaskInput(attachment.id);
+            const data=delivered?deliveredCsvDataset(attachment,bytes,args,job):nativeInputDataset(attachment,bytes,args,job);
+            await adapters.authorize?.();
+            return await datasets.importInput(data);
+          }catch(error){
+            if(error.code==='REPORT_INPUT'&&!(error instanceof ReportInputError))throw new ReportInputError(error.message);
+            throw error;
+          }
+        }
+        if(tool==='compose_lookup_workbook'){
+          await adapters.authorize?.();
+          if(session.production)await session.finish();
+          const {composeLookup}=await import('../shared/lookup-workbook.js');
+          try{
+            const result=await composeLookup(adapters.dataDir,reportView,datasets.storage,args,adapters);
+            await adapters.authorize?.();
+            return registerReport(result);
+          }catch(error){
+            if(error.code==='REPORT_INPUT'||error.code==='REPORT_INSPECTION')throw new ReportInputError(error.message);
+            throw error;
+          }
+        }
         if(tool==='append_report_columns'){
           await adapters.authorize?.();let attachment=adapters.reportJob.attachments?.find(x=>x.id===args.attachmentId),bytes;
           if(attachment){

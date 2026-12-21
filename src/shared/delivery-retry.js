@@ -3,6 +3,7 @@ export const DELIVERY_GROUPS=['cardMessages','reportDeliveries','websiteEvidence
 export function deliveryFingerprint(group,e){
  const value=group==='cardMessages'?[e.card,e.destination,e.generation,e.questionRound,e.terminalMention]:group==='stickerRegistrations'?[e.identity,e.profile,e.senderId,e.messageId,e.count]:[e.sourceJobId,e.questionId,e.questionGeneration,e.destination,e.item,e.identity,e.profile,e.fileKey,e.idempotencyKey];
  if(group==='reportDeliveries'&&e.displayStem)value.push(e.displayStem,e.items);
+ if(group==='reportDeliveries'&&e.lookupOffer)value.push(e.lookupOffer,e.jointKeys);
  return createHash('sha256').update(JSON.stringify([group,value])).digest('hex');
 }
 export function deliveryHeld(group,e){return Boolean(e?.deliveryRetry?.state==='attention'&&e.deliveryRetry.fingerprint===deliveryFingerprint(group,e));}

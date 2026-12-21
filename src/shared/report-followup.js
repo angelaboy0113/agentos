@@ -6,7 +6,7 @@ import {stateView,questionStateView} from './state-view.js';
 // Generated files are task inputs, never shared knowledge or new database authority.
 export function visibleReportJobs(state, actor, projectId) {
  const ids=new Set();let q=state.questions?.[actor.questionId];
- while(q&&!ids.has(q.id)&&q.chatId===actor.chatId&&q.profile===(actor.profile??actor.originProfile)&&q.projectId===projectId
+ while(q&&!ids.has(q.id)&&!q.withdrawnAt&&!q.archivedAt&&q.chatId===actor.chatId&&q.profile===(actor.profile??actor.originProfile)&&q.projectId===projectId
   &&(q.visibility!=='requester'||actor.visibility==='requester'&&q.senderId===actor.senderId)){
   ids.add(q.id);q=state.questions?.[q.parentQuestionId];
  }
@@ -23,6 +23,11 @@ export async function deliveredReportInputs(state,actor,projectId,dataDir,{attac
   if(attachmentId&&id!==attachmentId)continue;
   const job=jobs.find(j=>j.id===entry.sourceJobId),item=job.reportFiles?.find(f=>f.id===entry.item.id&&f.sha256===entry.item.sha256&&f.verificationHash===entry.item.verificationHash);
   if(!item)continue;
+  if(item.format==='xlsx'){
+   const q=state.questions[job.questionId],to=entry.destination;
+   if(entry.questionId&&entry.questionId!==job.questionId||to?.messageId&&to.messageId!==q.messageId||
+    to?.privateRecipient&&(actor.visibility!=='requester'||to.privateRecipient!==actor.senderId))continue;
+  }
   if(await expiredExport(dataDir,job.id)){
    unavailable.push({fileId:item.id,sourceJobId:job.id,reason:'这份导出的本地副本已到期清理。请从原飞书消息打开文件。继续加工原数据时，可把原附件发回当前话题。'});
    continue;
@@ -44,8 +49,8 @@ export async function deliveredReportInputs(state,actor,projectId,dataDir,{attac
 }
 
 function deliveredComponents(state){
- return Object.values(state.reportDeliveries??{}).filter(entry=>entry.messageId)
-  .flatMap(entry=>reportDeliveryItems(entry).map(component=>({...entry,...component})));
+ return Object.values(state.reportDeliveries??{}).filter(entry=>entry.messageId&&!entry.superseded)
+  .flatMap(entry=>entry.publishedWorkbook&&entry.jointKeys?[{...entry,item:entry.publishedWorkbook}]:reportDeliveryItems(entry).map(component=>({...entry,...component})));
 }
 
 function sharedReportContext(state, actor, projectId, sourceJobId) {

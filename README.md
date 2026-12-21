@@ -28,7 +28,9 @@
 
 共享管理平台的入口判断、现有凭据复用和取证缺口接续见[网页调查诊断](docs/website-findings.md)。
 
-**成品版本 v1.172.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+**成品版本 v1.173.0** · [GitHub 仓库](https://github.com/angelaboy0113/agentos)
+
+在原话题指定已交付 Excel 的数据页、筛选条件和待核对字段。多助手各自核验后，相同行范围的结果可合成一个工作簿，保留未匹配项和原表行号。使用方法、授权边界与故障排查见[工作簿追问与联合交付](docs/verified-workbook-followup.md)。
 
 无权使用的网站可由维护者[排除并改查其他已授权来源](docs/website-exclusions.md)。
 
