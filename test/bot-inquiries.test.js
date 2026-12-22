@@ -360,3 +360,67 @@ test('ordinary Chinese investigation verbs do not hide an explicit tier or conve
  for(const s of ['请不要查询生产环境','不要核查【生产机】','不用排查一下生产环境','不核查生产机','不在生产环境查询','无需查询生产环境','不查【生产机】','不是【生产机】','请排查测试机与生产机'])
   assert.equal(explicitSourceEnvironment(project,s),undefined,s);
 });
+
+test('multi-addressed app roots fan out exactly once per verified project despite racing scans and edits',async t=>{
+ const m=message('om_shared','one','@_user_2 请确认国内生产环境的退款规则');
+ m.mentions.push({...message('om_other','two').mentions[0],key:'@_user_2'});
+ const f=await fixture(t,{rows:[m]});
+ await Promise.all([f.scan([listed(m)]),f.scan([listed(m,'two')],'two'),handleLarkCliEvent(f.app,event(m))]);
+ const state=await f.scan();
+ assert.deepEqual(state.jobs.map(j=>j.projectId).sort(),['one','two']);
+ assert.equal(new Set(state.jobs.map(j=>j.questionId)).size,2);
+ assert(state.jobs.every(j=>j.sourceEnvironment==='prd'&&j.botInquiry&&j.replyToMessageId===m.message_id));
+ assert.equal(f.calls.filter(c=>c[0]==='card').length,2);
+ assert(f.inputs.every(i=>i.message==='请确认国内生产环境的退款规则'));
+ await f.close();
+ const reopened=await fixture(t,{dir:f.directory,rows:[m]});
+ assert.equal((await reopened.scan([listed(m,'two')],'two')).jobs.length,2);
+ assert.equal(reopened.calls.length,0);
+});
+
+test('unknown co-recipients and edits between receiver reads cannot grant another task',async t=>{
+ const m=message('om_frozen','one','@_user_2 请确认订单系统测试环境的规则');
+ m.mentions.push({...message('om_other','two').mentions[0],key:'@_user_2'});
+ const f=await fixture(t,{rows:[m]});
+ const other=m.mentions[1];
+ other.id='cli_unbound';
+ assert.equal((await f.scan()).jobs.length,0);
+ other.id='cli_two';
+ assert.equal((await f.scan()).jobs[0].sourceEnvironment,'sit');
+ m.body.content=JSON.stringify({text:'@_user_1 @_user_2 改为生产环境的查询'});
+ assert.equal((await f.scan([listed(m,'two')],'two')).jobs.length,1);
+});
+
+test('same application can answer an open clarification on its card, with no self-amplifying reply chain',async t=>{
+ const root=message('om_question','one','核对退款规则');
+ const rows=[root];
+ const f=await fixture(t,{rows});
+ const first=await f.scan();
+ assert.equal(first.conversations[0].decision.replyDisposition,'clarification');
+ const reply={...message('om_more','one','PRD环境，国内系统。'),create_time:String(Date.now()),thread_id:root.thread_id,
+   root_id:root.message_id,parent_id:root.message_id};
+ await new Promise(resolve=>setTimeout(resolve,5));
+ reply.create_time=String(Date.now());
+ rows.push({...reply,message_id:'om_foreign',sender:{...reply.sender,id:'cli_second'}},
+  {...reply,message_id:'om_wrong',thread_id:'omt_other'},reply);
+ const listing=m=>({...listed(m),parent_id:undefined,create_time:'2026-02-01 18:05'});
+ rows.push({...reply,message_id:'om_wrong_parent',parent_id:'om_other'},
+  {...reply,message_id:'om_early',create_time:root.create_time});
+ assert.equal((await f.scan(rows.filter(m=>m!==reply).map(listing))).jobs.length,0);
+ const s=await f.scan(rows.map(listing));
+ assert.equal(s.jobs.length,1);
+ assert.equal(s.jobs[0].questionId,first.conversations[0].questionId);
+ assert.equal(s.jobs[0].sourceEnvironment,'prd');
+ assert.match(f.inputs[1].message,/核对退款规则/);
+ rows.push({...reply,message_id:'om_repeat'});
+ assert.equal((await f.scan()).conversations.length,2);
+ assert.equal(f.calls.filter(c=>c[0]==='card').length,1);
+ assert.equal(f.calls.filter(c=>c[0]==='text').length,0);
+});
+
+test('named environment suffixes permit only an unambiguous affirmative selection',()=>{
+ for(const text of ['核实国内业务生产环境目前的规则','仓储系统生产环境中如何计算？'])
+  assert.equal(explicitSourceEnvironment(project,text),'prd');
+ for(const text of ['不要查询国内生产环境','国内生产环境与海外测试环境','非生产环境','不是业务生产环境','示例：`生产环境`'])
+  assert.equal(explicitSourceEnvironment(project,text),undefined);
+});

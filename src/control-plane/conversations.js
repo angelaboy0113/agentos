@@ -130,8 +130,10 @@ export class ConversationService {
     const directoryChannel=botInquiry?null:await this.context.contactChannels?.resolve(event.chat_id,profile,event.sender_id);
     const accepted = await this.context.store.transact((state) => {
       state.conversations ??= [];
-      if(botInquiry&&state.botInquiryReceipts?.[botInquiry.key])return {conversation:true,duplicate:true};
-      const existing = state.conversations.find((turn) => turn.messageId === event.message_id && (turn.profile === profile || botInquiry&&turn.chatId===event.chat_id));
+      const receipt=botInquiry&&state.botInquiryReceipts?.[botInquiry.key];
+      if(receipt&&(!receipt.remaining?.includes(profile)||receipt.signature!==botInquiry.signature))
+        return {conversation:true,duplicate:true};
+      const existing = state.conversations.find((turn) => turn.messageId === event.message_id && (turn.profile === profile || botInquiry&&!receipt&&turn.chatId===event.chat_id));
       if (existing) return { conversation: true, turnId: existing.id, duplicate: true };
       if(Object.values(state.questions??{}).some(q=>q.withdrawnAt&&q.profile===profile&&q.chatId===event.chat_id&&[event.root_id,event.reply_to].filter(Boolean).some(id=>id===q.messageId||id===q.threadRootId)))return {ignored:true,reason:'source_topic_withdrawn'};
       const privateReply=event.chat_type==='p2p'&&Object.values(state.cardMessages??{}).find(c=>c.destination.visibility==='requester'&&c.privateDeliveryKind==='dm'&&c.privateDeliveryChatId===event.chat_id&&c.destination.openId===event.sender_id&&c.destination.profile===profile&&c.messageId===event.reply_to);
@@ -155,12 +157,23 @@ export class ConversationService {
       };
       if(botInquiry){
         if(!this.context.botInquiries?.permits(turn)||!this.questionCards||!this.context.cards?.enabled)throw Error('应用提问绑定无效');
-        attachQuestion(state,turn,event,this.context.projects);
+        const {continuation,profiles,signature}=botInquiry;
+        if(continuation){
+          const q=state.questions?.[continuation.questionId];
+          if(!q||q.withdrawnAt||q.closedAt||q.latestTurnId!==continuation.turnId||q.senderId!==turn.senderId||
+            q.chatId!==turn.chatId||q.profile!==profile||q.projectId!==turn.projectId||
+            q.feishuThreadId!==turn.feishuThreadId||state.jobs.some(j=>j.questionId===q.id))return {ignored:true};
+          turn.questionId=q.id;
+          turn.content=continuation.original+'\\n用户补充信息：'+turn.content;
+          q.latestTurnId=turn.id;
+          q.generation=Math.max(q.generation,q.cardGeneration??1)+1;
+        }else attachQuestion(state,turn,event,this.context.projects);
         state.conversations.push(turn);
-        // Persist the receipt together with the turn. Also deduplicate across
-        // receiver profiles if a sender subsequently changes the mention.
+        // Freeze the original recipients and body in the same transaction as
+        // the first turn. Legacy receipts and the pilot still own the whole root.
+        const remaining=(receipt?.remaining??profiles??[profile]).filter(id=>id!==profile);
         state.botInquiryReceipts??={};
-        state.botInquiryReceipts[botInquiry.key]=turn.createdAt;
+        state.botInquiryReceipts[botInquiry.key]=remaining.length?{signature,remaining}:turn.createdAt;
         return {conversation:true,turnId:turn.id,duplicate:false};
       }
       const privateParent=Object.values(state.questions??{}).find(q=>q.visibility==='requester'&&q.chatId===turn.chatId&&q.profile===turn.profile&&q.senderId===turn.senderId&&q.projectId===turn.projectId&&[event.reply_to,event.root_id].filter(Boolean).some(id=>id===q.messageId||id===state.cardMessages?.[`question:${q.id}`]?.messageId||state.conversations.some(t=>t.questionId===q.id&&t.messageId===id)));

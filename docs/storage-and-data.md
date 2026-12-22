@@ -4,7 +4,7 @@
 
 [报表接续记录](bounded-report-execution.md)在数据目录的 `exports/<任务号>/` 下，与任务证据一起备份。持久目录包括 `datasets`、`report-progress`、`pending-reports`。数据目录下的 `report-work-slots` 为进程锁，工作盘中的匿名索引可重建。
 
-[群应用提问](bot-inquiries.md)的私有策略存放在实例的 `runtime/bot-inquiries.local.json`。主状态 `botInquiryReceipts` 保存按群与原消息散列的处理记录，`botInquiryPending` 只保存路由摘要与待读消息 ID。两项随主状态备份恢复，避免重启重接相同消息。
+[群应用提问](bot-inquiries.md)的私有策略存放在实例的 `runtime/bot-inquiries.local.json`。主状态 `botInquiryReceipts` 保存按群与原消息散列的处理记录。多助手未全部接单时保存正文与接收范围的摘要及待接收助手，全部接单后沿用原完成时间格式。`botInquiryPending` 只保存路由摘要与待读消息 ID。两项随主状态备份恢复，避免重启重接相同消息。
 
 数据目录下的 `database-read-slots/` 用于[生产取数并发控制](production-database-connections.md)。服务运行期间不可清理该目录。旧绑定只含摘要，占用以本机文件锁为准。
 

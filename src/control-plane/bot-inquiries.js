@@ -72,24 +72,35 @@ export function validateBotInquiries(policy,{agents,projects,watch}) {
 // Only the receiver's authoritative message body is interpreted. The listing
 // can use a profile-specific open_id while getMessage returns an app_id.
 function addressed(row,p){
-  const m=row?.mentions?.length===1?row.mentions[0]:null;
-  return !!m&&[p.receiverAppId,p.receiverOpenId].includes(m.id)&&
-    (!m.tenant_key||m.tenant_key===p.tenantKey)&&
-    (!m.id_type||m.id_type===(m.id===p.receiverAppId?'app_id':'open_id'));
+  return Array.isArray(row.mentions)&&row.mentions.some(m=>m&&[p.receiverAppId,p.receiverOpenId].includes(m.id));
 }
 
-function rootCandidate(row,p) {
+function candidate(row,p) {
   const sender=row?.sender;
   return messageId(row?.message_id)&&row.chat_id===p.chatId&&row.deleted===false&&
-    !row.parent_id&&(!row.root_id||row.root_id===row.message_id)&&
     (!row.thread_id||/^omt_[a-zA-Z0-9]+$/.test(row.thread_id))&&
     ['text','post'].includes(row.msg_type)&&sender?.sender_type==='app'&&sender.id_type==='app_id'&&
     matchesSender(p,sender.id)&&sender.tenant_key===p.tenantKey&&addressed(row,p);
 }
 
+// The listing can show receiver-specific open IDs. Resolve all recipients
+// from the authoritative message before allowing any one of them to act.
+function recipients(row,p,routes){
+  const profiles=[];
+  for(const m of row.mentions){
+    if(!m||!/^@_user_\d+$/.test(m.key??'')||m.tenant_key&&m.tenant_key!==p.tenantKey)return null;
+    const receiver=[...routes.values()].find(r=>r.chatId===p.chatId&&r.tenantKey===p.tenantKey&&
+      matchesSender(r,row.sender.id)&&(r.receiverAppId===m.id||r===p&&r.receiverOpenId===m.id));
+    if(!receiver||profiles.includes(receiver.profile)||
+      m.id_type&&m.id_type!==(m.id===receiver.receiverAppId?'app_id':'open_id'))return null;
+    profiles.push(receiver.profile);
+  }
+  return profiles.includes(p.profile)?profiles.sort():null;
+}
+
 function bodyText(row){
-  const m=row.mentions[0];
-  if(!/^@_user_\d+$/.test(m.key??'')||typeof row.body?.content!=='string')return null;
+  const mentions=row.mentions;
+  if(typeof row.body?.content!=='string')return null;
   let body;
   try{body=JSON.parse(row.body.content);}catch{return null;}
   let value=body?.text,title='';
@@ -97,14 +108,21 @@ function bodyText(row){
     const post=body?.content?body:body?.zh_cn??body?.en_us;
     if(!Array.isArray(post?.content)||post.content.some(line=>!Array.isArray(line)))return null;
     const items=post.content.flat(),at=items.filter(x=>x?.tag==='at');
-    if(at.length!==1||![m.key,m.id].includes(at[0].user_id)||
+    if(at.length!==mentions.length||at.some(x=>!mentions.some(m=>[m.key,m.id].includes(x.user_id)))||
       items.some(x=>!(x?.tag==='text'&&typeof x.text==='string'||x?.tag==='at')))return null;
     if(post.title!==undefined&&typeof post.title!=='string')return null;
     title=(post.title??'').trim();
-    value=post.content.map(line=>line.map(x=>x.tag==='at'?m.key+' ':x.text).join('')).join('\n');
+    value=post.content.map(line=>line.map(x=>x.tag==='at'?mentions.find(m=>[m.key,m.id].includes(x.user_id)).key+' ':x.text).join('')).join('\n');
   }
-  if(typeof value!=='string'||!value.trim().startsWith(m.key)||/^\d/.test(value.trim().slice(m.key.length)))return null;
-  const main=value.trim().slice(m.key.length).replace(/^[\s，,:：]+/,'').trim();
+  if(typeof value!=='string')return null;
+  const keys=new Set(mentions.map(m=>m.key));
+  if(keys.size!==mentions.length)return null;
+  let main=value.trim();
+  while(keys.size){
+    const token=main.match(/^@_user_\d+/)?.[0];
+    if(!keys.delete(token))return null;
+    main=main.slice(token.length).replace(/^[\s，,:：、]+/,'');
+  }
   if(requestsPrivateCard(main)||requestsPrivateCard(title))return null;
   const text=[title,main].filter(Boolean).join('\n');
   if(!text||text.length>20000||/[\x00-\x08\x0b\x0c\x0e-\x1f]|@_user_|<\s*at\b/i.test(text)||
@@ -112,12 +130,42 @@ function bodyText(row){
   return text;
 }
 
-export function verifiedInquiry(row,p,id,now=Date.now()){
-  if(!rootCandidate(row,p)||row.message_id!==id)return null;
+export function verifiedInquiry(row,p,id,now=Date.now(),routes=new Map([[p.profile,p]])){
+  if(!candidate(row,p)||row.message_id!==id||!recipients(row,p,routes))return null;
+  if(row.parent_id||row.root_id&&row.root_id!==id)return null;
+  return verifiedBody(row,p,id,now);
+}
+
+function verifiedBody(row,p,id,now){
   const created=Number(row.create_time),seed=p.seeds.get(id);
   if(!(created>0&&created<=now)||!Number.isSafeInteger(created)||typeof row.body?.content!=='string')return null;
   if(seed?(row.sender.id!==seed.senderAppId||digest(row.body.content)!==seed.bodySha256):created<Date.parse(p.acceptAfter))return null;
   return bodyText(row);
+}
+
+// A reply may fill in a pending clarification once. It cannot start an
+// unrelated thread, control an existing job or cause an assistant reply loop.
+function pendingClarification(state,row,p){
+  const turn=state.conversations?.find(t=>t.messageId===row.root_id&&t.profile===p.profile&&
+    t.chatId===p.chatId&&t.senderId===row.sender.id&&t.projectId===p.projectId&&t.botInquiry);
+  const q=state.questions?.[turn?.questionId];
+  const card=state.cardMessages?.['question:'+q?.id];
+  if(!q||q.withdrawnAt||q.closedAt||q.visibility==='requester'||q.latestTurnId!==turn.id||q.rootTurnId!==turn.id||
+    turn.withdrawnAt||turn.status!=='sent'||turn.decision?.replyDisposition!=='clarification'||
+    !card?.messageId||q.feishuThreadId!==row.thread_id||
+    state.jobs?.some(j=>j.questionId===q.id))return null;
+  return {q,turn,card};
+}
+
+// Listings omit parent_id and may format creation time to local minutes.
+// Check both against the authoritative message only, before any intake.
+function clarificationTarget(state,row,p){
+  const pending=pendingClarification(state,row,p);
+  if(!pending)return null;
+  const {q,turn,card}=pending;
+  if(![q.messageId,card.messageId].includes(row.parent_id)||
+    !(Number(row.create_time)>Date.parse(turn.completedAt)))return null;
+  return {questionId:q.id,turnId:turn.id,original:turn.content};
 }
 
 export async function readBotInquiries(runtime,bindings,overrideFile) {
@@ -185,7 +233,17 @@ export class BotInquiries {
     }
     const ids=new Set(p.seeds.keys());
     for(const entry of this.retry.values())if(entry.route===p)ids.add(entry.id);
-    for(const row of rows)if(rootCandidate(row,p))ids.add(row.message_id);
+    const replies=[];
+    for(const row of rows){
+      if(!candidate(row,p))continue;
+      if(row.parent_id||row.root_id&&row.root_id!==row.message_id)replies.push(row);
+      else ids.add(row.message_id);
+    }
+    if(replies.length){
+      const waiting=await stateView(this.context.store,s=>replies.filter(row=>
+        pendingClarification(s,row,p)).map(row=>row.message_id));
+      for(const id of waiting)ids.add(id);
+    }
     for(const id of ids)if(!this.stopped)await this.request(p,id);
   }
   signal(event){
@@ -222,19 +280,36 @@ export class BotInquiries {
   async accept(p,id){
     const {store,feishu,conversations,botReadPilot}=this.context;
     const key=sourceKey(p.chatId,id);
-    if(await stateView(store,s=>Boolean(s.botInquiryReceipts?.[key])))return {duplicate:true};
+    const receipt=await stateView(store,s=>s.botInquiryReceipts?.[key]);
+    if(receipt&&!receipt.remaining?.includes(p.profile))return {duplicate:true};
     if(this.stopped)return;
     const row=await feishu.getMessage(id,{profile:p.profile});
     if(this.stopped)return;
     if(!row)throw Error('应用提问消息暂未读到');
-    const text=verifiedInquiry(row,p,id);
+    if(!candidate(row,p)||row.message_id!==id){this.counts.rejected++;return {ignored:true};}
+    const profiles=recipients(row,p,this.routes);
+    if(!profiles)return {ignored:true};
+    let continuation;
+    if(row.parent_id||row.root_id&&row.root_id!==id){
+      if(profiles.length!==1||!messageId(row.root_id)||!row.thread_id||!row.parent_id)return {ignored:true};
+      continuation=await stateView(store,s=>clarificationTarget(s,row,p));
+      if(!continuation)return {ignored:true};
+      const root=await feishu.getMessage(row.root_id,{profile:p.profile});
+      if(!root)throw Error('原问题暂未读到');
+      if(this.stopped)return;
+      if(root.sender?.id!==row.sender.id||root.thread_id!==row.thread_id||
+        verifiedInquiry(root,p,row.root_id,Date.now(),this.routes)!==continuation.original)return {ignored:true};
+    }
+    const text=verifiedBody(row,p,id,Date.now());
     if(!text||botReadPilot?.config?.profile===p.profile&&pilotQuestion(row,botReadPilot.config)){
       this.counts.rejected++;return {ignored:true};
     }
+    const signature=digest(JSON.stringify([row.sender.id,profiles,row.thread_id,text]));
+    if(receipt&&receipt.signature!==signature)return {ignored:true};
     const accepted=await conversations.enqueue({
       message_id:id,chat_id:p.chatId,chat_type:'group',agent_profile:p.profile,agent_role:'developer',
       sender_id:row.sender.id,sender_type:'app',thread_id:row.thread_id,content:text
-    },{key,tiers:[...p.tiers],scope:digest(JSON.stringify([p.tenantKey,p.receiverAppId,row.sender.id])),createdAt:Number(row.create_time)});
+    },{key,profiles,signature,...(continuation?{continuation}:{}),tiers:[...p.tiers],scope:digest(JSON.stringify([p.tenantKey,p.receiverAppId,row.sender.id])),createdAt:Number(row.create_time)});
     if(accepted.conversation&&!accepted.duplicate)this.counts.accepted++;
     return accepted;
   }
@@ -245,7 +320,7 @@ export function botInquiryInput(turn,project){
     currentActor:{senderType:'app',senderId:turn.senderId,profile:turn.profile},administrator:false,
     nativeSession:false,history:[],jobs:[],attachments:[],currentAttachmentIds:[],knownProjects:[],
     project:{id:turn.projectId,name:project.displayName,sourceEnvironments:sourceEnvironmentCatalog(project)},
-    channel:{kind:'verified_app_question',rule:'这是其他应用在原群明确提出的新问题。只回答一般问题或发起本项目的只读 analysis，使用正文明确指定的环境。涉及生产事实必须创建分析任务，不以旧信息作答。由开发执行器核查源码和已登记的数据源，不在接单时发起环境查询。不代操作，不写入共享口径，不发送文件，不调用联系人或会议功能。'},
+    channel:{kind:'verified_app_question',rule:'这是其他应用在原群明确提出的新问题。多人提及时只负责当前项目对应的部分，其他项目由对应助手分别处理。只回答一般问题或发起本项目的只读 analysis，使用正文明确指定的环境。涉及生产事实必须创建分析任务，不以旧信息作答。由开发执行器核查源码和已登记的数据源，不在接单时发起环境查询。不代操作，不写入共享口径，不发送文件，不调用联系人或会议功能。'},
     message:turn.content};
 }
 
@@ -271,8 +346,8 @@ export function constrainBotDecision(turn,d,context){
   if(selected&&!turn.botInquiry.tiers.includes(sourceRuntimeTier(project,selected)))
     return safeReply('当前机器人没有这个环境的查询权限。请由同事本人在原话题 @ 助手核查。',true);
   if(!selected||d.sourceEnvironment&&d.sourceEnvironment!==selected)
-    return safeReply('请在新话题中明确一个要排查的环境，或由同事在这里 @ 助手补充环境。尚未查询数据。',true);
+    return safeReply('请在原话题 @ 同一助手，说明要排查的环境。尚未查询数据。',true);
   return {action:'create_task',intent:'analysis',projectId:turn.projectId,sourceEnvironment:selected,jobId:'',
-    instruction:'按本题指定环境只读核查，仅使用本项目已登记的成员可读入口。只在原话题的卡片上返回必要且脱敏的结论和依据。不得申请新接入、生成文件、发起写操作或替其他人操作任务。\n'+turn.content,
+    instruction:'仅核查本题中当前项目负责的部分，其他项目交由对应助手处理。按指定环境只读核查，仅使用本项目已登记的成员可读入口。只在原话题的卡片上返回必要且脱敏的结论和依据。不得申请新接入、生成文件、发起写操作或替其他人操作任务。\n'+turn.content,
     reply:'已收到，按原问题只读核查，结果会更新在这张卡片上。',requiresSourceInspection:true,attachmentIds:[]};
 }
