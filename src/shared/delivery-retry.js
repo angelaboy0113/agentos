@@ -26,6 +26,10 @@ export function resumeDelivery(state,{group,key,fingerprint},at=Date.now()){
  if(e?.reconciliationRequired)throw Error('Receipt reconciliation required before resuming');
  if(!e||!deliveryHeld(group,e)||e.deliveryRetry.fingerprint!==fingerprint)throw Error('Delivery changed; refresh before retry');
  state.adminAudit??=[];state.adminAudit.push({at:new Date(at).toISOString(),type:'delivery_resume',group,key,prior:structuredClone(e.deliveryRetry)});
+ if(group==='reportDeliveries'&&e.workbookLayoutIssue){
+  delete e.workbookLayoutIssue;delete e.workbookLayoutReason;delete e.error;
+  e.deliveryProgress=true;
+ }
  e.deliveryRetry={policy:'delivery-retry-v1',fingerprint,state:'retrying',attempts:0,reviewedAt:at};e.retryAt=0;
  // Receipts, file selection, original identities and idempotency keys stay intact.
  return {group,key,resumed:true};

@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {hashFile} from './file-digest.js';
 import {planCsvSheets,writeCsvWorkbook} from './csv-workbook-stream.js';
+import {planLongFields} from './workbook-long-fields.js';
 // Feishu IM upload accepts at most 30 MB per file. This is a transport chunk,
 // never a maximum report size. Leave room for the multipart envelope.
 export const FEISHU_FILE_PART_BYTES=29_000_000;
@@ -33,6 +34,21 @@ export function explicitReportStem(question){
 // A verified label describes the actual deliverable. An affirmative filename
 // in the current turn is the only user text that overrides that label.
 export const verifiedReportStem=title=>displayText(String(title??'').trim().replace(extension,''));
+
+// Legacy CSV receipts often have no file title. Use only the distinct short
+// table labels from parallel verified requirements, never a prompt or an ID.
+export function labelReportTables(files){
+ if(files.length<2||files.some(f=>f.name||!f.file.endsWith('.csv')))return files;
+ const titles=files.map(f=>f.requirement);
+ if(titles.some(t=>typeof t!=='string'||!/^[\p{Script=Han}A-Za-z0-9 ]{3,48}$/u.test(t)||
+    /(?:密码|密钥|口令|凭据|授权码|token|secret|password|\d{6})/i.test(t)))return files;
+ let prefix=titles[0];
+ while(prefix&&!titles.every(t=>t.startsWith(prefix)))prefix=prefix.slice(0,-1);
+ if(prefix.length<2)return files;
+ const names=titles.map(t=>t.slice(prefix.length).trim().replace(/(.{2,})明细$/u,'$1'));
+ if(names.some(t=>!/^.{2,24}$/u.test(t)||!/\p{Script=Han}/u.test(t))||new Set(names).size!==names.length)return files;
+ return files.map((f,i)=>({...f,name:names[i]}));
+}
 
 export function reportDisplayStem(question, originalQuestion, title){
  const explicit=explicitReportStem(question);
@@ -78,7 +94,18 @@ export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_P
  const name=stem+(workbook?'.xlsx':bundled?'.zip':extension(files[0]));
  const target=path.join(root,name);
  try{
-  if(workbook)await combineTables(files,target,allowDownload?Infinity:maxBytes);
+  let longFields;
+  if(workbook){
+   const cap=allowDownload?Infinity:maxBytes;
+   try{await combineTables(files,target,cap);}
+   catch(error){
+    if(error.code!=='DELIVERY_WORKBOOK_LAYOUT'||error.layoutReason!=='expand')throw error;
+    // Only a local, unsent draft can be replaced. Re-plan all inputs together
+    // so that later tabs, multiple wide cells and name collisions all work.
+    await rm(target,{force:true});
+    longFields=await combineTables(labelReportTables(files),target,cap,true);
+   }
+  }
   else if(!bundled)await copyFile(files[0].file,target);
   else{
    const {default:JSZip}=await import('jszip'),zip=new JSZip();
@@ -100,17 +127,23 @@ export async function prepareReportAttachment(files,stem,{maxBytes=FEISHU_FILE_P
   for(const file of files)if(await hashFile(file.file)!==file.sha256)throw new Error('交付期间原文件摘要发生变化');
   const sha256=await hashFile(target);
   if(!workbook&&!bundled&&sha256!==files[0].sha256)throw new Error('交付副本摘要不符');
-  return {parts:[{file:target,name,bytes,sha256}],close};
+  return {parts:[{file:target,name,bytes,sha256,...(longFields?{longFields}:{})}],close};
  }catch(error){await close();throw error;}
 }
 
 
-async function combineTables(files,target,maxBytes){
+async function combineTables(files,target,maxBytes,expand=false){
  const {default:ExcelJS}=await import('exceljs');
  const used=new Set();
  const expected=[],plans=[];
  const shell=files.some(f=>path.extname(f.file).toLowerCase()==='.csv')?target+'.shell':target;
- const csvInput=file=>records(file,FEISHU_FILE_PART_BYTES);
+ async function* csvInput(file){
+  try{yield* records(file,FEISHU_FILE_PART_BYTES);}
+  catch(error){
+   if(!(error instanceof WideRecord))throw error;
+   throw Object.assign(Error('单条源记录超过合并读取容量'),{code:'DELIVERY_WORKBOOK_LAYOUT',layoutReason:'record'});
+  }
+ }
  function reserve(label){
   const clean=String(label).replace(/[\\/?*:\[\]\x00-\x1f]/g,' ').trim().replace(/^'+|'+$/g,'')||'数据';
   let name=clean.slice(0,31),index=2;
@@ -122,6 +155,19 @@ async function combineTables(files,target,maxBytes){
   return name;
  }
  const output=new ExcelJS.stream.xlsx.WorkbookWriter({filename:shell,useStyles:true,useSharedStrings:false,created:new Date('2000-01-01T00:00:00Z')});
+ function addCsv(plan){
+  plans.push(plan);
+  for(const part of plan.sheets){
+   const tab=output.addWorksheet(part.name,{views:[{state:'frozen',ySplit:1}]});
+   part.id=tab.id;
+   const header=tab.getCell('A1');
+   header.value='Header';
+   header.font={bold:true,color:{argb:'FFFFFFFF'}};
+   header.fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF164E72'}};
+   tab.commit();
+   expected.push({name:part.name});
+  }
+ }
  try{
   for(const [index,file] of files.entries()){
    if(path.extname(file.file).toLowerCase()==='.xlsx'){
@@ -132,7 +178,7 @@ async function combineTables(files,target,maxBytes){
      let references=false;
      t.sheet.eachRow(row=>row.eachCell(cell=>{if(cell.formula?.includes('!'))references=true;}));
      return references;
-    }))throw Object.assign(new Error('工作表重名且存在跨表公式，需先核对工作表名和引用'),{code:'DELIVERY_WORKBOOK_LAYOUT'});
+    }))throw Object.assign(new Error('工作表重名且存在跨表公式，需先核对工作表名和引用'),{code:'DELIVERY_WORKBOOK_LAYOUT',layoutReason:'references'});
     for(const {sheet,name} of tabs){
      expected.push({name});
      const tab=output.addWorksheet(name,{views:sheet.views});
@@ -156,19 +202,9 @@ async function combineTables(files,target,maxBytes){
     continue;
    }
    const label=file.name||(index===0?'主表':'附表 '+(index+1));
-   const plan=await planCsvSheets(file,csvInput,reserve,label);
-   plans.push(plan);
-   for(const part of plan.sheets){
-    const tab=output.addWorksheet(part.name,{views:[{state:'frozen',ySplit:1}]});
-    part.id=tab.id;
-    const header=tab.getCell('A1');
-    header.value='Header';
-    header.font={bold:true,color:{argb:'FFFFFFFF'}};
-    header.fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF164E72'}};
-    tab.commit();
-    expected.push({name:part.name});
-   }
+   addCsv(await planCsvSheets(file,csvInput,reserve,label));
   }
+  if(expand)addCsv(await planLongFields([...plans],reserve));
   await output.commit();
  }catch(error){
   output.zip.abort();
@@ -183,8 +219,8 @@ async function combineTables(files,target,maxBytes){
  const archive=await JSZip.loadAsync(buffer);
  const model=await new WorkbookXform().parseStream(archive.file('xl/workbook.xml').nodeStream().setEncoding('utf8'));
  if(model.sheets.length!==expected.length||model.sheets.some((sheet,index)=>sheet.name!==expected[index].name||!archive.file('xl/worksheets/sheet'+sheet.id+'.xml')))
-  throw Object.assign(Error('合并后工作表缺失或顺序与预期不符'),{code:'DELIVERY_WORKBOOK_LAYOUT'});
- if(plans.length)await writeCsvWorkbook({target,shell:buffer,plans,maxBytes});
+  throw Object.assign(Error('合并后工作表缺失或顺序与预期不符'),{code:'DELIVERY_WORKBOOK_LAYOUT',layoutReason:'tabs'});
+ if(plans.length)return writeCsvWorkbook({target,shell:buffer,plans,maxBytes});
 }
 class WideRecord extends Error {}
 export async function* records(file,maxBytes){

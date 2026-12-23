@@ -122,7 +122,7 @@ export class ReportDelivery {
    for(const {sourceJobId,item} of components){
     const {file,receipt}=await reportFile(this.context.config.dataDir,sourceJobId,item,{includeContent:false,includeReceipt:true});
     const title=receipt.file?.title??item.title;
-    files.push({file,bytes:item.bytes,sha256:item.sha256,...(item.kind==='document'?{}:{rowCount:item.rowCount}),name:verifiedReportStem(title)||null});
+    files.push({file,bytes:item.bytes,sha256:item.sha256,...(item.kind==='document'?{}:{rowCount:item.rowCount,requirement:receipt.requirement}),name:verifiedReportStem(title)||null});
    }
    if(entry.resolveTitle){
     const named=await this.context.store.transact(state=>{
@@ -174,13 +174,31 @@ export class ReportDelivery {
       }
      }
      const id=messageIdOf(result);if(!id)throw new Error('没有文件消息编号');ids.push(id);
-     await this.context.store.transact(state=>{const e=state.reportDeliveries[key];e.parts??=[];e.parts[index]={name:part.name,sha256:part.sha256,bytes:part.bytes,messageId:id,deliveredAt:new Date().toISOString()};});
+     await this.context.store.transact(state=>{const e=state.reportDeliveries[key];e.parts??=[];e.parts[index]={name:part.name,sha256:part.sha256,bytes:part.bytes,messageId:id,deliveredAt:new Date().toISOString(),...(part.longFields?{longFields:part.longFields}:{})};});
     }
-    await this.context.store.transact(state=>{Object.assign(state.reportDeliveries[key],{messageId:ids[0],messageIds:ids,deliveryRetry:undefined,partCount:ids.length,deliveredAt:new Date().toISOString(),failures:0,retryAt:0});recordJointReceipt(state,key,entry);});
+    await this.context.store.transact(state=>{
+     const e=state.reportDeliveries[key];
+     Object.assign(e,{messageId:ids[0],messageIds:ids,deliveryRetry:undefined,partCount:ids.length,deliveredAt:new Date().toISOString(),failures:0,retryAt:0});
+     delete e.workbookLayoutIssue;delete e.workbookLayoutReason;delete e.attachmentTooLarge;delete e.error;
+     recordJointReceipt(state,key,entry);
+    });
+    if(ordinary&&prepared.parts.some(p=>p.longFields))refresh=true;
    }finally{await prepared.close();}
   }catch(error){
    if(ordinary)refresh=true;
-   await this.context.store.transact(state=>{const e=state.reportDeliveries[key];if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';deliveryFailure('reportDeliveries',e,entry,error);reflectLookupFailure(state,key,entry);if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='成品超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}if(error.code==='DELIVERY_WORKBOOK_LAYOUT'){e.workbookLayoutIssue=true;e.error='合并工作簿需要确认工作表布局，已保留全部源表。';}});
+   await this.context.store.transact(state=>{
+    const e=state.reportDeliveries[key];
+    if(!e||deliveryFingerprint('reportDeliveries',e)!==deliveryFingerprint('reportDeliveries',entry))return;
+    e.failures=(e.failures??0)+1;e.retryAt=Date.now()+Math.min(300000,5000*2**Math.min(e.failures,6));
+    e.error='文件发送或校验未通过；保留文件并等待重试，不重新查询数据库';
+    deliveryFailure('reportDeliveries',e,entry,error);reflectLookupFailure(state,key,entry);
+    if(error.code==='DELIVERY_ATTACHMENT_TOO_LARGE'){e.attachmentTooLarge=true;e.error='成品超过飞书单附件容量，完整文件已保留，待维护者选择受控交付方式';}
+    if(error.code==='DELIVERY_WORKBOOK_LAYOUT'){
+     e.workbookLayoutIssue=true;
+     e.workbookLayoutReason=['references','tabs','columns','header','detail','shape','record'].includes(error.layoutReason)?error.layoutReason:'unknown';
+     e.error='工作簿校验未通过，已保留全部源表。';
+    }
+   });
   }finally{
    // Card edits have their own outbox. They can never cause another file send.
    await refreshLookupCards(this.context,key,entry,{ordinary:refresh}).catch(()=>console.error('[report] card refresh incomplete'));
@@ -203,7 +221,7 @@ export class ReportDelivery {
    throw Error('已上传文件或接收范围发生变化');
   if(!checkpoint){
    await checkCurrent();
-   checkpoint={sha256:part.sha256,part:{name:part.name,bytes:part.bytes,sha256:part.sha256},audience,upload:await feishu.uploadReportLink(part,options)};
+   checkpoint={sha256:part.sha256,part:{name:part.name,bytes:part.bytes,sha256:part.sha256,...(part.longFields?{longFields:part.longFields}:{})},audience,upload:await feishu.uploadReportLink(part,options)};
    await this.context.store.transact(state=>{checkState(state);state.reportDeliveries[key].cloudUpload=checkpoint;});
   }
   await checkCurrent();

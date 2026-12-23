@@ -82,3 +82,30 @@ test('a two-table delivery edits the existing question during packaging, after f
  assert.equal(ids.length,2);assert.equal(ids[0],ids[1]);assert.equal(e.messageId,'om_verified');
  assert.equal(views.at(-1)[0],'green');
 });
+
+test('workbook failure and recovery show safe reasons and verified detail links only for this round',()=>{
+ const {state,q,e}=fixture(),view=()=>JSON.stringify(questionView(state,q.id).card);
+ e.workbookLayoutIssue=true;e.workbookLayoutReason='detail';
+ assert.match(view(),/长字段明细未能完整还原/);
+ e.workbookLayoutReason='private-value';assert.doesNotMatch(view(),/private-value/);
+ e.parts=[{messageId:'om_1',longFields:{sheet:'长字段明细',cells:4,pages:2,rows:3456}}];
+ assert.doesNotMatch(view(),/3,456/);
+ e.messageId='om_1';assert.match(view(),/3,456/);assert.match(view(),/及其续页/);
+ e.sourceJobId='different';assert.doesNotMatch(view(),/3,456/);
+ e.sourceJobId='J';e.questionGeneration++;assert.doesNotMatch(view(),/3,456/);
+ e.questionGeneration--;e.superseded=true;assert.doesNotMatch(view(),/3,456/);
+});
+
+test('resuming the exact held layout record clears stale flags only after the receipt fence',async()=>{
+ const {resumeDelivery,deliveryFingerprint}=await import('../src/shared/delivery-retry.js');
+ const {state,e}=fixture(),group='reportDeliveries',key='F';
+ Object.assign(e,{workbookLayoutIssue:true,workbookLayoutReason:'shape',error:'old',failures:1});
+ deliveryFailure(group,e,e,{code:'DELIVERY_WORKBOOK_LAYOUT'});
+ const fingerprint=deliveryFingerprint(group,e);
+ assert.throws(()=>resumeDelivery(state,{group,key,fingerprint:'wrong'}));
+ assert.equal(e.workbookLayoutIssue,true);
+ resumeDelivery(state,{group,key,fingerprint});
+ assert(!e.workbookLayoutIssue&&!e.workbookLayoutReason&&!e.error&&!e.messageId);
+ assert.equal(state.adminAudit.at(-1).prior.state,'attention');
+ assert.equal(deliveryFingerprint(group,e),fingerprint);
+});

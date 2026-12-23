@@ -138,12 +138,15 @@ export function questionView(state, questionId, projects = {}) {
       preparing:['blue','文件交付中','数据已核对，正在生成、核验或发送文件。收到发送回执后会更新本卡。'],
       retry:['blue','文件等待重试','文件尚未全部发出，系统将自动重试。已核对的数据会保留。'],
       attention:['orange','文件待复核','文件尚未全部发出。已保留核对结果和发送记录，等待维护者复核。'],
-      layout:['orange','文件待交付','完整源表已核验并保留。合成 Excel 需要核对工作表布局。'],
+      layout:['orange','文件待交付',layoutNotice(state,q)],
       capacity:['orange','文件待交付','完整文件已核验并保留。成品超过飞书单附件容量，维护者需确认其他受控交付方式。']
     }[fileDeliveryBlock];
     card.header.template=template;
     card.header.subtitle.content=q.id+' · '+label;
     card.body.elements.unshift({tag:'markdown',content});
+  } else if(!q.prd){
+    const notice=longFieldsNotice(state,q,job?.id);
+    if(notice)card.body.elements.unshift({tag:'markdown',content:notice});
   }
   const prdAnswerVersion = prdFormVersion(q, job);
   const prdClarification = Boolean(prdAnswerVersion && (q.prd.intake || needsPrdAnswer(job)));
@@ -274,6 +277,27 @@ function comparisonDisplay(state,q,jobId){
   if(e.messageId)return e.jointKeys&&e.publishedWorkbook?'sent':null;
   return e.lookupIssue??(e.lookupOffer?'pending':null);
 }
+function layoutNotice(state,q){
+  const entry=Object.values(state.reportDeliveries??{}).find(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&!e.messageId&&e.workbookLayoutIssue);
+  const reasons={
+    record:'单条源记录超过合并读取容量，需要复核该记录的读取方式。',
+    references:'存在重名工作表，自动改名可能改变跨表公式引用。',
+    tabs:'合并后的工作表名称或顺序与源表不一致。',
+    header:'列标题超过 Excel 单元格容量，需要缩短标题并重新核验。',
+    columns:'列数超出 Excel 工作表容量，需要调整分表方式。',
+    shape:'工作表行数、列数或回读内容与源表不一致。',
+    detail:'长字段明细未能完整还原，需核对原表与分段内容。'
+  };
+  const cause=Object.hasOwn(reasons,entry?.workbookLayoutReason)?reasons[entry.workbookLayoutReason]:'工作簿合并未通过校验。';
+  return cause+'完整源表已保留，文件尚未发出。';
+}
+function longFieldsNotice(state,q,jobId){
+  const entry=Object.values(state.reportDeliveries??{}).find(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&
+    (e.dispatchJobId??e.sourceJobId)===jobId&&!e.superseded&&e.messageId&&e.parts?.some(p=>p.messageId===e.messageId&&p.longFields));
+  const d=entry?.parts.find(p=>p.messageId===entry.messageId)?.longFields;
+  if(!d||!/^长字段明细(?: \d+)?$/.test(d.sheet)||![d.cells,d.rows,d.pages].every(n=>Number.isSafeInteger(n)&&n>0))return '';
+  return 'Excel 已发出。'+d.cells+' 个超长单元格已无损展开为 '+d.rows.toLocaleString('zh-CN')+' 行，原表行数不变。按原单元格中的「关联标识」在「'+d.sheet+'」'+(d.pages>1?'及其续页':'')+'筛选，按序号查看完整内容。';
+}
 function reportDeliveryBlock(state,q) {
   const pending=Object.values(state.reportDeliveries??{}).filter(e=>e.questionId===q.id&&e.questionGeneration===q.generation&&!e.superseded&&!e.messageId);
   if(pending.some(e=>e.workbookLayoutIssue))return 'layout';
@@ -288,7 +312,8 @@ function reportDeliveryBlock(state,q) {
 }
 function sourceVersion(state, id) {
   const q = state.questions[id];
-  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, reportDeliveryBlock(state,q), comparisonDisplay(state,q,questionJob(state,id)?.id), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.designDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
+  const block=reportDeliveryBlock(state,q),jobId=questionJob(state,id)?.id;
+  return createHash('sha256').update(JSON.stringify([q.generation, q.latestTurnId, block, block==='layout'?layoutNotice(state,q):longFieldsNotice(state,q,jobId),comparisonDisplay(state,q,jobId), q.prd?.delivery?.updatedAt, q.prd?.previewDelivery?.updatedAt, q.prd?.designDelivery?.updatedAt, q.prd?.intake, q.sequenceDocument?.phase,q.sequenceDocument?.url,
     // Heartbeats/progress may arrive during name lookup. They must not starve
     // publication; question rounds, status and accepted results still fence it.
     state.jobs.filter((j) => j.questionId === id).map((j) => [j.id, j.status, j.stage, j.nextJobId, jobActionVersion(j), j.result]),

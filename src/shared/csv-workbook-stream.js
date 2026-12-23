@@ -7,9 +7,10 @@ import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {createHash} from 'node:crypto';
 import {reportCsvRecord} from './report-revision.js';
+import {exceedsCell} from './workbook-long-fields.js';
 
-const rowsPerSheet=1048575, columns=16384, maxCell=32767;
-const layout=message=>Object.assign(Error(message),{code:'DELIVERY_WORKBOOK_LAYOUT'});
+const rowsPerSheet=1048575, columns=16384;
+const layout=(message,layoutReason='shape')=>Object.assign(Error(message),{code:'DELIVERY_WORKBOOK_LAYOUT',layoutReason});
 const invalid=()=>{throw layout('工作表内容、行号、列号或边界与原文件不符');};
 const letters=i=>{let s='';while(i){i--;s=String.fromCharCode(65+i%26)+s;i=Math.floor(i/26);}return s;};
 const entity={'&':'&amp;','<':'&lt;','>':'&gt;','\r':'&#13;'};
@@ -45,16 +46,21 @@ export async function planCsvSheets(f,records,reserve,label,maxRows=rowsPerSheet
 const opts=name=>({name,date:stamp,mode:0o600});
 async function* render(plan,sheet,style){
  if(sheet.first){
-  plan.input=plan.records(plan.file)[Symbol.asyncIterator]();
+  plan.input=(plan.rows?plan.rows():plan.records(plan.file))[Symbol.asyncIterator]();
   const first=await plan.input.next();if(first.done)throw layout('合并工作簿缺少已核验表头');
-  plan.header=reportCsvRecord(first.value,{first:true});
+  plan.header=plan.rows?first.value:reportCsvRecord(first.value,{first:true});
  }
  const h=plan.header,digest=hash(),cols=h.map((_,i)=>letters(i+1));
- if(!h.length||h.length>columns)throw layout('表格列数超过 Excel 容量');
+ if(!h.length||h.length>columns)throw layout('表格列数超过 Excel 容量','columns');
+ if(h.some(exceedsCell))throw layout('工作表表头超过 Excel 单元格容量','header');
  const range='A1:'+cols.at(-1)+(sheet.count+1);
- const widths=h.map((title,i)=>'<col min="'+(i+1)+'" max="'+(i+1)+'" width="'+Math.max(18,Math.min(50,Array.from(title).length*2+7))+'" customWidth="1"/>').join('');
+ const widths=h.map((title,i)=>{
+  const min=sheet.longColumns?.has(i)?44:plan.rows&&title==='原始内容'?56:plan.rows&&['名称（name）','原字段'].includes(title)?42:18;
+  return '<col min="'+(i+1)+'" max="'+(i+1)+'" width="'+Math.max(min,Math.min(50,Array.from(title).length*2+7))+'" customWidth="1"/>';
+ }).join('');
  sheet.range=range;sheet.columns=cols;
- sheet.head='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="'+namespace+'"><dimension ref="'+range+'"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="16"/><cols>'+widths+'</cols><sheetData>';
+ const pane=plan.rows?'xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight"':'ySplit="1" topLeftCell="A2" activePane="bottomLeft"';
+ sheet.head='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="'+namespace+'"><dimension ref="'+range+'"/><sheetViews><sheetView workbookViewId="0"><pane '+pane+' state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="16"/><cols>'+widths+'</cols><sheetData>';
  sheet.tail='</sheetData><autoFilter ref="'+range+'"/></worksheet>';
  sheet.style=style?' s="'+style+'"':'';
  let block=sheet.head;
@@ -62,14 +68,15 @@ async function* render(plan,sheet,style){
   let row=h;
   if(n!==1){
    const next=await plan.input.next();if(next.done)invalid();
-   row=reportCsvRecord(next.value,{first:false});
+   row=plan.rows?next.value:reportCsvRecord(next.value,{first:false});
   }
   if(row.length!==cols.length)invalid();
+  if(n!==1)plan.relocate?.(sheet,n,row);
   digest.update(JSON.stringify(row)+'\n');
   block+='<row r="'+n+'"'+(n===1?' ht="26" customHeight="1"':'')+'>';
   for(let c=0;c<row.length;c++){
    const text=row[c];
-   if(text.length>maxCell)throw layout('单元格内容超过 Excel 字符容量');
+   if(exceedsCell(text))throw layout('单元格内容超过 Excel 容量',plan.rows||plan.relocate?'detail':'expand');
    if(!text)continue;
    block+='<c r="'+cols[c]+n+'" t="str"'+(n===1?sheet.style:'')+'><v>'+encodeSheetText(text)+'</v></c>';
   }
@@ -109,6 +116,7 @@ async function verifySheet(file,sheet){
     previous=c;p=cell.lastIndex;row[c]=decodeSheetText(parsed[4]);
    }
    if(p!==last)invalid();
+   if(n!==1)sheet.verifyRow?.(row);
    digest.update(JSON.stringify(row)+'\n');start=last+6;
   }
   pending=pending.slice(start);
@@ -175,4 +183,5 @@ export async function writeCsvWorkbook({target,shell,plans,maxBytes=Infinity}){
   if(part)await verifySheet(e,part.sheet);
   else if(!retained.has(e.path)||hash().update(await e.buffer()).digest('hex')!==retained.get(e.path))invalid();
  }
+ return plans.find(p=>p.receipt)?.receipt();
 }
