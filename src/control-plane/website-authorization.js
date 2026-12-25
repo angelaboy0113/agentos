@@ -1,4 +1,5 @@
 import {websiteExcluded} from '../shared/website-exclusions.js';
+import {websiteApplication} from '../shared/website-application.js';
 import {assertTaskReadScope,loadIntegrationProjects} from '../shared/integration-peers.js';
 import {loadEnvironments,verifyApprovedPlan,planQuery} from '../shared/environment-access.js';
 import {assertSourceRuntimeTier} from '../shared/source-environments.js';
@@ -32,6 +33,16 @@ export async function authorizeWebsiteRequest(context,initial,waiting,request){
  const cfg=await loadEnvironments();
  const url=typeof request?.url==='function'?request.url():request?.url;
  if(websiteExcluded(cfg,active,cfg.environments[active?.environmentId]?.baseUrl,active?.websiteTarget,url))return false;
+ const type=typeof request?.resourceType==='function'?request.resourceType():request?.resourceType;
+ const entry=cfg.environments[active?.environmentId];
+ if(type==='document'&&entry?.applicationRoot&&URL.canParse(url)){
+  const page=new URL(url);
+  if(page.origin===new URL(entry.baseUrl).origin){
+   page.search='';page.hash='';
+   const app=websiteApplication(cfg,entry.projectId,entry.tier,page.href);
+   if(app&&app.environmentId!==active.environmentId)return false;
+  }
+ }
  if(current.status==='awaiting_clarification'&&current.result?.browserLoginRequired){
   await renewWaitingWebsitePlan(context,current,cfg);
   // Network policy still restricts origin, auth/read endpoints, methods and mutation payloads.

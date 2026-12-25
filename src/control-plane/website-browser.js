@@ -25,7 +25,7 @@ import {BrowserInputError,validateBrowserTool,websitePageLocation,websitePageRou
 import { chromium } from 'playwright';
 import { mkdir, chmod,readFile,writeFile,rm } from 'node:fs/promises';
 import path from 'node:path';
-import { websiteSessionKey, websiteNavigationTarget, websiteReadRecoveryTarget, websiteRequestAllowed, websiteRequestBoundary, websiteStaticResourceAllowed, websiteImageResourceAllowed, websitePdfAttachmentTarget, reviewedPathMatches, cleanWebsiteText,websiteLoginPreferenceAllowed,websiteLoginReadAllowed } from '../shared/website-policy.js';
+import { websiteBrowserSessionKey, websiteNavigationTarget, websiteReadRecoveryTarget, websiteRequestAllowed, websiteRequestBoundary, websiteStaticResourceAllowed, websiteImageResourceAllowed, websitePdfAttachmentTarget, reviewedPathMatches, cleanWebsiteText,websiteLoginPreferenceAllowed,websiteLoginReadAllowed } from '../shared/website-policy.js';
 
 const transientStaticStatuses = new Set([408, 500, 502, 503, 504]);
 const transientStaticErrors = new Set(['ECONNRESET','ECONNREFUSED','EPIPE','ETIMEDOUT','EAI_AGAIN',
@@ -84,7 +84,7 @@ export class WebsiteBrowser {
   return [...(state.readTimeouts?.values()??[])];
  }
  async session(e) {
-  const key=websiteSessionKey(e.projectId,e.tier,e.baseUrl);
+  const key=websiteBrowserSessionKey(e);
   if(this.contexts.has(key))return this.contexts.get(key);
   if(this.opening.has(key))return this.opening.get(key);
   const p=(async()=>{
@@ -160,7 +160,7 @@ export class WebsiteBrowser {
   const initialTarget=websiteNavigationTarget(job.environmentAccess?.websiteTarget??e.baseUrl,e.baseUrl,e.queries?.[job.environmentAccess?.queryId]?.readEndpoints??[]);
   if(this.pages.has(job.id)){
    const existing=this.pages.get(job.id);
-   if(existing.page.isClosed()||existing.crashed||websiteSessionKey(e.projectId,e.tier,e.baseUrl)!==websiteSessionKey(existing.environment.projectId,existing.environment.tier,existing.environment.baseUrl)||e.baseUrl!==existing.environment.baseUrl||initialTarget!==existing.initialTarget)await this.release(job.id);
+   if(existing.page.isClosed()||existing.crashed||websiteBrowserSessionKey(e)!==websiteBrowserSessionKey(existing.environment)||e.baseUrl!==existing.environment.baseUrl||initialTarget!==existing.initialTarget)await this.release(job.id);
    else {existing.job=job;existing.environment=e;return existing;}
   }
   const session=await this.session(e),page=await session.context.newPage();
@@ -240,7 +240,7 @@ export class WebsiteBrowser {
   }
   if(state.loginRequired&&s.authResult&&!state.verificationRequired&&!state.passwordChangeRequired)Object.assign(state,s.authResult);
   if(state.loginRequired){s.waiting=true;s.sawLogin=true;if(s.bootstrapFailure&&!state.credentialRejected&&!state.verificationRequired&&!state.passwordChangeRequired){const code=s.bootstrapFailure.status;Object.assign(state,code===429?{loginState:'rate_limited',rateLimited:true}:code>=500?{loginState:'service_error',serviceUnavailable:true}:{loginState:'request_error',requestFailed:true});}}
-  else if(state.pageReady){if(s.waiting&&s.sawLogin)s.reloadAfterLogin=s.restoreTarget===true&&s.page.url()!==s.initialTarget;s.waiting=false;s.credentialAttempted=false;s.authResult=null;s.bootstrapFailure=null;s.renewalAttempted=false;}
+  else if(state.pageReady){if(s.waiting&&s.sawLogin)s.reloadAfterLogin=s.restoreTarget===true&&s.page.url()!==(s.currentReadTarget??s.initialTarget);s.waiting=false;s.credentialAttempted=false;s.authResult=null;s.bootstrapFailure=null;s.renewalAttempted=false;}
   if(s.blockedLoginReads.size&&state.loginRequired&&!state.credentialRejected)state.blockedRequests=[...s.blockedLoginReads].slice(-8);
   return {...state,diagnostic:{credentialAttempted:s.credentialAttempted===true,authRequestObserved:s.authPostSeen===true,authResult:s.authResult?.loginState??null,blockedRequests:[...s.blockedLoginReads].slice(-8),bootstrapFailure:s.bootstrapFailure??null}};
  }
@@ -275,6 +275,10 @@ export class WebsiteBrowser {
    try{await s.blankRecovery;}finally{s.blankRecovery=null;}
   }
   let status=await this.loginStatus(s);
+  if(!s.operation&&!s.loginRecovery&&status.loginState==='loading'&&s.pageErrors?.has('SyntaxError')){
+   s.loginRecovery=this.recoverBlankScript(s,status);
+   try{status=await s.loginRecovery;}finally{s.loginRecovery=null;}
+  }
   if(status.loginState==='loading'&&!s.operation&&!s.loginRecovery&&s.pendingReads?.size===0&&s.blockedResources?.size===0&&s.resourceFailures?.size===0&&Date.now()-s.lastReadActivity>1500&&Date.now()-(s.quietLoginRecoveryAt??0)>30000){
    s.quietLoginRecoveryAt=Date.now();s.loginRecovery=this.perform(s,'browser_recover',{});
    try{await s.loginRecovery;}finally{s.loginRecovery=null;}
@@ -324,7 +328,7 @@ export class WebsiteBrowser {
  async submitCredentials(job,e,cred,{force=false}={}){
   if(!await this.authorize(job,true,{url:()=>e.baseUrl,method:()=> 'GET',resourceType:()=> 'document'}))throw new Error('当前任务没有有效网站登录范围');
   const opened=this.pages.get(job.id);
-  if(opened&&(websiteSessionKey(e.projectId,e.tier,e.baseUrl)!==websiteSessionKey(opened.environment.projectId,opened.environment.tier,opened.environment.baseUrl)||opened.environment.baseUrl!==e.baseUrl))throw new Error('凭据目标与已打开的任务登录范围不一致；本次未导航或填写');
+  if(opened&&(websiteBrowserSessionKey(e)!==websiteBrowserSessionKey(opened.environment)||opened.environment.baseUrl!==e.baseUrl))throw new Error('凭据目标与已打开的任务登录范围不一致；本次未导航或填写');
   const s=await this.state(job,e);
   const current=new URL(s.page.url()),base=new URL(e.baseUrl),prefix=base.pathname.replace(/\/$/,'');
   const authPath=/\/(?:login|signin|sign-in|authenticate|auth|captcha|verify)(?:[/?#]|$)/i.test(current.pathname+current.hash);
@@ -359,6 +363,26 @@ export class WebsiteBrowser {
   const previous=s.operation??Promise.resolve();
   const operation=previous.catch(()=>{}).then(async()=>{if(tool!=='browser_frames'&&tool!=='browser_frame'&&tool!=='browser_recover'&&tool!=='browser_diagnostics'&&tool!=='browser_navigate')await assertWebsiteFrame(s);const result=await (['connection','browser_open','browser_snapshot','browser_read','browser_assets','browser_inspect','browser_frames'].includes(tool)?this.readAcrossNavigation(s,()=>this.perform(s,tool,args)):this.perform(s,tool,args));if(tool!=='browser_frames'&&tool!=='browser_recover'&&tool!=='browser_diagnostics'&&tool!=='browser_navigate')await assertWebsiteFrame(s);return result;});s.operation=operation;
   try{return await operation;}finally{if(s.operation===operation)s.operation=null;}
+ }
+ async recoverBlankScript(s,status){
+  // Only the untouched, exact startup document can be retried. A transient
+  // script parse error can leave an empty shell even with an HTTP 200.
+  const target=s.pendingLoginLanding??s.initialTarget;
+  if(status.loginRequired||status.loginState!=='loading'||!s.pageErrors?.has('SyntaxError')||
+     s.dom||s.lastReadAction||s.lastQueryAction||s.pendingReads.size||s.page.url()!==target||
+     s.staticRecoveryTargets.has(target)||s.currentReadTarget&&s.currentReadTarget!==target)return status;
+  const blank=await s.page.evaluate(()=>document.readyState==='complete'&&!!document.body&&
+   !document.body.innerText.trim()&&!document.querySelector('iframe,form,input,button,textarea,canvas,video,img,svg,[contenteditable]'));
+  if(!blank)return status;
+  websiteNavigationTarget(target,s.environment.baseUrl,s.environment.queries?.[s.job.environmentAccess?.queryId]?.readEndpoints??[]);
+  if(!await this.authorize(s.job,false,{url:()=>target,method:()=> 'GET',resourceType:()=> 'document'}))return status;
+  if(s.page.url()!==target||s.pendingReads.size||s.staticRecoveryTargets.has(target))return status;
+  s.staticRecoveryTargets.add(target);
+  s.refs.clear();s.frameRefs?.clear();s.assets?.clear();s.observedScripts.clear();
+  s.lastRecovery={at:new Date().toISOString(),kind:'blank-script-reloaded',target:websitePageLocation(target)};
+  pageDiagnostic(s,{kind:'blank-script-reloaded',source:target,name:'SyntaxError'});
+  await s.page.goto(target,{waitUntil:'domcontentloaded',timeout:30000});
+  return this.loginStatus(s);
  }
  async recoverStaticDocument(s,status){
   if(!status||status.loginRequired||status.loginState==='access_denied'||s.dom||s.pendingReads.size
@@ -401,6 +425,39 @@ export class WebsiteBrowser {
   s.lastRecovery={at:new Date().toISOString(),kind:'verified-read-landing',target:websitePageLocation(target)};
   return this.loginStatus(s);
  }
+ async detachPreviousDocument(s,previous,reads) {
+  if(await s.page.evaluate(()=>performance.timeOrigin)===previous)return false;
+  // Old document reads cannot supply this document's answer or keep its guard
+  // pending. Detach local observations; do not claim the backend query stopped.
+  for(const request of reads){s.detachedReads.add(request);s.pendingReads.delete(request);}
+  s.lastReadDetach={at:new Date().toISOString(),supersededPendingReads:reads.size,serverCancellationConfirmed:false};
+  s.lastReadAction=null;s.lastQueryAction=null;
+  return true;
+ }
+ async restoreLoginTarget(s) {
+  const rules=s.environment.queries?.[s.job.environmentAccess?.queryId]?.readEndpoints??[];
+  const target=websiteNavigationTarget(s.currentReadTarget??s.initialTarget,s.environment.baseUrl,rules);
+  if(!await this.authorize(s.job,false,{url:()=>target,method:()=> 'GET',resourceType:()=> 'document'}))
+   throw Error('原任务的登录后目标授权已失效');
+  // Never replay a click or form submission. An old element handle, frame or
+  // script cannot identify an element in the newly authenticated document.
+  s.dom=null;s.refs.clear();s.frameRefs?.clear();s.assets?.clear();s.observedScripts.clear();
+  if(s.page.url()!==target){
+   const priorReads=new Set(s.pendingReads),priorDocument=await s.page.evaluate(()=>performance.timeOrigin);
+   try{
+    await s.page.goto(target,{waitUntil:'domcontentloaded',timeout:30000});
+   }catch(error){
+    // A slow script may delay DOMContentLoaded after a successful commit.
+    // The old dashboard or an unrelated redirect cannot satisfy this check.
+    if(error.name!=='TimeoutError'||s.page.url()!==target)throw error;
+    pageDiagnostic(s,{kind:'navigation-timeout',source:target,name:error.name});
+   }
+   await this.detachPreviousDocument(s,priorDocument,priorReads);
+  }
+  s.reloadAfterLogin=false;
+  s.pendingLoginLanding=target;
+  return this.loginStatus(s);
+ }
  async perform(s,tool,args){
   if(tool==='browser_diagnostics')return websiteDiagnostics(s);
   if(tool==='browser_frames')return websiteFrames(s);
@@ -409,17 +466,10 @@ export class WebsiteBrowser {
    let target;try{target=websiteNavigationTarget(args.url,s.environment.baseUrl,s.environment.queries?.[s.job?.environmentAccess?.queryId]?.readEndpoints??[]);}catch{throw new BrowserInputError('BROWSER_ARGUMENTS','目标地址未通过同应用只读校验；使用已观察到的菜单或源码地址，不能传凭据、修改动作或其它应用地址。');}
    if(!await this.authorize(s.job,s.waiting,{url:()=>target,method:()=> 'GET',resourceType:()=> 'document'}))throw Error('原任务页面导航范围已失效');
    const priorReads=new Set(s.pendingReads),priorDocument=await s.page.evaluate(()=>performance.timeOrigin);
-   s.currentReadTarget=target;s.restoreTarget=true;s.dom=null;s.frameRefs=new Map();
+   s.currentReadTarget=target;s.restoreTarget=true;s.reloadAfterLogin=false;s.pendingLoginLanding=null;s.dom=null;s.frameRefs=new Map();
    // Navigation only: never replay the query, login submission or business action.
    await s.page.goto(target,{waitUntil:'domcontentloaded',timeout:30000});
-   const documentChanged=await s.page.evaluate(()=>performance.timeOrigin)!==priorDocument;
-   if(documentChanged){
-    // Old document reads cannot supply this document's answer or keep its guard
-    // pending. Detach local observations; do not claim the backend query stopped.
-    for(const request of priorReads){s.detachedReads.add(request);s.pendingReads.delete(request);}
-    s.lastReadDetach={at:new Date().toISOString(),supersededPendingReads:priorReads.size,serverCancellationConfirmed:false};
-    s.lastReadAction=null;s.lastQueryAction=null;
-   }
+   const documentChanged=await this.detachPreviousDocument(s,priorDocument,priorReads);
    return {...await this.snapshot(s),...await this.loginStatus(s),navigation:{requested:websitePageLocation(target),requestedRoute:websitePageRoute(target),actual:websitePageLocation(s.page.url()),actualRoute:websitePageRoute(s.page.url()),targetMatched:s.page.url()===target,readOnly:true,documentChanged,...(documentChanged?s.lastReadDetach:{})}};
   }
   const blank=s.page.url()==='about:blank';
@@ -436,13 +486,20 @@ export class WebsiteBrowser {
   if(tool==='browser_assets')return readWebsiteAsset(s,args,this.authorize,this.publicFetch);
   login??=await this.loginStatus(s);
   if(['connection','browser_open','browser_snapshot'].includes(tool))login=await this.recoverReadLanding(s,login);
+  if(s.reloadAfterLogin&&login.pageReady)login=await this.restoreLoginTarget(s);
+  if(['connection','browser_open','browser_snapshot'].includes(tool))login=await this.recoverBlankScript(s,login);
   if(login.loginRequired){await s.page.bringToFront();return {loginRequired:true,...(login.privateLoginRequired?{privateLoginRequired:true}:{}),stage:'等待网站登录',message:'登录后自动继续原问题，无需回复继续。'};}
   if(login.loginState==='access_denied')return {stage:'站点拒绝访问，业务页面未就绪',loginState:login.loginState,
    pageStatus:'access_denied',url:websitePageLocation(s.page.url()),route:websitePageRoute(s.page.url()),
    partial:true,pageText:'',controls:[],diagnostic:websiteDiagnostics(s),message:'查看同任务页面诊断中的实际受阻初始化请求或应用授权；拒绝页不能作为真实业务页面截图。'};
+  if(s.pendingLoginLanding&&login.pageReady){
+   if(s.page.url()!==s.pendingLoginLanding)return {partial:true,pageStatus:'target_mismatch',pageText:'',controls:[],
+    url:websitePageLocation(s.page.url()),requested:websitePageLocation(s.pendingLoginLanding),
+    message:'登录后跳转到了其他页面。请核对当前地址和实际菜单，再用 browser_navigate 打开原目标，不能用当前页代替。'};
+   s.pendingLoginLanding=null;
+  }
   if(tool==='browser_screenshot')return this.screenshot(s,args);
   if(!login.pageReady)return {diagnostic:{blockedResources:[...s.blockedResources],resourceFailures:[...s.resourceFailures],pageErrorCategories:[...s.pageErrors],pendingReads:s.pendingReads.size,readOnly:true},loginState:login.loginState,stage:'页面尚未就绪',pageStatus:'loading',url:websitePageLocation(s.page.url()),route:websitePageRoute(s.page.url()),partial:true,pageText:'',controls:[],...(s.lastRecovery?{recovery:s.lastRecovery}:{}),message:'尚未取得可见业务内容，不能认定登录成功或页面正常。'};
-  if(s.reloadAfterLogin){s.reloadAfterLogin=false;await s.page.goto(s.currentReadTarget??s.initialTarget,{waitUntil:'domcontentloaded'});}
   if(tool==='browser_read')return this.readVisible(s,args);
   if(tool==='connection'||tool==='browser_open'||tool==='browser_snapshot'||tool==='browser_recover')return {...await this.snapshot(s),...(s.lastRecovery?{recovery:s.lastRecovery}:{})};
   if(tool==='browser_key'&&args.ref==='page'){await s.page.keyboard.press('Escape');return this.snapshot(s);}

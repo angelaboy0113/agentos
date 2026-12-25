@@ -1,5 +1,7 @@
 # AgentOS 文件、数据与日志位置
 
+多页登录在私有环境清单中记录应用根、凭据引用和选定的只读接口约束。新审核的根使用 `applicationSession: "reviewed-root-v1"`，以项目、运行环境、来源、应用根路径和凭据引用派生 `website-sessions` 下的目录。旧配置继续使用原会话目录。每个任务的 `websiteTarget` 保存在本机授权范围内，浏览器标签、页面引用与查询结果按任务隔离。审核材料、暂存清单和备份均保留在私有目录，不进 Git。详见[操作步骤](login-navigation.md#同一应用的多页登录)。
+
 [联合工作簿](verified-workbook-followup.md)沿用每个任务的 `exports` 目录。输入配方和范围随数据集保存。源表单元格、分类明细与复算记录均按原任务归属隔离。待投递项保留原审阅文件及 `publishedWorkbook`，领取发送的成员记录发送进度，所有成员复用同一飞书回执。投递副本不再作为新候选。保留与清理沿用原任务规则。
 
 [报表接续记录](bounded-report-execution.md)在数据目录的 `exports/<任务号>/` 下，与任务证据一起备份。持久目录包括 `datasets`、`report-progress`、`pending-reports`。数据目录下的 `report-work-slots` 为进程锁，工作盘中的匿名索引可重建。

@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdir,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {stateView} from '../shared/state-view.js';
-import {websiteSessionKey} from '../shared/website-policy.js';
+import {websiteBrowserSessionKey} from '../shared/website-policy.js';
 import {isEnvironmentOwner,loadEnvironments} from '../shared/environment-access.js';
 import {messageIdOf} from './live-cards.js';
 
@@ -13,7 +13,7 @@ export class RemoteLoginQr {
  binding(job,e){
   const profile=job.originProfile,owner=this.context.projects.humanIdentities?.groupOwner?.[profile];
   if(e.loginNavigation?.remoteQr!==true||!profile||!owner||!(this.context.projects.ownerOpenIdsByProfile?.[profile]??[]).includes(owner)||!isEnvironmentOwner(e,{profile,senderId:owner}))return null;
-  const session=websiteSessionKey(e.projectId,e.tier,e.baseUrl);
+  const session=websiteBrowserSessionKey(e);
   return {profile,owner,session,key:createHash('sha256').update(JSON.stringify([profile,owner,session,e.baseUrl,e.credentialRef])).digest('hex')};
  }
  async observe(job,e,status){

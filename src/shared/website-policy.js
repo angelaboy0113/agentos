@@ -9,18 +9,27 @@ export function websiteUrl(input) {
  if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||(u.hostname==='localhost'||u.hostname.endsWith('.localhost'))||/^(127\.|0\.|169\.254\.|\[?::1\]?)/.test(u.hostname)) throw new Error('网页入口必须是不含凭据的业务HTTP(S)地址，不能是本机管理或链路本地地址');
  u.hash=''; return u.toString();
 }
+const rejectNavigation=()=>Object.assign(new Error('网页目标地址未通过只读校验'),{code:'BROWSER_NAVIGATION_SCOPE',statusCode:400,queryDiagnostic:{code:'WEBSITE_TARGET_INVALID',reason:'本次页面地址无效、含凭据/写操作，或超出原应用范围。',correction:'使用源码、实际菜单或页面证据中的同应用只读地址；保留经销商、期间等筛选参数，不传账号、令牌或操作指令。'}});
+// Address parsing for policy lookup only. This never grants navigation.
+export function websiteNavigationLocation(input) {
+ try {
+  const u=new URL(input),entry=new URL(u);
+  if(/[\x00-\x20\x7f]/.test(String(input)))throw rejectNavigation();
+  entry.search='';entry.hash='';websiteUrl(entry.href);
+  return u;
+ }catch{throw rejectNavigation();}
+}
 // Navigation is task scope, not an application identity or credential key.
 export function websiteNavigationTarget(input,base,readEndpoints=[]) {
- const reject=()=>Object.assign(new Error('网页目标地址未通过只读校验'),{code:'BROWSER_NAVIGATION_SCOPE',statusCode:400,queryDiagnostic:{code:'WEBSITE_TARGET_INVALID',reason:'本次页面地址无效、含凭据/写操作，或超出原应用范围。',correction:'使用源码、实际菜单或页面证据中的同应用只读地址；保留经销商、期间等筛选参数，不传账号、令牌或操作指令。'}});
  try {
-  const u=new URL(input),entry=new URL(u);if(/[\x00-\x20\x7f]/.test(String(input)))throw reject();entry.search='';entry.hash='';websiteUrl(entry.href);
-  const effective=new URL(u);if(u.hash){if(!u.hash.startsWith('#/'))throw reject();const route=new URL(u.hash.slice(1),u.origin);effective.pathname=route.pathname;effective.search=route.search;effective.hash='';}
-  for(const query of [u.searchParams,effective.searchParams])for(const [key]of query)if(/password|passwd|pwd|secret|token|authorization|cookie|credential|api.?key/i.test(key))throw reject();
-  for(const url of [u,effective]){const decoded=decodeURIComponent(url.pathname);if(decoded.includes('\\')||decoded.split('/').includes('..')||/%(?:2e|2f|5c)/i.test(decoded))throw reject();}
-  for(const url of [u,effective])if(!websiteRequestAllowed(u.origin,{url:url.href,method:'GET',resourceType:'document'},false,readEndpoints))throw reject();
-  if(base){const root=new URL(websiteUrl(base)),prefix=root.pathname.replace(/\/$/,'');if(root.origin!==u.origin||!(u.pathname===prefix||u.pathname.startsWith(prefix+'/')))throw reject();}
+  const u=websiteNavigationLocation(input);
+  const effective=new URL(u);if(u.hash){if(!u.hash.startsWith('#/'))throw rejectNavigation();const route=new URL(u.hash.slice(1),u.origin);effective.pathname=route.pathname;effective.search=route.search;effective.hash='';}
+  for(const query of [u.searchParams,effective.searchParams])for(const [key]of query)if(/password|passwd|pwd|secret|token|authorization|cookie|credential|api.?key/i.test(key))throw rejectNavigation();
+  for(const url of [u,effective]){const decoded=decodeURIComponent(url.pathname);if(decoded.includes('\\')||decoded.split('/').includes('..')||/%(?:2e|2f|5c)/i.test(decoded))throw rejectNavigation();}
+  for(const url of [u,effective])if(!websiteRequestAllowed(u.origin,{url:url.href,method:'GET',resourceType:'document'},false,readEndpoints))throw rejectNavigation();
+  if(base){const root=new URL(websiteUrl(base)),prefix=root.pathname.replace(/\/$/,'');if(root.origin!==u.origin||!(u.pathname===prefix||u.pathname.startsWith(prefix+'/')))throw rejectNavigation();}
   return u.href;
- }catch{throw reject();}
+ }catch{throw rejectNavigation();}
 }
 export function websiteReadRecoveryTarget(input, base, readEndpoints=[]) {
  const target = websiteNavigationTarget(input, base, readEndpoints);
@@ -32,6 +41,13 @@ export function websiteReadRecoveryTarget(input, base, readEndpoints=[]) {
  return target;
 }
 export const websiteSessionKey = (project,tier,url) => 'web-'+createHash('sha256').update(JSON.stringify([project,tier,new URL(websiteUrl(url)).origin])).digest('hex').slice(0,24);
+// Keep existing deployment profiles intact. A newly reviewed application has
+// one profile for its root and account, never the last tab on the same host.
+export function websiteBrowserSessionKey(entry){
+ const legacy=websiteSessionKey(entry.projectId,entry.tier,entry.baseUrl);
+ if(entry.applicationSession!=='reviewed-root-v1')return legacy;
+ return 'web-'+createHash('sha256').update(JSON.stringify([legacy,websiteUrl(entry.baseUrl),entry.credentialRef])).digest('hex').slice(0,24);
+}
 // Registration identifies the requested application entry; session storage remains origin-scoped.
 export const websiteKey = (project,tier,url) => 'web-entry-'+createHash('sha256').update(JSON.stringify([project,tier,websiteUrl(url)])).digest('hex').slice(0,24);
 const readPathIds={hexId:/^[a-f0-9]{32}$/i,objectId:/^[a-f0-9]{24}$/i,uuid:/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i,integerId:/^[0-9]{1,20}$/};

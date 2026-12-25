@@ -11,7 +11,7 @@ import { canonicalWebsite } from '../shared/website-aliases.js';
 import { mkdir, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { environmentFile, loadEnvironments, planQuery, verifyApprovedPlan } from '../shared/environment-access.js';
-import { websiteUrl, websiteKey, websiteNavigationTarget } from '../shared/website-policy.js';
+import { websiteUrl, websiteKey, websiteNavigationLocation, websiteNavigationTarget } from '../shared/website-policy.js';
 let updates=Promise.resolve();
 const polling=new WeakMap();
 export function prepareWebsiteQuery(context,job,request){
@@ -24,7 +24,9 @@ export function prepareWebsiteQuery(context,job,request){
   const cfg=await loadEnvironments();
   // Apply a host exclusion even when the proposed path would fail a later navigation check.
   if(typeof request.url==='string'&&URL.canParse(request.url))assertWebsiteAllowed(cfg,{projectId:job.projectId,tier:request.tier},request.url);
-  const target=new URL(websiteNavigationTarget(request.url)),entry=new URL(target);entry.search='';entry.hash='';
+  // Resolve the application's document-only read rules before validating
+  // the destination. An invalid target must never create a shadow entry.
+  const target=websiteNavigationLocation(request.url),entry=new URL(target);entry.search='';entry.hash='';
   const requestedUrl=canonicalWebsite(cfg,job.projectId,request.tier,entry.href,{applicationRoot:false});
   assertWebsiteAllowed(cfg,{projectId:job.projectId,tier:request.tier},requestedUrl);
   const corrected=new URL(requestedUrl);corrected.search=target.search;corrected.hash=target.hash;
@@ -38,6 +40,9 @@ export function prepareWebsiteQuery(context,job,request){
   const application=websiteApplication(cfg,job.projectId,request.tier,requestedUrl);
   const baseUrl=application?websiteUrl(application.entry.baseUrl):known?websiteUrl(known[1].baseUrl):requestedUrl,environmentId=application?.environmentId??known?.[0]??websiteKey(job.projectId,request.tier,baseUrl);
   if(cfg.environments[environmentId] && websiteUrl(cfg.environments[environmentId].baseUrl)!==baseUrl)throw new Error('网页入口登记冲突，未复用其他页面');
+  if(requestedUrl!==entry.href)websiteNavigationTarget(request.url);
+  const rules=cfg.environments[environmentId]?.queries?.investigate?.readEndpoints??[];
+  const websiteTarget=websiteNavigationTarget(corrected.href,baseUrl,rules);
   if(!cfg.environments[environmentId]){
    if(applicationActor(job))throw new Error('应用提问仅可在已登记的成员只读网页排查，不能新增网页入口');
    const owners=context.projects.ownerOpenIdsByProfile??{};
@@ -45,7 +50,6 @@ export function prepareWebsiteQuery(context,job,request){
    cfg.environments[environmentId]={projectId:job.projectId,tier:request.tier,kind:'website',baseUrl,credentialRef:environmentId,ownerOpenIdsByProfile:owners,membersRead:request.tier==='uat',queries:{investigate:{mode:'investigate',reviewed:true,description:'按原问题查看业务网页、查询与日志；不执行修改、启动或停止',maxRows:20,timeoutMs:10000,parameters:[{name:'purpose',type:'string',maxLength:200}],browser:true}}};
    const file=environmentFile();await mkdir(path.dirname(file),{recursive:true});const temp=file+'.website.tmp';await writeFile(temp,JSON.stringify(cfg,null,2)+'\n',{mode:0o600});await rename(temp,file);
   }
-  const websiteTarget=websiteNavigationTarget(corrected.href,baseUrl);
   return {environmentId,queryId:'investigate',parameters:[request.purpose],...(websiteTarget!==baseUrl?{websiteTarget}:{})};
  });updates=pending.catch(()=>{});return pending;
 }

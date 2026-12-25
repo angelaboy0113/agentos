@@ -1,5 +1,7 @@
 # Angel AgentOS
 
+[同一应用的多页登录](docs/login-navigation.md#同一应用的多页登录)可复用已核验的登录凭据和权限查询。每张卡保留自己的目标页面和筛选条件。开通时由维护者核对应用边界和接口，普通提问无需反复提供密码。
+
 [大报表分块处理与接续](docs/bounded-report-execution.md)说明如何合并重复查表、验证已保存的计算结果、定位耗时阶段和接续异常退出的任务。[导出与回执](docs/report-exports.md)包含多表合并、文本保真、交付状态和排错。
 
 [生产数据库连接与释放](docs/production-database-connections.md)说明每张卡片、每个地址和整台机器的取数上限，以及如何检查空闲占用。
