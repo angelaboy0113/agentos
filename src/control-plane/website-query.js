@@ -1,3 +1,4 @@
+import {initializationFailure} from '../shared/website-initialization.js';
 import {applicationActor} from '../shared/app-inquiry-scope.js';
 import {assertWebsiteAllowed,websiteExcluded} from '../shared/website-exclusions.js';
 import {failureDetails} from '../shared/failure-diagnostic.js';
@@ -75,6 +76,19 @@ async function resumeWebsiteLogins(context){
    if(native)await readCloudSheet(context.feishu,job,e,'connection');
    const recovery=native?null:context.websiteCredentials?.recoverLogin?await context.websiteCredentials.recoverLogin(job,e):(await context.websiteCredentials?.autoLogin(job,e),null);
    const login=native?null:await context.websiteBrowser.loginStatusFor?.(job,e);
+   if(login?.loginState==='initialization_error'&&!login.pageReady&&login.loginRequired&&!login.verificationRequired&&!login.passwordChangeRequired){
+    const plan=job.environmentAccess;
+    const failure=initializationFailure(login.websiteInitializationFailure,e,plan.queryId);
+    if(failure){
+     const deferred=await context.store.deferUnavailableWebsite(job.id,{scopeHash:plan.scopeHash,startedAt:plan.startedAt,
+       reason:'initialization_error',initializationFailure:failure});
+     if(deferred){
+      await context.websiteBrowser.release?.(job.id);
+      if(context.cards&&job.questionId){const {publishQuestion}=await import('./questions.js');await publishQuestion(context,job.questionId);}
+     }
+     continue;
+    }
+   }
    if(login)await context.remoteLoginQr?.observe(job,e,login);
    if(login&&!login.pageReady){
     const state=recovery?.loginState==='interactive_login_required'?'interactive_login_required':login.loginState==='loading'?'loading':login.passwordChangeRequired?'password_change_required':login.verificationRequired?'verification_required':login.credentialRejected?'rejected':login.rateLimited?'rate_limited':login.serviceUnavailable?'service_error':login.requestFailed?'request_error':login.blockedRequests?.length?'request_blocked':recovery?.credentialState==='unavailable'?'credential_unavailable':login.loginState??'waiting';

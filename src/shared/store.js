@@ -1,3 +1,4 @@
+import {initializationFailure,initializationSummary} from './website-initialization.js';
 import {alternativeRead} from './website-exclusions.js';
 import {requiresTabularFile} from './count-answer.js';
 import {enforceDocumentOutput} from './document-artifacts.js';
@@ -5,7 +6,7 @@ import {encodeState,decodeState,writeEncoding,sameEncoding} from './state-encodi
 import {stateDraft} from './state-draft.js';
 import {canAcknowledgeProgress} from './progress-events.js';
 import {captureRecoveryEvent} from './reception-policy.js';
-import{availableEnvironmentEvidence,canReviewAlternativeSources}from './available-evidence.js';
+import{availableEnvironmentEvidence,canReviewAlternativeSources,preserveAvailableEvidence}from './available-evidence.js';
 import{loadIntegrationProjects,assertTaskReadScope}from './integration-peers.js';
 import {comparisonTarget,requestedSourceEnvironments} from './source-comparison.js';
 import { connectionEndpoints } from './connection-endpoints.js';
@@ -391,27 +392,59 @@ export class JsonStore {
 
   async deferUnavailableWebsite(id, expected) {
     const config=await loadEnvironments();
-    return this.transact(state=>{
-      const job=requireJob(state,id);
-      if(!canReviewAlternativeSources(job,expected.reason)||job.environmentAccess.scopeHash!==expected.scopeHash)return false;
-      const plan=job.environmentAccess;
-      verifyApprovedPlan(config,plan);
+    return this.transact(async state=>{
+      const job=requireJob(state,id),plan=job.environmentAccess;
+      const initialization=expected.reason==='initialization_error';
+      if(!expected.scopeHash||plan?.scopeHash!==expected.scopeHash)return false;
+      if(!initialization&&!canReviewAlternativeSources(job,expected.reason))return false;
       const e=config.environments[plan.environmentId];
-      if(e?.kind!=='website'||e.projectId!==job.projectId||e.tier!==plan.tier)return false;
+      if(e?.kind!=='website'||e.projectId!==plan.projectId||e.tier!==plan.tier)return false;
+      const q=state.questions?.[job.questionId];
+      let failure=null;
+      if(initialization){
+        // Only the browser poller can contribute this event. A card, a model
+        // response or an old generic service_error is not login evidence.
+        if(!plan.startedAt||plan.startedAt!==expected.startedAt||!plan.approvedBy||job.status!=='awaiting_clarification'
+          ||!job.result?.browserLoginRequired||job.nextJobId||job.lease||job.events.some(x=>x.type==='cancel_requested')
+          ||(job.questionId&&!q)||q?.withdrawnAt||q?.archivedAt||q?.closedAt
+          ||(q?.senderId&&q.senderId!==job.senderId)||(q?.projectId&&q.projectId!==job.projectId)
+          ||(q?.chatId&&q.chatId!==job.chatId)||(q?.profile&&q.profile!==(job.originProfile??job.agentProfile))
+          ||(q&&state.jobs.findLast(j=>j.questionId===q.id)?.id!==id)
+          ||(q&&(state.conversations??[]).some(turn=>turn.questionId===q.id&&['queued','thinking','decided','ready'].includes(turn.status))))return false;
+        failure=initializationFailure(expected.initializationFailure,e,plan.queryId);
+        if(!failure||Date.parse(failure.observedAt)<Date.parse(plan.startedAt))return false;
+        if(e.projectId!==job.projectId)assertTaskReadScope(await loadIntegrationProjects(this.integrationProjectsFile),job,config,plan);
+      }else if(e.projectId!==job.projectId)return false;
+      verifyApprovedPlan(config,plan);
       const record={at:new Date().toISOString(),environmentId:plan.environmentId,configHash:plan.configHash,
         scopeHash:plan.scopeHash,reason:expected.reason,loginUrl:e.baseUrl,
         plan:structuredClone(plan),result:structuredClone(job.result)};
+      const repeated=failure&&job.deferredWebsiteReads?.some(x=>x.environmentId===plan.environmentId
+        &&x.configHash===plan.configHash&&x.reason===expected.reason&&x.initializationFailure?.path===failure.path
+        &&x.initializationFailure?.method===failure.method&&x.initializationFailure?.status===failure.status);
+      if(failure)record.initializationFailure=failure;
       job.deferredWebsiteReads??=[];job.deferredWebsiteReads.push(record);
+      const finding=failure?initializationSummary(failure):null;
       job.context=compactContext([...job.context,{stage:job.stage,kind:'environment_unavailable',result:{
-        outcome:'partial',summary:'补充网页来源暂不可用；已有业务证据继续保留，返回原问题核查可用来源并先交付能够核实的部分。',
-        finalMessage:`补充来源 ${e.baseUrl} 当前状态 ${expected.reason}，未获得该网站业务数据。已有取证不是该网站的替代授权。请重新审阅原始业务目标：复用本任务已核实数据，选择已授权的其它来源补足可完成部分并交付，缺少指标单列，不把某个外部平台当成默认必经步骤；用户明确要求该平台原始内容时仍说明缺口，不能冒充已访问或全部完成。`,
+        outcome:'partial',summary:finding??'补充网页来源暂不可用；已有业务证据继续保留，返回原问题核查可用来源并先交付能够核实的部分。',
+        ...(failure?{websiteInitializationFailure:failure}:{}),
+        finalMessage:finding?finding+' 请结合原问题和已有证据继续排查，优先检查已授权的源码或日志。没有获得业务页面数据，不要重复提交登录或要求用户重发密码。':`补充来源 ${e.baseUrl} 当前状态 ${expected.reason}，未获得该网站业务数据。已有取证不是该网站的替代授权。请重新审阅原始业务目标：复用本任务已核实数据，选择已授权的其它来源补足可完成部分并交付，缺少指标单列，不把某个外部平台当成默认必经步骤；用户明确要求该平台原始内容时仍说明缺口，不能冒充已访问或全部完成。`,
         unavailableSource:{environmentId:plan.environmentId,reason:expected.reason,loginUrl:e.baseUrl},
         availableEvidence:availableEnvironmentEvidence(job)}}]);
       delete job.environmentAccess;delete job.browserCheckpoint;delete job.browserResumeClaim;
       delete job.modelCheckpoint;delete job.modelRecovery;
-      job.status='queued';job.result=null;job.lease=null;job.updatedAt=record.at;
+      if(failure&&(repeated||job.taskIntent!=='analysis'||job.stage!=='developer'||!job.continuousInvestigation
+        ||job.availableSourceReviewPolicy!=='preserve-and-review-v1')){
+        // No permission for automatic source review, or no new observation.
+        // Preserve the original task without reopening a login loop.
+        job.result=preserveAvailableEvidence(job,{outcome:'needs_clarification',websiteInitializationFailure:failure,
+          summary:finding,finalMessage:finding+' 接口恢复后可在原话题继续。'});
+      }else{
+        job.status='queued';job.result=null;
+      }
+      job.lease=null;job.updatedAt=record.at;
       job.events.push({id:createId('EVT'),type:'website_source_deferred',at:record.at,environmentId:record.environmentId,reason:record.reason});
-      const q=state.questions?.[job.questionId];if(q)q.generation++;
+      if(q)q.generation++;
       return true;
     });
   }

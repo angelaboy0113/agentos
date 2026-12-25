@@ -1,6 +1,6 @@
 import { stateView } from '../shared/state-view.js';
 import {isPendingEnrollment,isLiveEnrollment} from '../shared/enrollment-lifecycle.js';
-import { parseWebsiteCredentialMessage, stripCredentialMentions } from './website-credentials.js';
+import { parseWebsiteCredentialMessage, sharedCredentialValue, stripCredentialMentions } from './website-credentials.js';
 import { saveKeychainCredential } from '../shared/keychain-credential.js';
 import { resolveProjectId } from '../shared/project-scope.js';
 import { launchEnrollment } from './environment-enrollment.js';
@@ -12,8 +12,8 @@ export class EnrollmentCredentialService {
   constructor(context, adapters = {}) { this.context = context; this.save = adapters.save ?? saveKeychainCredential; this.launch = adapters.launch ?? launchEnrollment; }
   async handle(event) {
     const text = stripCredentialMentions(event.content, event.mentions);
-    const shared = text.match(/账号(?:和|、|及)?密码(?:都)?(?:是|为|[:：=])\s*[:：=]?\s*([^\s，。；]+)\s*[。！!]?$/);
-    const explicit = shared ? { username: shared[1], password: shared[1] } : parseWebsiteCredentialMessage(text);
+    const shared = sharedCredentialValue(text);
+    const explicit = shared ? { username: shared, password: shared } : parseWebsiteCredentialMessage(text);
     const profile = event.agent_profile ?? null;
     const projectId = resolveProjectId(this.context.projects, event.chat_id, profile);
     const {pending,related,websiteReply,boundQuestion,busy} = await stateView(this.context.store, state => {

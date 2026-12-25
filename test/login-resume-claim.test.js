@@ -7,11 +7,12 @@ import {JsonStore} from '../src/shared/store.js';
 import {planQuery} from '../src/shared/environment-access.js';
 import {pollWebsiteLogins} from '../src/control-plane/website-query.js';
 import {failureDiagnostic} from '../src/shared/failure-diagnostic.js';
-async function fixture(t){
+async function fixture(t,{readEndpoints}={}){
  const dir=await mkdtemp(path.join(os.tmpdir(),'login-claim-')),previous=process.env.AGENTOS_ENVIRONMENTS_FILE;
  process.env.AGENTOS_ENVIRONMENTS_FILE=path.join(dir,'env.json');
  t.after(async()=>{if(previous===undefined)delete process.env.AGENTOS_ENVIRONMENTS_FILE;else process.env.AGENTOS_ENVIRONMENTS_FILE=previous;await rm(dir,{recursive:true,force:true});});
  const cfg={version:1,environments:{web:{projectId:'demo',kind:'website',tier:'prd',credentialRef:'test',baseUrl:'https://jobs.example/admin',membersRead:false,ownerOpenIdsByProfile:{owner:['ou_admin']},queries:{investigate:{reviewed:true,mode:'investigate',description:'查看任务',browser:true,maxRows:20,timeoutMs:1000,parameters:[{name:'purpose',type:'string'}]}}}}};
+ if(readEndpoints)cfg.environments.web.queries.investigate.readEndpoints=readEndpoints;
  await writeFile(process.env.AGENTOS_ENVIRONMENTS_FILE,JSON.stringify(cfg));
  const plan=planQuery(cfg,{environmentId:'web',queryId:'investigate',parameters:['查看任务记录']},'demo',{senderId:'ou_member',profile:'owner'});
  const file=path.join(dir,'state.json'),store=new JsonStore(file);
@@ -67,4 +68,74 @@ test('changed website configuration identifies stale authorization, retains evid
  f.cfg.environments.web.loginNavigation={interactive:true,remoteQr:true,steps:['登录']};await writeFile(process.env.AGENTOS_ENVIRONMENTS_FILE,JSON.stringify(f.cfg));let attempts=0;const context={store:f.store,websiteCredentials:{recoverLogin:async()=>{attempts++;throw Error('must not reach');}},websiteBrowser:{loginReady:async()=>true}};
  await pollWebsiteLogins(context);const j=await f.store.getJob(f.id);assert.equal(j.status,'awaiting_clarification');assert.equal(j.result.browserLoginDiagnostic.code,'QUERY_SCOPE_CHANGED');assert.match(j.result.summary,/旧任务.*重新核验/);assert.match(j.result.summary,/Verified existing source evidence/);assert.equal(j.result.availableEvidence.length,1);assert.equal(attempts,0);assert.deepEqual(j.environmentAccess,old.environmentAccess);assert.equal(j.senderId,old.senderId);assert.equal(j.originProfile,old.originProfile);
  const result=JSON.stringify(j.result);await pollWebsiteLogins(context);assert.equal(JSON.stringify((await f.store.getJob(f.id)).result),result);
+});
+
+const endpoint={reviewed:true,path:'/api/bootstrap/features',method:'GET'};
+async function delayedFailure(t){
+ const f=await fixture(t,{readEndpoints:[endpoint]});
+ await f.store.transact(s=>{
+  const j=s.jobs[0];j.availableSourceReviewPolicy='preserve-and-review-v1';j.continuousInvestigation=true;
+  s.questions??={};s.questions.question={id:'question',projectId:j.projectId,senderId:j.senderId,generation:1};
+ });
+ const failure={path:endpoint.path,method:endpoint.method,status:502,authStatus:200,observedAt:new Date().toISOString(),message:'untrusted-body'};
+ const status={pageReady:false,loginRequired:true,loginState:'initialization_error',websiteInitializationFailure:failure};
+ const released=[];
+ const context={store:f.store,websiteBrowser:{loginStatusFor:async()=>status,release:async id=>released.push(id),
+   loginReady:async()=>assert.fail('must not resume the same grant')}};
+ return {...f,context,status,failure,released};
+}
+test('delayed bootstrap failure returns to the original source review once, without business rows or a login grant',async t=>{
+ const f=await delayedFailure(t);
+ const before=await f.store.getJob(f.id);
+ await Promise.all([pollWebsiteLogins(f.context),pollWebsiteLogins(f.context)]);
+ await pollWebsiteLogins(f.context);
+ const resumed=await new JsonStore(f.file).getJob(f.id);
+ assert.equal(resumed.status,'queued');assert.equal(resumed.id,before.id);
+ assert.equal(resumed.questionId,before.questionId);assert.equal(resumed.senderId,before.senderId);
+ assert.equal(resumed.environmentAccess,undefined);assert.equal(resumed.browserResumeClaim,undefined);
+ assert.equal(resumed.deferredWebsiteReads.length,1);
+ assert.deepEqual(resumed.deferredWebsiteReads[0].result.browserCheckpoint,before.result.browserCheckpoint);
+ const review=resumed.context.at(-1);assert.equal(review.kind,'environment_unavailable');
+ assert.equal(review.result.websiteInitializationFailure.status,502);
+ assert.match(review.result.summary,/登录.*200.*初始化.*502/s);assert.match(review.result.finalMessage,/后端/);
+ assert.doesNotMatch(JSON.stringify(resumed),/untrusted-body|请重新登录/);
+ assert.deepEqual(f.released,[f.id]);assert.equal((await f.store.read()).questions.question.generation,2);
+});
+test('late diagnostic cannot replace a withdrawn, superseded or cancelled task, or escape the approved read path',async t=>{
+ const f=await delayedFailure(t);
+ const before=await f.store.getJob(f.id),plan=before.environmentAccess;
+ const expected={scopeHash:plan.scopeHash,startedAt:plan.startedAt,reason:'initialization_error',initializationFailure:f.failure};
+ for(const change of [{scopeHash:'stale'},{startedAt:'wrong'},{initializationFailure:{...f.failure,path:'/outside'}},{initializationFailure:{...f.failure,status:403}}])
+  assert.equal(await f.store.deferUnavailableWebsite(f.id,{...expected,...change}),false);
+ await f.store.transact(s=>{s.questions.question.withdrawnAt=new Date().toISOString();});
+ assert.equal(await f.store.deferUnavailableWebsite(f.id,expected),false);
+ await f.store.transact(s=>{delete s.questions.question.withdrawnAt;s.jobs.push({...structuredClone(before),id:'newer'});});
+ assert.equal(await f.store.deferUnavailableWebsite(f.id,expected),false);
+ await f.store.transact(s=>{s.jobs.pop();s.jobs[0].status='cancelled';});
+ assert.equal(await f.store.deferUnavailableWebsite(f.id,expected),false);
+ assert.equal((await f.store.getJob(f.id)).status,'cancelled');
+});
+
+test('no login loop or duplicate review on a previously deferred identical failure, preserving business evidence',async t=>{
+ const f=await delayedFailure(t);
+ await f.store.transact(s=>{
+  const j=s.jobs[0],p=j.environmentAccess;
+  j.deferredWebsiteReads=[{environmentId:p.environmentId,configHash:p.configHash,reason:'initialization_error',initializationFailure:{...f.failure}}];
+  j.context=[{stage:'developer',kind:'environment_result',result:{outcome:'partial',summary:'已核实三条业务记录',
+    environmentEvidence:{readAt:new Date().toISOString(),environmentId:'prior',rowCount:3,businessQueryCount:1,resultHash:'a'.repeat(64)}}}];
+ });
+ await pollWebsiteLogins(f.context);await pollWebsiteLogins(f.context);
+ const j=await f.store.getJob(f.id);
+ assert.equal(j.status,'awaiting_clarification');assert.ok(!j.result.browserLoginRequired);
+ assert.equal(j.environmentAccess,undefined);assert.equal(j.browserResumeClaim,undefined);
+ assert.match(j.result.summary,/三条业务记录/);assert.match(j.result.finalMessage,/接口恢复/);
+ assert.deepEqual(f.released,[j.id]);
+});
+test('an earlier unconfirmed service_error is not upgraded by a stale, pre-grant observation',async t=>{
+ const f=await delayedFailure(t);
+ f.failure.observedAt='2000-01-01T00:00:00.000Z';
+ await pollWebsiteLogins(f.context);
+ const j=await f.store.getJob(f.id);
+ assert.equal(j.status,'awaiting_clarification');assert.equal(j.result.browserLoginRequired,true);
+ assert.equal(j.deferredWebsiteReads,undefined);assert.deepEqual(f.released,[]);
 });

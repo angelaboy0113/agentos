@@ -19,6 +19,7 @@ function readControlOptions(s){
   dialogPreview:s.dialogPreviewUrl===url};
 }
 import {waitForCaptureReady,screenshotSecretSelector,websiteLoadingSelector} from '../shared/website-capture.js';
+import {authenticationPost,acceptedLoginStatus,trackLoginRequest,observeInitializationRead,currentInitializationFailure} from '../shared/website-initialization.js';
 import {browserLoginState,authResponseState} from '../shared/browser-login-state.js';
 import { randomUUID,createHash } from 'node:crypto';
 import {BrowserInputError,validateBrowserTool,websitePageLocation,websitePageRoute} from '../shared/browser-tool-input.js';
@@ -145,7 +146,7 @@ export class WebsiteBrowser {
     if(state?.environment.loginPreferences&&state?.pendingPrincipal&&r.method()==='POST'&&/\/(?:login|signin|sign-in|authenticate|auth|token)(?:\.[a-z]+)?$/i.test(new URL(r.url()).pathname)){
      // Observe this one authentication response before a redirect can discard
      // its body. Forward it unchanged; never retry authentication or fake it.
-     try{const response=await route.fetch({maxRedirects:0});await this.acceptAuthentication(state,response);state.authHandled.add(r);await route.fulfill({response});}catch{await route.abort().catch(()=>{});}return;
+     try{const response=await route.fetch({maxRedirects:0});await this.acceptAuthentication(state,response,r);state.authHandled.add(r);await route.fulfill({response});}catch{await route.abort().catch(()=>{});}return;
     }
     await route.continue();
    });
@@ -172,14 +173,14 @@ export class WebsiteBrowser {
   page.on('request',request=>{
    if(request.resourceType()==='script')s.observedScripts.add(request.url());
    if(['xhr','fetch','document'].includes(request.resourceType())&&new URL(request.url()).origin===new URL(s.environment.baseUrl).origin){pageDiagnostic(s,{kind:'request',source:request.url(),method:request.method()});s.pendingReads.add(request);s.lastReadActivity=Date.now();s.pendingReadMetadata.set(request,{startedAt:s.lastReadActivity,queryInitiated:['xhr','fetch'].includes(request.resourceType())&&(s.queryAction===true||request.timing().startTime>=s.lastQueryAction?.startedAt&&request.timing().startTime<=s.lastQueryAction?.endedAt)});}
+   if(s.pendingReadMetadata.has(request))trackLoginRequest(s,request);
   });
   const settled=request=>{if(s.pendingReads.delete(request))s.lastReadActivity=Date.now();};
   page.on('requestfinished',settled);page.on('requestfailed',settled);
   page.on('response',async response=>{
    const req=response.request(),url=new URL(response.url());if(s.detachedReads.has(req)||url.origin!==new URL(e.baseUrl).origin)return;
-   const tail=url.pathname.split('/').filter(Boolean).at(-1)??'';
-   if(req.method()==='POST'&&/^(?:login|signin|sign-in|authenticate|auth|token)(?:\.[a-z]+)?$/i.test(tail)){
-    if(!s.authHandled.has(req))await this.acceptAuthentication(s,response);return;
+   if(authenticationPost(req)){
+    if(!s.authHandled.has(req))await this.acceptAuthentication(s,response,req);return;
    }
    const reviewed=s.environment.queries?.[s.job?.environmentAccess?.queryId]?.readEndpoints??[];
    if(!s.waiting&&['xhr','fetch','document'].includes(req.resourceType())&&
@@ -192,7 +193,7 @@ export class WebsiteBrowser {
     }else if(response.ok())s.readTimeouts?.delete(key);
    }
    if(['xhr','fetch','document','script','stylesheet'].includes(req.resourceType()))pageDiagnostic(s,{kind:'response',source:response.url(),method:req.method(),status:response.status()});
-   if(s.waiting&&response.status()>=400&&['xhr','fetch'].includes(req.resourceType())&&reviewed.some(x=>x.method===req.method()&&reviewedPathMatches(x.path,url.pathname)))s.bootstrapFailure={method:req.method(),path:url.pathname,status:response.status()};
+   observeInitializationRead(s,req,response.status());
   });
   page.setDefaultTimeout(10000);page.on('download',d=>d.cancel().catch(()=>{}));page.on('popup',p=>p.close().catch(()=>{}));page.on('dialog',d=>d.dismiss().catch(()=>{}));
   try{await page.goto(initialTarget,{waitUntil:'domcontentloaded',timeout:30000});}catch(error){
@@ -205,9 +206,14 @@ export class WebsiteBrowser {
   }
   return s;
  }
- async acceptAuthentication(s,response){
+ async acceptAuthentication(s,response,request){
+  const probe=s.pendingReadMetadata?.get(request)?.authentication;
+  if(probe&&probe!==s.authObservation)return;
+  if(probe)probe.responseSeen=true;
   s.authPostSeen=true;let payload;try{payload=await response.json();}catch{}
+  if(probe&&probe!==s.authObservation)return;
   s.authResult=authResponseState(response.status(),payload);
+  if(probe&&!s.authResult)probe.authStatus=acceptedLoginStatus(response.status(),payload);
   const accepted=payload?.success===true||payload?.ok===true||[0,200,'0','200','00000','000000'].includes(payload?.code)||[payload?.token,payload?.access_token,payload?.data?.token,payload?.data?.access_token].some(x=>typeof x==='string'&&x.length>0);
   if(s.pendingPrincipal&&response.status()>=200&&response.status()<300&&!s.authResult&&accepted){s.session.credentialPrincipal=s.pendingPrincipal;try{await writeFile(s.session.principalFile,JSON.stringify(s.pendingPrincipal),{mode:0o600});}catch{}}
   else {delete s.session.credentialPrincipal;await rm(s.session.principalFile,{force:true}).catch(()=>{});}
@@ -239,8 +245,11 @@ export class WebsiteBrowser {
    }
   }
   if(state.loginRequired&&s.authResult&&!state.verificationRequired&&!state.passwordChangeRequired)Object.assign(state,s.authResult);
-  if(state.loginRequired){s.waiting=true;s.sawLogin=true;if(s.bootstrapFailure&&!state.credentialRejected&&!state.verificationRequired&&!state.passwordChangeRequired){const code=s.bootstrapFailure.status;Object.assign(state,code===429?{loginState:'rate_limited',rateLimited:true}:code>=500?{loginState:'service_error',serviceUnavailable:true}:{loginState:'request_error',requestFailed:true});}}
-  else if(state.pageReady){if(s.waiting&&s.sawLogin)s.reloadAfterLogin=s.restoreTarget===true&&s.page.url()!==(s.currentReadTarget??s.initialTarget);s.waiting=false;s.credentialAttempted=false;s.authResult=null;s.bootstrapFailure=null;s.renewalAttempted=false;}
+  const failure=currentInitializationFailure(s,state);
+  if(state.loginRequired){s.waiting=true;s.sawLogin=true;
+   if(failure)Object.assign(state,{loginState:'initialization_error',credentialRejected:false,websiteInitializationFailure:failure});
+   else if(s.bootstrapFailure&&!s.authResult&&!state.credentialRejected&&!state.verificationRequired&&!state.passwordChangeRequired){const code=s.bootstrapFailure.status;Object.assign(state,code===429?{loginState:'rate_limited',rateLimited:true}:code>=500?{loginState:'service_error',serviceUnavailable:true}:{loginState:'request_error',requestFailed:true});}}
+  else if(state.pageReady){if(s.waiting&&s.sawLogin)s.reloadAfterLogin=s.restoreTarget===true&&s.page.url()!==(s.currentReadTarget??s.initialTarget);s.waiting=false;s.credentialAttempted=false;s.authResult=null;s.authObservation=null;s.bootstrapFailure=null;s.renewalAttempted=false;}
   if(s.blockedLoginReads.size&&state.loginRequired&&!state.credentialRejected)state.blockedRequests=[...s.blockedLoginReads].slice(-8);
   return {...state,diagnostic:{credentialAttempted:s.credentialAttempted===true,authRequestObserved:s.authPostSeen===true,authResult:s.authResult?.loginState??null,blockedRequests:[...s.blockedLoginReads].slice(-8),bootstrapFailure:s.bootstrapFailure??null}};
  }
@@ -334,6 +343,7 @@ export class WebsiteBrowser {
   const authPath=/\/(?:login|signin|sign-in|authenticate|auth|captcha|verify)(?:[/?#]|$)/i.test(current.pathname+current.hash);
   if(current.origin!==base.origin||(!authPath&&!(current.pathname===prefix||current.pathname.startsWith(prefix+'/'))))throw new Error('浏览器已离开本次批准的登录范围');
   let before=await this.loginStatus(s);
+  if(before.websiteInitializationFailure&&!force)return {...before,authenticated:false,attempted:false};
   if(!before.pageReady&&e.loginNavigation){const navigation=validateLoginNavigation(e.loginNavigation);for(const step of navigation.steps){const result=await s.page.evaluate(loginNavigationPage,{baseUrl:e.baseUrl,usernameLabel:navigation.usernameLabel,entryUrl:navigation.entryUrl,step});if(result.error)throw Error(result.error);if(result.ready)break;await s.page.waitForTimeout(150);}const result=await s.page.evaluate(loginNavigationPage,{baseUrl:e.baseUrl,usernameLabel:navigation.usernameLabel});if(!result.ready)throw Error(result.error??'登录账号身份入口尚未就绪，未填写凭据');before=await this.loginStatus(s);}
   if(before.pageReady)return {...before,authenticated:true,attempted:false};
   const policy=createHash('sha256').update(JSON.stringify([e.projectId,e.tier,e.baseUrl,e.credentialRef,job.environmentAccess?.queryId,e.queries?.[job.environmentAccess?.queryId]?.readEndpoints??[],e.queries?.[job.environmentAccess?.queryId]?.imageResourceRoots??[]])).digest('hex');
@@ -342,7 +352,7 @@ export class WebsiteBrowser {
   if(before.passwordChangeRequired)return {...before,authenticated:false,attempted:false};
   const password=websiteDOM(s).locator('input[type="password"]:visible').first();
   if(!await password.count())return {...before,authenticated:before.pageReady===true,attempted:false};
-  s.authResult=null;s.authPostSeen=false;s.bootstrapFailure=null;s.blockedLoginReads.clear();
+  s.authResult=null;s.authPostSeen=false;s.authObservation=null;s.bootstrapFailure=null;s.blockedLoginReads.clear();
   const form=password.locator('xpath=ancestor::form[1]');const scope=await form.count()?form:websiteDOM(s).locator('body');
   const inputs=scope.locator('input:not([type="password"]):not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):visible');
   let username=inputs.first();for(let i=0;i<await inputs.count();i++){const el=inputs.nth(i);const label=await el.evaluate(x=>[x.name,x.id,x.autocomplete,x.placeholder,x.getAttribute('aria-label')].join(' '));if(/user|account|login|email|phone|mobile|账号|用户|邮箱|手机/i.test(label)){username=el;break;}}
