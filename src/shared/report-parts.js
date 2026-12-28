@@ -50,6 +50,25 @@ export function labelReportTables(files){
  return files.map((f,i)=>({...f,name:names[i]}));
 }
 
+// Name a verified file-derived summary from its actual projection, never
+// from example values, a task ID or the order of the measure columns.
+export function summaryReportStem(receipt,parentStem){
+ const summary=receipt?.deliveredSummary,recipe=receipt?.sources?.[0]?.derivation;
+ const groups=recipe?.args?.groupColumns;
+ if(summary?.version!==1||recipe?.kind!=='dataset_summary'||!Array.isArray(groups)
+   ||groups.length!==summary.dimensions?.length||!Array.isArray(receipt.formulas))return '';
+ const usable=value=>{
+  const label=verifiedReportStem(value);
+  return /(?:密码|密钥|口令|凭据|授权码|token|secret|password|(?:job|dataset|report|qst)-[\da-f-]{6,})/i.test(label)?'':label;
+ };
+ const names=groups.map(key=>usable(receipt.formulas.find(f=>f.value?.column===key)?.label));
+ const by=names.length&&names.every(Boolean)?names.join('和'):'';
+ const suffix=by&&[...by].length<=42?'按'+by+'汇总':groups.length?'分组汇总':'合计汇总';
+ const parent=usable(parentStem).replace(/_按[^_]+汇总$/u,'').replace(/(?:明细表?|清单|汇总表?)$/u,'').replace(/[ _-]+$/u,'');
+ if(!parent||/^(?:业务导出|数据导出|导出|报表|明细|文件|数据)$/u.test(parent))return suffix;
+ return displayText([...parent].slice(0,64-[...suffix].length).join('')+'_'+suffix);
+}
+
 export function reportDisplayStem(question, originalQuestion, title){
  const explicit=explicitReportStem(question);
  if(explicit)return explicit;

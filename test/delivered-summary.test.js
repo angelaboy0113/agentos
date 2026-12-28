@@ -4,6 +4,7 @@ import {mkdtemp,rm,appendFile} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {ReportDatasets} from '../src/runner/report-datasets.js';
+import {ReportDelivery} from '../src/control-plane/report-delivery.js';
 import {reportFile} from '../src/shared/report-files.js';
 import {inspectReport} from '../src/shared/report-inspection.js';
 import {deliveredCsvDataset} from '../src/shared/report-append.js';
@@ -74,4 +75,29 @@ test('delivered summary recovery rechecks the attachment and refuses a fresh dat
  assert.deepEqual((await book.recoverReports()).map(f=>f.id),[exportFile.id]);
  job.attachments=[];
  assert.deepEqual(await book.recoverReports(),[]);
+});
+
+test('verified followup outbox binds the exact prior filename, honors explicit names and freezes retries',async t=>{
+ const {root,book,args,job,a}=await scenario(t);
+ const {exportFile}=await book.finalize(args);
+ Object.assign(job,{status:'completed',result:{outcome:'ready'},reportFiles:[{...exportFile,questionGeneration:1}]});
+ const prior={sourceJobId:a.source.sourceJobId,item:a.source.report,messageId:'om-previous',destination:{profile:'test'},displayStem:'销售明细'};
+ const key=prior.sourceJobId+':'+prior.item.id;
+ for(const [label,change,expected] of [['','none','销售_按team和area汇总.csv'],['，文件名为「我的报表.csv」','none','我的报表.csv'],['','different','按team和area汇总.csv']]){
+  const old=structuredClone(prior);
+  if(change==='different')old.item.verificationHash='0'.repeat(64);
+  const state={questions:{q:{generation:1,profile:'test',messageId:'om-current',replyInThread:true,latestTurnId:'current'}},conversations:[{id:'current',content:job.currentQuestion+label}],jobs:[job],reportDeliveries:{[key]:old}};
+  const sent=[];
+  const service=new ReportDelivery({store:{read:async()=>structuredClone(state),transact:async fn=>fn(state)},config:{dataDir:root},feishu:{replyFile:async(id,file)=>{
+   sent.push(path.basename(file));if(sent.length===1)throw Error('temporary');
+   return {data:{message_id:'om-new'}};
+  }}});
+  try{
+   await service.enqueue(job);
+   const entry=state.reportDeliveries[job.id+':'+exportFile.id];
+   old.displayStem='不应替换';entry.retryAt=0;
+   await service.retry();
+   assert.deepEqual(sent,[expected,expected]);assert.equal(entry.messageId,'om-new');
+  }finally{await service.close();}
+ }
 });

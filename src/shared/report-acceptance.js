@@ -4,7 +4,8 @@ import {requiresTabularFile} from './count-answer.js';
 import {normalizeReportFormatReview} from './report-output-policy.js';
 // Program verification and review against the user's request are separate states.
 // This module never creates receipts, queries data or sends files.
-const proof=file=>/^[a-f0-9]{64}$/.test(file?.verificationHash??'');
+const digest=value=>/^[a-f0-9]{64}$/.test(value??'');
+const proof=file=>digest(file?.verificationHash);
 const material=new Set(['current_formula','current_scope','current_coverage','current_source','current_format','required_output']);
 const kinds=new Set([...material,'historical_difference','optional_followup','review_access']);
 const assessment=(job,result)=>{
@@ -14,7 +15,7 @@ const assessment=(job,result)=>{
 };
 const isWorkbook=file=>file?.kind==='document'&&file.format==='xlsx';
 
-function workbookEvidence(job,file,transportEvidence=[]){
+function boundReportEvidence(job,file,transportEvidence=[]){
  const preloaded=[job.reportEvidence,...(job.reportEvidence?.relatedReports??[])];
  return [...preloaded,...(transportEvidence??[])].find(e=>e?.binding?.fileId===file.id
   &&e.binding.verificationHash===file.verificationHash&&e.binding.sha256===file.sha256
@@ -29,13 +30,56 @@ export function recordReportFiles(job,files,generation){
  job.reportFiles??=[];job.reportReviews??={};
  for(const f of files){if(!job.reportFiles.some(x=>x.id===f.id))job.reportFiles.push({...structuredClone(f),sourceJobId:job.id,questionGeneration:generation??null});job.reportReviews[f.id]??={status:proof(f)?'awaiting_review':'draft',verificationHash:f.verificationHash};}
 }
+// Align the model's two representations of the same decision only on the
+// original, unnormalized response. A synthesized goal or an assertion from
+// model JSON about inspection cannot authorize a missing handoff check.
+export function alignReportHandoff(job,result){
+ const {investigation, handoff, reportAssessment:review}=result;
+ if(job.taskIntent!=='analysis'||!['developer','owner_report'].includes(job.stage)||
+    result.outcome!=='ready'||result.sourceSyncBlocked||result.reportReviewRequired||
+    investigation?.status!=='complete'||investigation.blocker||handoff?.returnTo!=='none'||
+    !Array.isArray(handoff.checks)||!Array.isArray(handoff.artifacts)||
+    handoff.checks.some(c=>!c||c.id==='original-question'||(c.required&&c.status!=='passed'))||
+    review?.decision!=='deliver'||review.coverage!=='complete'||!job.reportEvidence)return result;
+ if(!Array.isArray(investigation.goals))return result;
+ const roots=investigation.goals.filter(g=>g?.id==='original-question');
+ const goal=roots[0];
+ if(roots.length!==1||goal.required!==true||goal.status!=='verified'||
+    typeof goal.evidence!=='string'||!goal.evidence.trim()||
+    investigation.goals.some(g=>g?.required&&g.status!=='verified'))return result;
+ const assessed=assessment(job,result);
+ if(!assessed||assessed.blocking.length)return result;
+ const requested=review.deliverables??[{fileId:review.fileId}];
+ if(!Array.isArray(requested)||!requested.length||!requested.some(x=>x?.fileId===review.fileId))return result;
+ for(const item of requested){
+  const f=job.reportFiles.find(file=>file.id===item?.fileId);
+  // Runner snapshots can carry generation only on the file. As in
+  // validateHandoff, compare when available. Dispatch always checks the
+  // registered generation against the live question before sending.
+  if(!f?.complete||!proof(f)||!digest(f.sha256)||
+     (job.questionGeneration!=null&&f.questionGeneration!==job.questionGeneration)||
+     !['awaiting_review','accepted'].includes(job.reportReviews?.[f.id]?.status)||
+     job.reportReviews?.[f.id]?.verificationHash!==f.verificationHash||
+     !handoff.artifacts.some(a=>a?.kind==='report'&&[f.id,f.filename].includes(a.path)))return result;
+  const e=boundReportEvidence(job,f);
+  if(e?.status!=='verified'||(f.kind==='document'
+    ? !job.tabularDelivery||!verifiedWorkbook(f,e)
+    : e.calculationAudit?.status!=='passed'||e.calculationAudit.checkedRows!==f.rowCount))return result;
+ }
+ // Reuse the normal coverage, format and per-component checks. Never
+ // overwrite an explicit failed/not_run check or create a business verdict.
+ if(assessReportDelivery(job,result).outcome!=='ready')return result;
+ const check={id:goal.id,required:true,status:'passed',evidence:goal.evidence};
+ return {...result,handoff:{...handoff,checks:[...handoff.checks,check]}};
+}
+
 export function assessReportDelivery(job,result){
  const explicitFormats=requestedDocumentFormats(currentUserQuestion(job));
  if(explicitFormats.length&&result?.outcome==='ready'&&!result.documentRequests?.length){
   const checked=enforceDocumentOutput(job,result);
   if(checked!==result)return checked;
  }
- const verifiedTabular=job.reportFiles?.some(f=>f.kind!=='document'?proof(f):verifiedWorkbook(f,workbookEvidence(job,f,result?.reportInspections)));
+ const verifiedTabular=job.reportFiles?.some(f=>f.kind!=='document'?proof(f):verifiedWorkbook(f,boundReportEvidence(job,f,result?.reportInspections)));
  if(requiresTabularFile(job)&&!explicitFormats.length&&result?.outcome==='ready'&&!verifiedTabular)return {...result,outcome:'partial',reportReviewRequired:true,investigation:{...result.investigation,status:'continue',blocker:null,goals:[{id:'original-question',required:true,status:'open',evidence:'本请求需要可复用统计表文件，尚未生成核验文件'}],nextStep:'复用已保存数据或原工作簿，生成并核验实际表格后交付；导出意图需要文件'}};
 
  if(job.reportFiles?.length&&job.reportFiles.every(f=>f.kind==='document')&&!(job.tabularDelivery&&job.reportFiles.some(isWorkbook)))return pendingDocumentReview(job,result);
@@ -46,7 +90,7 @@ export function assessReportDelivery(job,result){
  if(requested && !validDeliverables(job,requested,result.reportAssessment.fileId,result.reportInspections))return {...result,outcome:'partial',reportReviewRequired:true,environmentQuery:null,websiteQuery:null,
   investigation:{...result.investigation,status:'continue',blocker:null,nextStep:'共同交付必须显式列出每份文件及分工，包含主文件，且每份文件均已完成实际CSV及公式核验；不能以补充文件替代未交付主表。'}};
  const workbook=reviewed&&isWorkbook(reviewed.file);
- const evidence=workbook?workbookEvidence(job,reviewed.file,result.reportInspections):job.reportEvidence;
+ const evidence=workbook?boundReportEvidence(job,reviewed.file,result.reportInspections):job.reportEvidence;
  const needsEvidence=reviewed&&reviewed.a.decision!=='deliver_partial'&&(workbook
   ?!verifiedWorkbook(reviewed.file,evidence)
   :evidence&&(evidence.status!=='verified'||evidence.binding?.fileId!==reviewed.file.id
@@ -70,7 +114,7 @@ export function assessReportDelivery(job,result){
 export function recordReportReview(job,result){
  if(!job.reportReviews||result?.handoffGate?.passed!==true||result.sourceSyncBlocked)return;
  const inspectedDocuments=(job.reportFiles??[]).filter(file=>file.kind==='document'&&(result.reportInspections??[]).some(e=>e.status==='verified'&&e.binding?.fileId===file.id&&e.binding.sha256===file.sha256&&e.binding.verificationHash===file.verificationHash));
- const documents=[...new Map([...inspectedDocuments,...(result.exportFiles??[]).filter(f=>f.kind==='document')].filter(f=>!job.tabularDelivery||!isWorkbook(f)||verifiedWorkbook(f,workbookEvidence(job,f,result.reportInspections))).map(f=>[job.prd?.inlinePrototypes&&f.format==='png'?f.id:f.format,f])).values()];
+ const documents=[...new Map([...inspectedDocuments,...(result.exportFiles??[]).filter(f=>f.kind==='document')].filter(f=>!job.tabularDelivery||!isWorkbook(f)||verifiedWorkbook(f,boundReportEvidence(job,f,result.reportInspections))).map(f=>[job.prd?.inlinePrototypes&&f.format==='png'?f.id:f.format,f])).values()];
  for(const file of documents)if(file.kind==='document'&&proof(file)&&result.outcome==='ready'&&result.investigation?.status==='complete'&&result.investigation.goals?.some(g=>g.id==='original-question'&&g.required&&g.status==='verified'))job.reportReviews[file.id]={status:'accepted',verificationHash:file.verificationHash,issues:[],at:new Date().toISOString(),document:true};
  const reviewed=assessment(job,result);if(!reviewed)return;
  const {a,file,blocking}=reviewed,previous=job.reportReviews[file.id];

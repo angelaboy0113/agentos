@@ -2,7 +2,7 @@ import {markLookup,settleLookups,maySendLookup,checkJoint,prepareJoint,recordJoi
 import {applicationActor} from "../shared/app-inquiry-scope.js";
 import{deliveryHeld,deliveryFailure,deliveryFingerprint}from'../shared/delivery-retry.js';
 import {inspectReport} from '../shared/report-inspection.js';
-import {FEISHU_FILE_PART_BYTES,prepareReportAttachment,prepareReportParts,explicitReportStem,reportDisplayStem,verifiedReportStem} from '../shared/report-parts.js';
+import {FEISHU_FILE_PART_BYTES,prepareReportAttachment,prepareReportParts,explicitReportStem,reportDisplayStem,verifiedReportStem,summaryReportStem} from '../shared/report-parts.js';
 import {hashFile} from '../shared/file-digest.js';
 import {stateView,questionStateView} from '../shared/state-view.js';
 import {privateRecipient} from './private-cards.js';
@@ -12,6 +12,24 @@ import {reportDeliveryItems,reportFile} from '../shared/report-files.js';
 import {resolveProjectId} from '../shared/project-scope.js';
 import {messageIdOf} from './live-cards.js';
 import {currentUserQuestion} from '../shared/user-request-scope.js';
+// Use only the exact delivered source of this verified aggregation. Do not
+// pick the last attachment from the chat or a file with a similar name.
+function summaryParentStem(state,entry,summary){
+ const source=summary.sourceFile;
+ if(!source?.id||!source.verificationHash||!summary.sourceJobId)return '';
+ const job=state.jobs.find(j=>j.id===entry.sourceJobId);
+ const bound=job?.attachments?.some(({source:a})=>a?.kind==='delivered-report'&&
+  a.sourceJobId===summary.sourceJobId&&a.report?.id===source.id&&a.sha256===source.sha256&&
+  a.report.verificationHash===source.verificationHash&&a.projectId===job.projectId&&
+  a.originProfile===job.originProfile&&a.chatId===job.chatId);
+ if(!bound)return '';
+ const previous=state.reportDeliveries[summary.sourceJobId+':'+source.id];
+ if(previous?.messageId&&!previous.superseded&&previous.sourceJobId===summary.sourceJobId&&
+    previous.item?.sha256===source.sha256&&previous.item.verificationHash===source.verificationHash&&
+    previous.destination?.profile===job.originProfile&&!previous.destination.privateRecipient)
+  return previous.displayStem;
+ return source.title;
+}
 // Reports are per-question business artifacts, never shared knowledge or a public download URL.
 export class ReportDelivery {
  constructor(context){this.context=context;this.workers=new Map();this.closed=false;}
@@ -118,18 +136,25 @@ export class ReportDelivery {
    const jointFile=entry.jointKeys?await prepareJoint(this.context,key,entry,explicitSeparateReports):null;
    const components=jointFile?[{sourceJobId:entry.sourceJobId,item:jointFile}]:reportDeliveryItems(entry);
    if(components.some(({item})=>!/^[a-f0-9]{64}$/.test(item.verificationHash??''))){await this.context.store.transact(state=>Object.assign(state.reportDeliveries[key],{superseded:true,error:'旧文件无最终核验记录，保留本地，不自动发送'}));return;}
-   const files=[];
+   const files=[];let summaryReceipt;
    for(const {sourceJobId,item} of components){
     const {file,receipt}=await reportFile(this.context.config.dataDir,sourceJobId,item,{includeContent:false,includeReceipt:true});
     const title=receipt.file?.title??item.title;
+    if(entry.resolveTitle&&components.length===1&&receipt.deliveredSummary)summaryReceipt=receipt;
     files.push({file,bytes:item.bytes,sha256:item.sha256,...(item.kind==='document'?{}:{rowCount:item.rowCount,requirement:receipt.requirement}),name:verifiedReportStem(title)||null});
    }
    if(entry.resolveTitle){
     const named=await this.context.store.transact(state=>{
      const current=state.reportDeliveries?.[key];
      if(!current||current.superseded||!deliveryEligible(state,entry)||deliveryFingerprint('reportDeliveries',current)!==deliveryFingerprint('reportDeliveries',entry))return null;
-     if(files[0].name&&!current.messageId&&!current.parts?.length&&!current.failures&&!current.cloudUpload)
-      current.displayStem=files[0].name+(current.nameSuffix??'');
+     if(!current.messageId&&!current.parts?.length&&!current.failures&&!current.cloudUpload){
+      let name=files[0].name;
+      if(summaryReceipt&&(!name||/^(?:业务导出清单|数据汇总|汇总表?|报表)$/.test(name))){
+       const parent=summaryParentStem(state,current,summaryReceipt.deliveredSummary);
+       name=summaryReportStem(summaryReceipt,parent||current.displayStem);
+      }
+      if(name)current.displayStem=name+(current.nameSuffix??'');
+     }
      delete current.resolveTitle;delete current.nameSuffix;
      return current.displayStem;
     });
