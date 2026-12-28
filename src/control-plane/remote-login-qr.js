@@ -7,85 +7,185 @@ import {websiteBrowserSessionKey} from '../shared/website-policy.js';
 import {isEnvironmentOwner,loadEnvironments} from '../shared/environment-access.js';
 import {messageIdOf} from './live-cards.js';
 
+const AUTO_REPLACEMENTS=2;
+function waitingForLogin(s,j){
+ const q=s.questions?.[j?.questionId];
+ return j?.status==='awaiting_clarification'&&j.result?.browserLoginRequired===true&&!j.nextJobId&&!q?.withdrawnAt&&!q?.archivedAt;
+}
+
 // Operator-only authentication outbox. No QR bytes, URL, cookie or token in state/model/group cards.
 export class RemoteLoginQr {
- constructor(context,{now=()=>Date.now(),load=loadEnvironments}={}){this.context=context;this.now=now;this.load=load;this.workers=new Map();this.closed=false;}
+ constructor(context,{now=()=>Date.now(),load=loadEnvironments}={}){this.context=context;this.now=now;this.load=load;this.workers=new Map();this.nextCheck=new Map();this.closed=false;}
  binding(job,e){
   const profile=job.originProfile,owner=this.context.projects.humanIdentities?.groupOwner?.[profile];
-  if(e.loginNavigation?.remoteQr!==true||!profile||!owner||!(this.context.projects.ownerOpenIdsByProfile?.[profile]??[]).includes(owner)||!isEnvironmentOwner(e,{profile,senderId:owner}))return null;
+  if(e.loginNavigation?.remoteQr!==true||e.loginNavigation.interactive!==true||!profile||!owner||!(this.context.projects.ownerOpenIdsByProfile?.[profile]??[]).includes(owner)||!isEnvironmentOwner(e,{profile,senderId:owner}))return null;
   const session=websiteBrowserSessionKey(e);
   return {profile,owner,session,key:createHash('sha256').update(JSON.stringify([profile,owner,session,e.baseUrl,e.credentialRef])).digest('hex')};
  }
  async observe(job,e,status){
   const b=this.binding(job,e);if(!b||this.closed)return;
   if(this.workers.has(b.key))return this.workers.get(b.key);
-  const work=this.update(job,e,status,b).finally(()=>this.workers.delete(b.key));this.workers.set(b.key,work);return work;
+  const work=this.update(job,e,status,b).finally(()=>{if(this.workers.get(b.key)===work)this.workers.delete(b.key);});this.workers.set(b.key,work);return work;
  }
  async valid(job,e,b){
-  if(websiteExcluded(await this.load(),e,e.baseUrl,job.environmentAccess?.websiteTarget))return false;
-  const current=await this.context.store.getJob(job.id);
-  return current?.status==='awaiting_clarification'&&current.result?.browserLoginRequired===true&&current.environmentAccess?.scopeHash===job.environmentAccess?.scopeHash&&current.originProfile===b.profile&&current.projectId===e.projectId;
+  if(this.closed||websiteExcluded(await this.load(),e,e.baseUrl,job.environmentAccess?.websiteTarget))return false;
+  return stateView(this.context.store,s=>{
+   const current=s.jobs?.find(j=>j.id===job.id);
+   return waitingForLogin(s,current)&&current.environmentAccess?.scopeHash===job.environmentAccess?.scopeHash
+    &&current.environmentAccess?.environmentId===job.environmentAccess?.environmentId
+    &&current.originProfile===b.profile&&current.projectId===e.projectId;
+  });
  }
  async retire(entry){
   if(entry?.messageId&&!entry.retiredAt)await this.context.feishu.cardRequest('DELETE','/open-apis/im/v1/messages/'+encodeURIComponent(entry.messageId),{},{profile:entry.profile});
  }
- async update(job,e,status,b){
+ async mark(entry,state){
+  if(!entry||entry.state===state)return;
+  await this.context.store.transact(s=>{
+   const v=s.remoteLoginQr?.[entry.key];
+   if(v?.generation===entry.generation){v.state=state;v.retirePending=!!v.messageId&&!v.retiredAt;}
+  });
+  if(entry.messageId&&!entry.retiredAt)await this.sweep();
+ }
+ async update(job,e,status,b,{manual=false,command}={}){
   if(!await this.valid(job,e,b))return;
-  let entry=await stateView(this.context.store,s=>s.remoteLoginQr?.[b.key]);
-  const terminal=status.pageReady===true&&!status.loginRequired?'authenticated':status.verificationExpired?'expired':null;
-  if(terminal){
-   if(entry&&entry.state!==terminal&&(terminal==='authenticated'||entry.jobId===job.id)){await this.context.store.transact(s=>{const v=s.remoteLoginQr?.[b.key];if(v?.generation===entry.generation){v.state=terminal;v.retirePending=true;}});await this.sweep();}return;
-  }
-  if(!status.verificationRequired||!status.loginRequired)return;
-  // Never resend an expired challenge. A private admin command can request a fresh challenge.
-  if(entry?.state==='expired'&&entry.jobId===job.id&&!entry.refreshRequested)return;
-  if(entry?.state==='sent'&&this.now()-Date.parse(entry.createdAt)<180000)return;
-  if(!entry?.retiredAt&&entry?.retryAt>this.now())return;
-  let image;
+  const read=()=>stateView(this.context.store,s=>s.remoteLoginQr?.[b.key]);
+  let entry=await read();
+  const same=entry?.jobId===job.id;
+  // A second task sharing this browser must not invalidate the active task's code.
+  if(entry&&!same&&await stateView(this.context.store,s=>waitingForLogin(s,s.jobs?.find(j=>j.id===entry.jobId))))return;
+  if(command&&entry?.command===command)return;
+  if(status.pageReady&&!status.loginRequired){await this.mark(entry,'authenticated');return;}
+  if(status.verificationScanned||status.passwordChangeRequired||status.rateLimited||status.credentialRejected)return;
+  if(!manual&&(!status.loginRequired||!status.verificationRequired))return;
+  if(!manual&&same&&entry.retryAt>this.now()&&!status.verificationExpired)return;
+  const expired=status.verificationExpired===true;
+  if(!manual&&same&&entry.state==='sent'&&!expired&&(this.nextCheck.get(b.key)??0)>this.now())return;
+  const browser=this.context.websiteBrowser;
   try{
-   image=await this.context.websiteBrowser.captureLoginQr(job,e);if(!image||!await this.valid(job,e,b))return;
-   if(entry?.sha256===image.sha256&&entry.state==='sent')return;
-   if(!entry||entry.sha256!==image.sha256||['authenticated','closed','expired'].includes(entry.state)){
-    await this.retire(entry);
-    entry={...b,jobId:job.id,environmentId:job.environmentAccess.environmentId,sha256:image.sha256,generation:(entry?.generation??0)+1,state:'pending',createdAt:new Date(this.now()).toISOString()};
-    await this.context.store.transact(s=>{s.remoteLoginQr??={};s.remoteLoginQr[b.key]=entry;});
+   if(expired||manual){
+    // A poll may race with a scan or a redirect. Check the same live tab again.
+    const latest=await browser.loginStatusFor?.(job,e);
+    if(latest?.pageReady&&!latest.loginRequired){await this.mark(entry,'authenticated');return;}
+    if(latest?.verificationScanned||latest?.passwordChangeRequired||latest?.rateLimited||latest?.credentialRejected)return;
+    if(same&&(expired||manual&&entry.state==='sent')){
+     await this.mark(entry,'expired');entry=await read();
+    }
+    if(!manual&&same&&((entry.replacements??0)>=AUTO_REPLACEMENTS||entry.nextRefreshAt>this.now()||entry.retryAt>this.now()))return;
+    if(!browser.refreshLoginQr||!await this.valid(job,e,b))return;
+    // Persist the throttle before the click. A slow repaint or restart cannot
+    // trigger repeated navigation while the provider prepares a new image.
+    await this.context.store.transact(s=>{
+     s.remoteLoginQr??={};
+     let v=s.remoteLoginQr[b.key];
+     if(!v||v.jobId!==job.id){
+      if(v?.messageId&&!v.retiredAt){
+       s.remoteLoginQrRetirements??={};
+       s.remoteLoginQrRetirements[b.key+':'+v.generation]={profile:v.profile,messageId:v.messageId};
+      }
+      v=s.remoteLoginQr[b.key]={...b,jobId:job.id,environmentId:job.environmentAccess.environmentId,generation:v?.generation??0,state:'expired'};
+     }
+     v.nextRefreshAt=this.now()+30000;
+     if(manual){v.refreshRequested=true;v.replacements=0;delete v.retryAt;if(command)v.command=command;}
+    });
+    entry=await read();
+    if(!await this.valid(job,e,b))return;
+    const next=await browser.refreshLoginQr(job,e,{automatic:!manual})??await browser.loginStatusFor?.(job,e);
+    if(next?.pageReady&&!next.loginRequired){await this.mark(entry,'authenticated');return;}
+    if(!next?.verificationRequired||!next.loginRequired||next.verificationExpired||next.verificationScanned)return;
+   }
+   const requested=manual||entry?.jobId===job.id&&entry.refreshRequested;
+   const replacing=same&&!!entry.messageId&&['sent','expired'].includes(entry.state);
+   if(replacing&&!requested&&entry.state==='expired'&&(entry.replacements??0)>=AUTO_REPLACEMENTS)return;
+   this.nextCheck.set(b.key,this.now()+7000);
+   const image=await browser.captureLoginQr(job,e);
+   if(!image||!await this.valid(job,e,b))return;
+   const identical=entry?.sha256===image.sha256;
+   // Neither an expiry overlay disappearing nor a click proves the pixels changed.
+   if(identical&&same&&entry.state!=='pending')return;
+   if(replacing&&!requested&&(entry.replacements??0)>=AUTO_REPLACEMENTS){
+    await this.mark(entry,'expired');return;
+   }
+   if(!same||!identical||entry.state!=='pending'){
+    if(entry?.messageId&&!entry.retiredAt){
+     await this.mark(entry,'expired');entry=await read();
+    }
+    const old=entry;
+    entry={...b,jobId:job.id,environmentId:job.environmentAccess.environmentId,sha256:image.sha256,
+     generation:(old?.generation??0)+1,state:'pending',createdAt:new Date(this.now()).toISOString(),
+     replacements:requested||!same?0:(old.replacements??0)+(replacing?1:0),
+     ...(command?{command}:same&&old.command?{command:old.command}:{}),
+     ...(same&&old.noticeMessageId&&!requested?{noticeMessageId:old.noticeMessageId}:{})};
+    await this.context.store.transact(s=>{
+     s.remoteLoginQr??={};
+     const current=s.remoteLoginQr[b.key];
+     if(current?.retirePending&&current.messageId&&!current.retiredAt){
+      s.remoteLoginQrRetirements??={};
+      s.remoteLoginQrRetirements[b.key+':'+current.generation]={profile:current.profile,messageId:current.messageId};
+     }
+     s.remoteLoginQr[b.key]=entry;
+    });
    }
    const uuid=createHash('sha256').update('login-qr:'+b.key+':'+entry.generation).digest('hex').slice(0,32);
    if(!entry.noticeMessageId){
-    const receipt=await this.context.feishu.cardRequest('POST','/open-apis/im/v1/messages',{receive_id:b.owner,msg_type:'text',content:JSON.stringify({text:`【任务网页登录】${e.projectId} / ${e.tier} 需要扫码验证。请用对应应用扫描下一张二维码；登录成功后原任务自动继续。二维码过期可在本私聊回复“刷新扫码”。无需发送密码。`}),uuid:uuid+'-note'},{profile:b.profile,params:{receive_id_type:'open_id'}});
+    if(!await this.valid(job,e,b))return;
+    const text=`【任务网页登录】${e.projectId} / ${e.tier} 请扫本私聊最新一张二维码，在手机上确认后原任务会自动继续。过期会自动补发，连续补发两次后暂停，随时可回复“刷新扫码”再取新码。无需发送密码。`;
+    const receipt=await this.context.feishu.cardRequest('POST','/open-apis/im/v1/messages',{receive_id:b.owner,msg_type:'text',content:JSON.stringify({text}),uuid:uuid+'-note'},{profile:b.profile,params:{receive_id_type:'open_id'}});
     const id=messageIdOf(receipt);if(!id)throw Error('Private QR notice receipt missing');
-    await this.context.store.transact(s=>{s.remoteLoginQr[b.key].noticeMessageId=id;});entry.noticeMessageId=id;
+    await this.context.store.transact(s=>{s.remoteLoginQr[b.key].noticeMessageId=id;});
    }
-   const dir=path.join(this.context.config.dataDir,'private-login-qr');await mkdir(dir,{recursive:true,mode:0o700});const file=path.join(dir,b.key+'-'+entry.generation+'.png');
+   const dir=path.join(this.context.config.dataDir,'private-login-qr');await mkdir(dir,{recursive:true,mode:0o700});
+   const file=path.join(dir,b.key+'-'+entry.generation+'.png');
    try{
-    await writeFile(file,image.buffer,{mode:0o600});
+    // Revalidate after the potentially slow text delivery and state commits.
+    const current=await browser.captureLoginQr(job,e);
+    if(!current||current.sha256!==image.sha256)return;
+    await writeFile(file,current.buffer,{mode:0o600});
     if(!await this.valid(job,e,b))return;
     const sent=await this.context.feishu.replyImage(null,file,{profile:b.profile,privateRecipient:b.owner,idempotencyKey:uuid});
     const id=messageIdOf(sent);if(!id)throw Error('Private QR image receipt missing');
-    await this.context.store.transact(s=>{const v=s.remoteLoginQr[b.key];v.messageId=id;v.state='sent';v.sentAt=new Date(this.now()).toISOString();delete v.refreshRequested;delete v.retryAt;});
+    await this.context.store.transact(s=>{
+     const v=s.remoteLoginQr[b.key];v.messageId=id;v.state='sent';v.sentAt=new Date(this.now()).toISOString();
+     delete v.refreshRequested;delete v.retryAt;delete v.error;
+    });
+    if(!await this.valid(job,e,b))await this.sweep();
    }finally{await rm(file,{force:true});if(this.context.feishu.cwd)await rm(path.join(this.context.feishu.cwd,'images',path.basename(file)),{force:true});}
   }catch{
-   await this.context.store.transact(s=>{const v=s.remoteLoginQr?.[b.key];if(v){v.retryAt=this.now()+30000;v.error='PRIVATE_QR_DELIVERY_UNAVAILABLE';}});
+   await this.context.store.transact(s=>{const v=s.remoteLoginQr?.[b.key];if(v?.jobId===job.id){v.retryAt=this.now()+15000;v.error='PRIVATE_QR_DELIVERY_UNAVAILABLE';}});
   }
  }
  async sweep(){
-  const entries=await stateView(this.context.store,s=>Object.entries(s.remoteLoginQr??{}).filter(([,e])=>e.retirePending||e.state==='sent'&&!(s.jobs??[]).some(j=>j.id===e.jobId&&j.status==='awaiting_clarification'&&j.result?.browserLoginRequired)));
+  if(this.sweeping)return this.sweeping;
+  this.sweeping=this.cleanup().finally(()=>{this.sweeping=null;});
+  return this.sweeping;
+ }
+ async cleanup(){
+  const old=await stateView(this.context.store,s=>Object.entries(s.remoteLoginQrRetirements??{}));
+  for(const [id,v] of old)try{
+   await this.retire(v);
+   await this.context.store.transact(s=>{if(s.remoteLoginQrRetirements?.[id]?.messageId===v.messageId)delete s.remoteLoginQrRetirements[id];});
+  }catch{/* Retry this old receipt without touching the replacement. */}
+  const entries=await stateView(this.context.store,s=>Object.entries(s.remoteLoginQr??{}).filter(([,e])=>e.retirePending||e.state==='sent'&&!waitingForLogin(s,s.jobs?.find(j=>j.id===e.jobId))));
   for(const[key,entry]of entries){try{await this.retire(entry);await this.context.store.transact(s=>{const v=s.remoteLoginQr?.[key];if(v?.generation===entry.generation){v.state=v.state==='sent'?'closed':v.state;v.retirePending=false;v.retiredAt=new Date(this.now()).toISOString();}});}catch{/* Keep the exact private receipt for the next cleanup attempt. */}}
  }
  async close(){this.closed=true;await Promise.allSettled([...this.workers.values()]);}
  async handle(event){
-  if(event.chat_type==='group'||String(event.content??'').trim()!=='刷新扫码')return null;
+  if(this.closed||event.chat_type!=='p2p'||!['text',undefined].includes(event.message_type)||!['user',undefined].includes(event.sender_type)||String(event.content??'').trim()!=='刷新扫码')return null;
   const profile=event.agent_profile,owner=this.context.projects.humanIdentities?.groupOwner?.[profile];
   if(!owner||event.sender_id!==owner)return null;
-  const cfg=await this.load(),jobs=await stateView(this.context.store,s=>(s.jobs??[]).filter(j=>j.originProfile===profile&&j.status==='awaiting_clarification'&&j.result?.browserLoginRequired));
+  const cfg=await this.load(),jobs=await stateView(this.context.store,s=>(s.jobs??[]).filter(j=>j.originProfile===profile&&waitingForLogin(s,j)));
+  const messageId=event.message_id??event.id;
+  const command=messageId?createHash('sha256').update(String(messageId)).digest('hex'):null;
   const handled=new Set();
-  for(const job of jobs){const e=cfg.environments[job.environmentAccess?.environmentId],b=e&&!websiteExcluded(cfg,e,e.baseUrl,job.environmentAccess?.websiteTarget)&&this.binding(job,e);if(!b||handled.has(b.key))continue;handled.add(b.key);
+  for(const job of jobs){const e=cfg.environments[job.environmentAccess?.environmentId],b=e&&!websiteExcluded(cfg,e,e.baseUrl,job.environmentAccess?.websiteTarget)&&this.binding(job,e);if(!b||handled.has(b.key))continue;
+   const ownerJob=await stateView(this.context.store,s=>s.remoteLoginQr?.[b.key]?.jobId);
+   if(ownerJob&&ownerJob!==job.id&&jobs.some(other=>other.id===ownerJob))continue;
+   handled.add(b.key);
    const previous=this.workers.get(b.key)??Promise.resolve();
    const work=previous.then(async()=>{
     if(!await this.valid(job,e,b))return;
-    await this.context.websiteBrowser.refreshLoginQr(job,e);
-    await this.context.store.transact(s=>{if(s.remoteLoginQr?.[b.key])s.remoteLoginQr[b.key].refreshRequested=true;});
-    await this.update(job,e,await this.context.websiteBrowser.loginStatusFor(job,e),b);
+    const status=await this.context.websiteBrowser.loginStatusFor(job,e);
+    await this.update(job,e,status,b,{manual:true,command});
    }).finally(()=>{if(this.workers.get(b.key)===work)this.workers.delete(b.key);});
    this.workers.set(b.key,work);await work;
   }

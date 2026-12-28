@@ -838,6 +838,10 @@ export async function handleLarkCliEvent(context, event) {
   if (agent?.systemAssistant && (agent.role ?? 'developer') !== role) throw new Error('System assistant role/profile mismatch');
   const stickerResult=await context.successStickers?.handle(event);
   if(stickerResult)return stickerResult;
+  // This exact administrator command must precede ordinary private chat intake.
+  if(event.chat_type==='p2p'){
+    const qrResult=await context.remoteLoginQr?.handle(event);if(qrResult)return qrResult;
+  }
   const directReception=await context.reception?.direct(event);if(directReception)return directReception;
   if (agent?.systemAssistant && event.chat_type === 'p2p') return { ignored: true, reason: 'assistant_group_only' };
   if (agent?.allowedChatIds && event.chat_type !== 'p2p' && !agent.allowedChatIds.includes(event.chat_id)) return { ignored: true, reason: 'outside_assistant_group' };
@@ -868,7 +872,6 @@ export async function handleLarkCliEvent(context, event) {
   }
   const enrollmentCredentialResult = await context.enrollmentCredentials?.handle(event);
   if (enrollmentCredentialResult) return enrollmentCredentialResult;
-  const qrResult=await context.remoteLoginQr?.handle(event);if(qrResult)return qrResult;
   const credentialResult = await context.websiteCredentials?.handle(event);
   if (credentialResult) return credentialResult;
   if (event.agent_role && context.agents.agents?.[role]?.profile

@@ -107,7 +107,7 @@ async function resumeWebsiteLogins(context){
      const privateMessages={
       pending:'正在获取二维码，获取后会通过飞书私聊发送给管理员。扫码成功后自动接续。',
       sent:'二维码已通过飞书私聊发送给管理员。扫码成功后自动接续，无需回复。',
-      expired:'二维码已过期。管理员可在助手私聊发送「刷新扫码」，扫描新二维码后原任务自动接续。',
+      expired:'二维码已过期。助手会尝试自动补发，连续补发两次后暂停。管理员也可在助手私聊发送「刷新扫码」。扫码确认后原任务自动接续。',
      };
      current.result.summary=privateMessages[remoteState]??messages[state]??messages.waiting;
      current.result.finalMessage=current.result.summary+' 当前网站：'+e.baseUrl;

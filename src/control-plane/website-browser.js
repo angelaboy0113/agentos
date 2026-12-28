@@ -240,8 +240,13 @@ export class WebsiteBrowser {
   if(new URL(s.page.url()).origin!==new URL(s.environment.baseUrl).origin){state.pageReady=false;state.loginRequired=true;if(!state.verificationRequired&&!state.passwordChangeRequired&&!state.credentialRejected){state.loginState=loginPageAllowed(s.page.url(),s.environment.loginNavigation)?'login_required':'request_error';if(state.loginState==='request_error')state.requestFailed=true;}}
   if(state.verificationRequired&&state.verificationFramePresent){
    for(const frame of s.page.frames())if(frame!==s.page.mainFrame()){
-    const expired=await frame.evaluate(()=>/二维码.{0,8}(?:失效|过期)|QR code.{0,15}expired/i.test(document.body?.innerText??'')).catch(()=>false);
-    if(expired)state.verificationExpired=true;
+    const flags=await frame.evaluate(()=>{
+     const text=document.body?.innerText??'';
+     return {expired:/二维码.{0,8}(?:失效|过期)|(?:^|\n)\s*(?:刷新二维码|Refresh QR code)\s*(?:\n|$)|QR code.{0,15}expired/i.test(text),
+      scanned:/扫码成功|已扫码|已扫描|请在手机.{0,8}确认|QR code scanned/i.test(text)};
+    }).catch(()=>null);
+    if(flags?.expired)state.verificationExpired=true;
+    if(flags?.scanned)state.verificationScanned=true;
    }
   }
   if(state.loginRequired&&s.authResult&&!state.verificationRequired&&!state.passwordChangeRequired)Object.assign(state,s.authResult);
@@ -300,7 +305,7 @@ export class WebsiteBrowser {
   if(e.loginNavigation?.remoteQr!==true||e.loginNavigation.interactive!==true)throw Error('Remote QR not configured');
   if(!await this.authorize(job,true,{url:()=>e.baseUrl,method:()=> 'GET',resourceType:()=> 'document'}))throw Error('Login scope expired');
   const s=await this.state(job,e),status=await this.loginStatus(s);
-  if(!status.loginRequired||!status.verificationRequired||status.verificationExpired)return null;
+  if(!status.loginRequired||!status.verificationRequired||status.verificationExpired||status.verificationScanned)return null;
   const candidates=[];
   for(const frame of s.page.frames())for(const img of await frame.locator('img').all()){
    const src=await img.getAttribute('src');if(!/(?:qrcode|\/qr\/|data:image)/i.test(src??''))continue;
@@ -314,24 +319,43 @@ export class WebsiteBrowser {
    if(drawn)candidates.push(canvas);
   }
   if(candidates.length!==1)return null; // An ambiguous page must never expose an arbitrary image.
-  const buffer=await candidates[0].screenshot({type:'png',timeout:10000});
+  // A refresh mask or confirmation overlay can cover a still-visible canvas.
+  const exposed=()=>candidates[0].evaluate(el=>{
+   const box=el.getBoundingClientRect();
+   const hit=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
+   return el===hit&&(!(el instanceof HTMLImageElement)||el.complete&&el.naturalWidth>0);
+  }).catch(()=>false);
+  if(!await exposed())return null;
+  const buffer=await candidates[0].screenshot({type:'png',timeout:3500});
   if(buffer.length>2*1024*1024||buffer.subarray(0,8).toString('hex')!=='89504e470d0a1a0a')throw Error('Invalid QR image');
-  const after=await this.loginStatus(s);if(!after.loginRequired||after.verificationExpired)return null;
+  const after=await this.loginStatus(s);if(!after.loginRequired||!after.verificationRequired||after.verificationExpired||after.verificationScanned||!await exposed())return null;
   return {buffer,sha256:createHash('sha256').update(buffer).digest('hex')};
  }
- async refreshLoginQr(job,e){
-  if(e.loginNavigation?.remoteQr!==true)throw Error('Remote QR not configured');
-  const s=await this.state(job,e),status=await this.loginStatus(s);if(!status.loginRequired)return;
-  if(!await this.authorize(job,true,{url:()=>s.initialTarget,method:()=> 'GET',resourceType:()=> 'document'}))throw Error('Login scope expired');
+ async refreshLoginQr(job,e,{automatic=false}={}){
+  if(e.loginNavigation?.remoteQr!==true||e.loginNavigation.interactive!==true)throw Error('Remote QR not configured');
+  const s=await this.state(job,e),status=await this.loginStatus(s);
+  if(!status.loginRequired||status.verificationScanned||status.passwordChangeRequired||status.credentialRejected||status.rateLimited)return status;
+  if(automatic&&(!status.verificationRequired||!status.verificationExpired))return status;
+  const authorized=()=>this.authorize(job,true,{url:()=>s.initialTarget,method:()=> 'GET',resourceType:()=> 'document'});
+  if(!await authorized())throw Error('Login scope expired');
   if(status.verificationExpired&&loginPageAllowed(s.page.url(),e.loginNavigation)){
-   const refresh=s.page.getByText(/^(?:刷新二维码|Refresh QR code)$/i);
+   const refresh=s.page.getByText(/^\s*(?:刷新二维码|Refresh\s+QR\s+code)\s*$/i);
    if(await refresh.count()===1&&await refresh.isVisible()){
-    await refresh.click();
+    const latest=await this.loginStatus(s);
+    if(!latest.verificationExpired||latest.verificationScanned||!loginPageAllowed(s.page.url(),e.loginNavigation))return latest;
+    await refresh.click({timeout:3000});
     return this.loginStatus(s);
    }
   }
+  // Only the original approved read landing is eligible for re-entry. Never
+  // reload arbitrary provider pages or replay a business action.
+  const latest=await this.loginStatus(s);
+  if(!latest.loginRequired||latest.verificationScanned||latest.passwordChangeRequired||latest.rateLimited||latest.credentialRejected||
+    automatic&&(!latest.verificationRequired||!latest.verificationExpired))return latest;
   await s.page.goto(s.initialTarget,{waitUntil:'domcontentloaded',timeout:30000});
-  return this.beginInteractiveLogin(job,e); // Explicit administrator request, no business operation replay.
+  const after=await this.loginStatus(s);
+  if(after.pageReady||after.verificationRequired)return after;
+  return this.beginInteractiveLogin(job,e);
  }
  async loginReady(job,e){const s=await this.state(job,e);return (await this.loginStatus(s)).pageReady===true;}
  async submitCredentials(job,e,cred,{force=false}={}){

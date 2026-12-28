@@ -24,7 +24,9 @@ export function browserLoginState(target, policy){
  })());
  const interactivePrompt=loginControl&&/欢迎登录|扫码登录|请使用.{0,20}微信.{0,20}扫码验证/.test(text);
  const qrInstructions=/扫码登录|请使用.{0,30}扫码|scan.{0,20}(?:QR|code)/i.test(text);
- const verification=challenge||!passwords.length&&(interactivePrompt&&/扫码/.test(text)||authPath&&qrInstructions);
+ const expired=/二维码.{0,8}(?:失效|过期)|(?:^|\n)\s*(?:刷新二维码|Refresh QR code)\s*(?:\n|$)|QR code.{0,15}expired/i.test(text);
+ const scanned=/(?:^|\n)\s*(?:扫码成功|已扫码|已扫描|请在手机(?:上|端)?(?:点击)?确认|请在(?:手机)?飞书(?:上|客户端)?确认|QR code scanned|confirm (?:on|in) (?:your )?(?:mobile|phone))[^\n]{0,48}(?:\n|$)/i.test(text);
+ const verification=challenge||!passwords.length&&(interactivePrompt&&/扫码/.test(text)||authPath&&(qrInstructions||scanned||expired));
  const loginRequired=!!(passwords.length||authPath||passwordChange||verification||denied&&loginControl||interactivePrompt||privateLoginRequired);
  const accessDenied=!loginRequired&&(
   /(?:^|\/)error\/(?:no-access|access-denied|forbidden|unauthorized)(?:[/?#]|$)/i.test(location.pathname+location.hash)||
@@ -33,7 +35,7 @@ export function browserLoginState(target, policy){
  const loginState=accessDenied?'access_denied':passwordChange?'password_change_required':verification?'verification_required':loginRequired?(error?'rejected':'login_required'):loading?'loading':'ready';
  const verificationImageReady=verification&&[...document.querySelectorAll('img')].filter(visible).some(e=>e.complete&&e.naturalWidth>0&&/qrcode|qrconnect|^data:image\//i.test(e.getAttribute('src')??''));
  const verificationFramePresent=verification&&[...document.querySelectorAll('iframe')].filter(visible).some(e=>/qrconnect|qrcode/i.test(e.getAttribute('src')??''));
- return {loginState,loginRequired,...(privateLoginRequired?{privateLoginRequired:true}:{}),credentialFormVisible:passwords.length>0,verificationRequired:verification,verificationImageReady,verificationFramePresent,verificationExpired:verification&&/二维码.{0,8}(?:失效|过期)|(?:^|\n)刷新二维码(?:\n|$)|QR code.{0,15}expired/i.test(text),passwordChangeRequired:passwordChange,credentialRejected:loginState==='rejected',pageReady:loginState==='ready'};
+ return {loginState,loginRequired,...(privateLoginRequired?{privateLoginRequired:true}:{}),credentialFormVisible:passwords.length>0,verificationRequired:verification,verificationImageReady,verificationFramePresent,...(verification&&scanned?{verificationScanned:true}:{}),verificationExpired:verification&&expired,passwordChangeRequired:passwordChange,credentialRejected:loginState==='rejected',pageReady:loginState==='ready'};
 }
 // Examine allowlisted response fields transiently; raw payloads and text never leave this function.
 export function authResponseState(status,payload){

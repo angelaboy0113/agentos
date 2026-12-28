@@ -63,3 +63,38 @@ test('reviewed identity login can open the QR challenge and refresh the provider
  assert.equal(active.verificationExpired,false);
  assert.equal(p.url(),page);
 });
+
+test('a reviewed QR overlay renews in the original tab and phone confirmation is never interrupted',async t=>{
+ const c=await chromium.launch({headless:true});t.after(()=>c.close());
+ const p=await c.newPage();
+ await p.route('**/*',r=>r.fulfill({contentType:'text/html;charset=utf-8',body:`
+   <h1>扫码登录</h1><canvas width="160" height="160"></canvas>
+   <script>
+   window.draw=n=>{
+     const d=document.querySelector('canvas').getContext('2d');
+     d.fillStyle='white';d.fillRect(0,0,160,160);
+     d.fillStyle='black';d.fillRect(n,0,80,160);
+   };draw(0);
+   </script>`}));
+ await p.goto(page);
+ const b=new WebsiteBrowser('/unused'),e={baseUrl:base,loginNavigation:navigation},j={};
+ b.state=async()=>({page:p,environment:e,initialTarget:base,blockedLoginReads:new Set()});
+ const first=await b.captureLoginQr(j,e);
+ assert.ok(first);
+ await p.evaluate(()=>{
+  const button=document.createElement('div');button.textContent='  刷新二维码  ';
+  button.onclick=()=>{draw(80);button.remove();};document.body.append(button);
+ });
+ const expired=await b.loginStatusFor(j,e);
+ assert.equal(expired.verificationExpired,true);
+ assert.equal(await b.captureLoginQr(j,e),null);
+ await b.refreshLoginQr(j,e,{automatic:true});
+ assert.equal(p.url(),page);
+ const next=await b.captureLoginQr(j,e);
+ assert.notEqual(next.sha256,first.sha256);
+ await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<p>扫码成功，请在手机上确认</p>'));
+ assert.equal((await b.loginStatusFor(j,e)).verificationScanned,true);
+ assert.equal(await b.captureLoginQr(j,e),null);
+ assert.equal((await b.refreshLoginQr(j,e)).verificationScanned,true);
+ assert.equal(p.url(),page);assert.equal(p.context().pages().length,1);
+});
