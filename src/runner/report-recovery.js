@@ -121,6 +121,10 @@ export async function pendingReports(owner){
       !Array.isArray(r.refs)||r.refs[0]!==receipt.datasetRef||r.refs[1]!==receipt.coverage.populationRef)continue;
    const item={...receipt.file,verificationHash:sha};
    await reportFile(owner.dataDir,owner.job.id,item,{includeContent:false});
+   if(receipt.deliveredSummary){
+    const {checkSummaryParent}=await import('./delivered-summary.js');
+    await checkSummaryParent(owner,receipt.deliveredSummary);
+   }
    if(await sourceFingerprint(owner,r.refs,{verify:true})!==r.inputs)continue;
    items.push(item);known.add(id);
   }catch(e){

@@ -1,3 +1,4 @@
+import {verifyDeliveredSummary} from './delivered-summary.js';
 import {writeResumableDraft} from './report-progress.js';
 import {pendingReports,publishReceipt,reportBinding} from './report-recovery.js';
 import {runWorkspace,workspace,external,bulkKeys,bulkIndex,rowSet,rowMap,orderedKeys,rowList,difference,tick} from '../shared/report-workspace.js';
@@ -73,7 +74,7 @@ export class ReportDatasets {
  async importInput(data){
   await this.check();if(!this.storage||!data.inputEvidence||!data.complete)throw new ReportInputError('缺少本任务已核验的输入数据集');
   const ref='dataset-'+randomUUID(),saved=await this.storage.save(ref,data,this.snapshotId);await this.check();this.remember(ref,{...data,snapshotId:saved.snapshotId,readAt:saved.readAt});this.sourceScopes.set(ref,this.scope);
-  return {datasetRef:ref,kind:'input',columns:data.columns,rowCount:data.rows.length,readAt:saved.readAt,dataHash:saved.dataHash,complete:true,inputEvidence:data.inputEvidence,preview:preview(data.rows,this.previewRows),note:'原始用户输入，不是SQL查询、独立金额基准或同事务快照；没有自动表头、去重或补零。用collect_dataset_values完整生成in_set，再从当前已批准数据库取证。'};
+  return {datasetRef:ref,kind:'input',columns:data.columns,rowCount:data.rows.length,readAt:saved.readAt,dataHash:saved.dataHash,complete:true,inputEvidence:data.inputEvidence,preview:preview(data.rows,this.previewRows),note:'原始用户输入，不是SQL查询、独立金额基准或同事务快照；没有自动表头、去重或补零。仅汇总已交付CSV时可直接summarize_dataset，按完整原文件逐组复核。需补查时用collect_dataset_values完整生成in_set，再从当前已批准数据库取证。'};
  }
  newSnapshot(){this.snapshotId=randomUUID();this.collected.clear();this.#verifiedDerivations.clear();}
  cleanRow(statement,row){
@@ -830,7 +831,8 @@ export class ReportDatasets {
   const periodPopulation=population?.derivation?.kind==='period_grid'&&population.derivation.args.sources.length===0;
   let populationBase=periodPopulation?await this.restore(population.derivation.args.populationRef):population;
   const populationVisited=new Set();while(['dataset_summary','dataset_transform','dataset_relation','dimension_extension','random_sample'].includes(populationBase?.derivation?.kind)){const ref=populationBase.derivation.args.datasetRef;if(populationVisited.has(ref))throw new ReportInputError('范围依赖循环');populationVisited.add(ref);populationBase=await this.describeEvidence(ref);}
-  if(!population?.complete||population.reportDraft||!(populationBase?.queryHash&&populationBase.queryDefinition||[1,2].includes(populationBase?.inputEvidence?.version)&&populationBase.inputEvidence.kind==='native-cloud-sheet'&&populationBase.inputEvidence.rowKey===args.populationKey&&populationBase.inputEvidence.rowCount===(populationBase.rowCount??populationBase.rows.length))||!population.columns.includes(args.populationKey))throw new ReportInputError('完整对象范围必须来自独立原始查询数据集，不能拿草稿自身当覆盖证明；期间覆盖请从原始对象集合单独period_dataset，sources=[]，populationKey使用其period_key；inspect_dataset的finalization.populationCandidates和populationPlans可定位已有来源及范围，不需重查整套数据');
+  const delivered=population?.derivation?.kind==='dataset_summary'&&populationBase?.inputEvidence?.kind==='delivered-report';
+  if(!population?.complete||population.reportDraft||!(delivered||populationBase?.queryHash&&populationBase.queryDefinition||[1,2].includes(populationBase?.inputEvidence?.version)&&populationBase.inputEvidence.kind==='native-cloud-sheet'&&populationBase.inputEvidence.rowKey===args.populationKey&&populationBase.inputEvidence.rowCount===(populationBase.rowCount??populationBase.rows.length))||!population.columns.includes(args.populationKey))throw new ReportInputError('完整对象范围必须来自独立原始查询数据集，不能拿草稿自身当覆盖证明；期间覆盖请从原始对象集合单独period_dataset，sources=[]，populationKey使用其period_key；inspect_dataset的finalization.populationCandidates和populationPlans可定位已有来源及范围，不需重查整套数据');
   const expected=await uniqueKeys(population,args.populationKey);
   const ids=draftKeys(args.datasetRef,draft,this.storage?.root);
   const invalidKey=()=>{throw new ReportInputError('草稿缺少完整内部主键索引；重新生成草稿后核验');};
@@ -850,8 +852,12 @@ export class ReportDatasets {
   for(const c of draft.columns)leaves(c.value,data.numericColumns?.includes(c.label)||c.total===true);
   if(!Array.isArray(args.checks))throw new ReportInputError('checks必须为分量合计核验数组');
   const totals=[],proofs=[],checkErrors=[],seenChecks=new Set();const times=[population,data,...sources.values()];
-  let previousReference;
-  for(const [checkIndex,c] of args.checks.entries()){
+  let previousReference,deliveredSummary;
+  if(delivered){
+   const verified=await verifyDeliveredSummary(this,draft,args,sources,population);
+   deliveredSummary=verified.deliveredSummary;
+   totals.push(...verified.totals);
+  }else for(const [checkIndex,c] of args.checks.entries()){
    try{
    if(!c||typeof c!=='object'||typeof c.source!=='string'||typeof c.column!=='string'||typeof c.referenceRef!=='string'||typeof c.referenceColumn!=='string')throw new ReportInputError('checks每项必须明确source、column、referenceRef和referenceColumn');
    const source=sources.get(c.source),ref=previousReference&&previousReference.id===c.referenceRef?previousReference.data:await this.restore(c.referenceRef),name=c.source+':'+c.column;
@@ -923,6 +929,11 @@ export class ReportDatasets {
   const info=await lstat(path.join(this.directory,draft.file.filename));
   if(!info.isFile()||info.isSymbolicLink()||info.size!==draft.file.bytes||await hashFile(path.join(this.directory,draft.file.filename))!==draft.file.sha256)throw new ReportInputError('草稿文件已变化，不能交付');
   const receipt={version:1,datasetRef:args.datasetRef,formulas:draft.columns,status:'verified',originalQuestion:this.originalQuestion,verifiedAt:new Date().toISOString(),file:draft.file,requirement:args.requirement,scopeEvidence:args.scopeEvidence,columnRules:args.columnRules,coverage:{populationRef:args.populationRef,populationKey:args.populationKey,rowCount:actual.size},totals,sources:[...sources].map(([name,d])=>({name,dataHash:hash(d),queryHash:d.queryHash,queryDefinition:queryPreview(d.queryDefinition),derivation:d.derivation,readAt:d.readAt,snapshotId:d.snapshotId})),proofs,readWindow:{earliest:new Date(Math.min(...timestamps)).toISOString(),latest:new Date(Math.max(...timestamps)).toISOString(),spreadMs:Math.max(...timestamps)-Math.min(...timestamps),maxSpreadMs:this.snapshotWindowMs},snapshotNote:this.snapshotWindowMs===null?'记录全部来源真实取数起止时间，未设置固定跨来源时间窗口；不代表同一事务，业务定义仍须审阅。':'按管理员配置的取数窗口核验，不代表多轮属于同一事务；业务定义依据由Agent核实，程序不能理解并证明业务语义正确。'};
+  if(deliveredSummary){
+   receipt.deliveredSummary=deliveredSummary;
+   receipt.readWindow=deliveredSummary.readWindow;
+   receipt.snapshotNote='按已交付原文件的完整数据逐组复算，沿用原文件取数时点，未刷新数据库。';
+  }
   const registered=await publishReceipt(this,receipt,args);
   return {...registered,coverage:receipt.coverage,totals,readWindow:receipt.readWindow,snapshotNote:receipt.snapshotNote,stage:'列、对象覆盖和计算分量合计核验通过；业务语义仍以所列依据为准，可在最终任务通过后回复文件'};
  }

@@ -115,3 +115,6 @@ export const divide=(a,b,options={})=>ratio(a,b,{precision:12,...options},1,'');
 
 export const addExact=(a,b)=>format(amount(String(a))+amount(String(b)));
 export const compareExact=(a,b)=>amount(String(a))<amount(String(b))?-1:amount(String(a))>amount(String(b))?1:0;
+
+// The independent CSV verifier uses the same strict fixed-scale scalar codec.
+export {amount,format};

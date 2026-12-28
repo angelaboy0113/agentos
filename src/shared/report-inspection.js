@@ -160,6 +160,10 @@ async function inspectBoundReport(dataDir,job,{fileId,section='summary',offset=0
      await sourceFingerprint({storage,maxRows:Number.MAX_SAFE_INTEGER,check:tick},r.refs,{verify:true,verifiedRefs})!==r.inputs)
    fail('已登记的核验基准或依赖发生变化，不能复用旧结果');
  }
+ if(receipt.deliveredSummary){
+  const {sourceJobId,sourceFile}=receipt.deliveredSummary;
+  await reportFile(dataDir,sourceJobId,sourceFile,{includeContent:false});
+ }
  const checks=receipt.totals??[];
  const binding={fileId:item.id,sourceJobId,datasetRef:bound.id,sha256:item.sha256,verificationHash:item.verificationHash,rowCount:item.rowCount};
  const audit={status:'passed',checkedRows:item.rowCount,checkedCells:item.rowCount*columns.length,note:'实际CSV逐行等于绑定固定公式的计算结果；业务口径仍需对照原问题和来源依据审阅。'};

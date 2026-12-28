@@ -1,6 +1,7 @@
 import {reportFile} from './report-files.js';
 
 function sourceReferences(receipt,item) {
+ if(receipt.deliveredSummary)return [{...receipt.deliveredSummary.sourceFile,sourceJobId:receipt.deliveredSummary.sourceJobId}];
  if(receipt.csvArtifact)return receipt.csvArtifact.sourceFiles??[];
  const revision=receipt.revision??receipt.workbookRevision;
  if(revision)return [{...revision.sourceFile,sourceJobId:revision.sourceJobId}];
@@ -11,12 +12,13 @@ function sourceReferences(receipt,item) {
 const text=(value,length)=>typeof value==='string'?value.slice(0,length):null;
 function summarize(receipt,item,jobId,parents) {
  const artifact=receipt.csvArtifact,revision=receipt.revision??receipt.workbookRevision;
- const transformations=artifact?.recipe?.sources?.map(({fileId,filters},i)=>({fileId,filters,enumMappings:artifact.coverage?.[i]?.enumMappings}))??
+ const summary=receipt.deliveredSummary;
+ const transformations=summary?[{fileId:summary.sourceFile.id,dimensions:summary.dimensions,measures:summary.measures}]:artifact?.recipe?.sources?.map(({fileId,filters},i)=>({fileId,filters,enumMappings:artifact.coverage?.[i]?.enumMappings}))??
   (revision?[{fileId:revision.sourceFile?.id,filters:revision.recipe?.filters,sheetNames:revision.recipe?.sheetNames,enumMappings:revision.enumMappings}]:[]);
 
  return {
   fileId:item.id,sourceJobId:jobId,sha256:item.sha256,verificationHash:item.verificationHash,
-  rowCount:item.rowCount,parents,kind:receipt.csvArtifact?'csv_artifact':receipt.revision||receipt.workbookRevision?'revision':item.kind??'query',
+  rowCount:item.rowCount,parents,kind:receipt.deliveredSummary?'delivered_summary':receipt.csvArtifact?'csv_artifact':receipt.revision||receipt.workbookRevision?'revision':item.kind??'query',
   requirement:text(receipt.requirement??receipt.originalQuestion,1000),
   scopeEvidence:text(receipt.scopeEvidence,1600),readWindow:receipt.readWindow??null,
   snapshotNote:text(receipt.snapshotNote,360),
