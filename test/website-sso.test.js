@@ -143,3 +143,12 @@ test('a small center brand image leaves the code readable but an opaque mask can
  await p.evaluate(()=>{cover.style.display='none';logo.style.width='155px';logo.style.height='155px';});
  assert.equal(await b.captureLoginQr({},e),null);
 });
+
+test('brand animation does not change the identity of the QR canvas',async t=>{
+ const {b,e,p}=await privateCodePage(t);
+ const first=await b.captureLoginQr({},e);
+ await p.evaluate(()=>{logo.style.background='blue';});
+ const other=await b.captureLoginQr({},e);
+ assert.notDeepEqual(first.buffer,other.buffer);
+ assert.equal(first.sha256,other.sha256);
+});

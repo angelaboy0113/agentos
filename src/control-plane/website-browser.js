@@ -345,10 +345,22 @@ export class WebsiteBrowser {
     clear(.5,.5)&&[.16,.84].every(x=>[.16,.84].every(y=>clear(x,y)));
   }).catch(()=>false);
   if(!await exposed())return null;
+  // Hash only the canvas inside the verified page. A moving logo or browser
+  // repaint can alter the screenshot bytes while the challenge stays the same.
+  // The delivered image is still exactly the visible screenshot.
+  const fingerprint=()=>candidates[0].evaluate(async el=>{
+   if(!(el instanceof HTMLCanvasElement))return null;
+   const data=el.getContext('2d').getImageData(0,0,el.width,el.height).data;
+   const digest=await crypto.subtle.digest('SHA-256',data);
+   return [...new Uint8Array(digest)].map(n=>n.toString(16).padStart(2,'0')).join('');
+  }).catch(()=>false);
+  const key=await fingerprint();
+  if(key===false)return null;
   const buffer=await candidates[0].screenshot({type:'png',timeout:3500});
   if(buffer.length>2*1024*1024||buffer.subarray(0,8).toString('hex')!=='89504e470d0a1a0a')throw Error('Invalid QR image');
   const after=await this.loginStatus(s);if(!after.loginRequired||!after.verificationRequired||after.verificationExpired||after.verificationScanned||!await exposed())return null;
-  return {buffer,sha256:createHash('sha256').update(buffer).digest('hex')};
+  if(key!==null&&key!==await fingerprint())return null;
+  return {buffer,sha256:key??createHash('sha256').update(buffer).digest('hex')};
  }
  async refreshLoginQr(job,e,{automatic=false}={}){
   if(e.loginNavigation?.remoteQr!==true||e.loginNavigation.interactive!==true)throw Error('Remote QR not configured');

@@ -1,6 +1,6 @@
 # Private remote login verification
 
-Version 1.181.1. A reviewed website entry may opt into `loginNavigation.remoteQr: true` together with `interactive: true` and its exact reviewed login button steps. See `config/remote-login-qr.example.json`. No new Feishu permission is required if that robot can already send private text/images to its trusted administrator.
+Version 1.181.2. A reviewed website entry may opt into `loginNavigation.remoteQr: true` together with `interactive: true` and its exact reviewed login button steps. See `config/remote-login-qr.example.json`. No new Feishu permission is required if that robot can already send private text/images to its trusted administrator.
 
 When an approved interactive remote-QR site reports an interactive login requirement, the investigator yields its existing checkpoint immediately. It does not wait for public script listing or another planning turn while the code ages. Other public-evidence paths are unchanged.
 
@@ -18,7 +18,7 @@ For a private application whose logged-out fallback looks like a normal page, `l
 
 1. 收到助手私聊后只扫同一任务最新的图片。已扫码时在手机上完成确认。网页登录由登录站点决定有效期，不能保证图片送达后仍有固定秒数。
 2. 等待登录轮询在同一任务页识别过期提示，撤回旧图，再经已审核的扫码入口申请新码。页面自行换码也会复核。刷新按钮消失不代表已换码，图片必须不同，发送前重新检查有效性。首次私聊提示沿用至本轮结束。
-3. 每轮自动补发两张新图。若仍未扫码，暂停自动发图，原任务和登录检查继续。由已绑定的管理员向原机器人私聊发送纯文本 `刷新扫码`，可重新开启一轮。指令优先于普通私聊接待，同一条消息的重复回调不会重复刷新。群聊、其他用户及其他机器人不能触发。
+3. 每轮最多自动补发两张新图，收到飞书图片回执才计数。未发出的旧版预留名额也会恢复。对画布用内容摘要判断是否换码，页面重绘和图标动画不作为换码依据，用户收到的仍是页面可见的原图。若仍未扫码，暂停自动发图，原任务和登录检查继续。由已绑定的管理员向原机器人私聊发送纯文本 `刷新扫码`，可重新开启一轮。指令优先于普通私聊接待，同一条消息的重复回调不会重复刷新。群聊、其他用户及其他机器人不能触发。
 4. 看到手机确认提示、限流、改密等状态时不自动换码。授权变化、任务取消或问题撤回后停止发码。只有目标应用恢复后才按原有授权接续。
 5. 排查时按任务核对 `remoteLoginQr` 的代次、状态、图片投递和撤回时间。旧图撤回失败时独立保留旧回执到 `remoteLoginQrRetirements`，清理时只重试旧回执。不要导出图片、票据或登录链接。若没有新码，核对页面加载、扫码入口和安全提示，不要反复扫旧图或绕过站点验证。
 

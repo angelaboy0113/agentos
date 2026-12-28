@@ -200,3 +200,56 @@ test('a private refresh racing the first poll survives repeated callback deliver
  assert.equal(images(f).length,1);
  assert.equal(entryOf(f).sha256,'1'.repeat(64));
 });
+
+test('a pending generation consumes no replacement until Feishu returns the image receipt',async t=>{
+ const f=await fixture(t),web=rotating(f);
+ await f.service.observe(f.job,f.e,waiting);
+ const capture=web.captureLoginQr;
+ let calls=0;
+ web.captureLoginQr=()=>++calls===2?null:capture();
+ f.advance(70000);
+ await f.service.observe(f.job,f.e,expired);
+ assert.equal(entryOf(f).state,'pending');
+ assert.equal(entryOf(f).replacements,0);
+ f.advance(70000);
+ await f.service.observe(f.job,f.e,expired);
+ assert.equal(entryOf(f).replacements,1);
+ assert.equal(images(f).length,2);
+ f.advance(70000);
+ await f.service.observe(f.job,f.e,expired);
+ assert.equal(images(f).length,3);
+ assert.equal(entryOf(f).replacements,2);
+ f.advance(70000);
+ await f.service.observe(f.job,f.e,expired);
+ assert.equal(images(f).length,3);
+});
+
+test('legacy unsent replacement is recovered exactly once without resetting a delivered batch',async t=>{
+ const f=await fixture(t);rotating(f);
+ await f.service.observe(f.job,f.e,waiting);
+ const old=entryOf(f);
+ Object.assign(old,{generation:19,replacements:2,state:'expired'});
+ for(const key of ['pendingReplacement','sentAt','messageId','retiredAt'])delete old[key];
+ const svc=new RemoteLoginQr(f.context);
+ await svc.observe(f.job,f.e,waiting);
+ assert.equal(entryOf(f).generation,19); // stale pixels are not redelivered
+ await f.context.websiteBrowser.refreshLoginQr();
+ await svc.observe(f.job,f.e,waiting);
+ assert.equal(entryOf(f).generation,20);
+ assert.equal(entryOf(f).replacements,2);
+ await svc.observe(f.job,f.e,expired);
+ assert.equal(entryOf(f).state,'expired');
+ assert.equal(images(f).length,2);
+});
+
+test('a changing second capture cannot withdraw a still valid private code',async t=>{
+ const f=await fixture(t),web=rotating(f);
+ await f.service.observe(f.job,f.e,waiting);
+ const previous=entryOf(f).generation;
+ const capture=web.captureLoginQr;
+ web.captureLoginQr=async()=>{await web.refreshLoginQr();return capture();};
+ f.advance(10000);await f.service.observe(f.job,f.e,waiting);
+ assert.equal(entryOf(f).state,'sent');
+ assert.equal(entryOf(f).generation,previous);
+ assert.equal(f.calls.filter(c=>c[0]==='DELETE').length,0);
+});

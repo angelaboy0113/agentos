@@ -8,6 +8,17 @@ import {isEnvironmentOwner,loadEnvironments} from '../shared/environment-access.
 import {messageIdOf} from './live-cards.js';
 
 const AUTO_REPLACEMENTS=2;
+// Older pending entries reserved an automatic replacement before upload.
+// Only an actual receipt consumes the budget, including across restarts.
+function unconfirmedLegacy(v){
+ return v?.pendingReplacement===undefined&&v?.replacements>0&&!v.messageId&&!v.sentAt;
+}
+function delivered(v){
+ return (v?.replacements??0)-(unconfirmedLegacy(v)?1:0);
+}
+function pendingReplacement(v){
+ return v?.pendingReplacement===true||unconfirmedLegacy(v);
+}
 function waitingForLogin(s,j){
  const q=s.questions?.[j?.questionId];
  return j?.status==='awaiting_clarification'&&j.result?.browserLoginRequired===true&&!j.nextJobId&&!q?.withdrawnAt&&!q?.archivedAt;
@@ -71,7 +82,7 @@ export class RemoteLoginQr {
     if(same&&(expired||manual&&entry.state==='sent')){
      await this.mark(entry,'expired');entry=await read();
     }
-    if(!manual&&same&&((entry.replacements??0)>=AUTO_REPLACEMENTS||entry.nextRefreshAt>this.now()||entry.retryAt>this.now()))return;
+    if(!manual&&same&&(delivered(entry)>=AUTO_REPLACEMENTS||entry.nextRefreshAt>this.now()||entry.retryAt>this.now()))return;
     if(!browser.refreshLoginQr||!await this.valid(job,e,b))return;
     // Persist the throttle before the click. A slow repaint or restart cannot
     // trigger repeated navigation while the provider prepares a new image.
@@ -86,7 +97,7 @@ export class RemoteLoginQr {
       v=s.remoteLoginQr[b.key]={...b,jobId:job.id,environmentId:job.environmentAccess.environmentId,generation:v?.generation??0,state:'expired'};
      }
      v.nextRefreshAt=this.now()+30000;
-     if(manual){v.refreshRequested=true;v.replacements=0;delete v.retryAt;if(command)v.command=command;}
+     if(manual){v.refreshRequested=true;v.pendingReplacement=false;v.replacements=0;delete v.retryAt;if(command)v.command=command;}
     });
     entry=await read();
     if(!await this.valid(job,e,b))return;
@@ -95,15 +106,21 @@ export class RemoteLoginQr {
     if(!next?.verificationRequired||!next.loginRequired||next.verificationExpired||next.verificationScanned)return;
    }
    const requested=manual||entry?.jobId===job.id&&entry.refreshRequested;
-   const replacing=same&&!!entry.messageId&&['sent','expired'].includes(entry.state);
-   if(replacing&&!requested&&entry.state==='expired'&&(entry.replacements??0)>=AUTO_REPLACEMENTS)return;
+   const replacing=same&&(pendingReplacement(entry)||!!entry.messageId&&['sent','expired'].includes(entry.state));
+   if(replacing&&!requested&&entry.state==='expired'&&delivered(entry)>=AUTO_REPLACEMENTS)return;
    this.nextCheck.set(b.key,this.now()+7000);
    const image=await browser.captureLoginQr(job,e);
    if(!image||!await this.valid(job,e,b))return;
    const identical=entry?.sha256===image.sha256;
    // Neither an expiry overlay disappearing nor a click proves the pixels changed.
    if(identical&&same&&entry.state!=='pending')return;
-   if(replacing&&!requested&&(entry.replacements??0)>=AUTO_REPLACEMENTS){
+   // A transient paint must never revoke a valid image. Recheck before
+   // retiring the previous receipt, not just before uploading its successor.
+   if(same&&entry.state==='sent'&&!identical){
+    const confirm=await browser.captureLoginQr(job,e);
+    if(!confirm||confirm.sha256!==image.sha256||!await this.valid(job,e,b))return;
+   }
+   if(replacing&&!requested&&delivered(entry)>=AUTO_REPLACEMENTS){
     await this.mark(entry,'expired');return;
    }
    if(!same||!identical||entry.state!=='pending'){
@@ -113,7 +130,7 @@ export class RemoteLoginQr {
     const old=entry;
     entry={...b,jobId:job.id,environmentId:job.environmentAccess.environmentId,sha256:image.sha256,
      generation:(old?.generation??0)+1,state:'pending',createdAt:new Date(this.now()).toISOString(),
-     replacements:requested||!same?0:(old.replacements??0)+(replacing?1:0),
+     replacements:requested||!same?0:delivered(old),pendingReplacement:!requested&&replacing,
      ...(command?{command}:same&&old.command?{command:old.command}:{}),
      ...(same&&old.noticeMessageId&&!requested?{noticeMessageId:old.noticeMessageId}:{})};
     await this.context.store.transact(s=>{
@@ -145,7 +162,11 @@ export class RemoteLoginQr {
     const sent=await this.context.feishu.replyImage(null,file,{profile:b.profile,privateRecipient:b.owner,idempotencyKey:uuid});
     const id=messageIdOf(sent);if(!id)throw Error('Private QR image receipt missing');
     await this.context.store.transact(s=>{
-     const v=s.remoteLoginQr[b.key];v.messageId=id;v.state='sent';v.sentAt=new Date(this.now()).toISOString();
+     const v=s.remoteLoginQr[b.key];
+     if(v.generation!==entry.generation||v.state!=='pending')return;
+     v.replacements=delivered(v)+(pendingReplacement(v)?1:0);
+     delete v.pendingReplacement;
+     v.messageId=id;v.state='sent';v.sentAt=new Date(this.now()).toISOString();
      delete v.refreshRequested;delete v.retryAt;delete v.error;
     });
     if(!await this.valid(job,e,b))await this.sweep();
