@@ -240,11 +240,7 @@ export class WebsiteBrowser {
   if(new URL(s.page.url()).origin!==new URL(s.environment.baseUrl).origin){state.pageReady=false;state.loginRequired=true;if(!state.verificationRequired&&!state.passwordChangeRequired&&!state.credentialRejected){state.loginState=loginPageAllowed(s.page.url(),s.environment.loginNavigation)?'login_required':'request_error';if(state.loginState==='request_error')state.requestFailed=true;}}
   if(state.verificationRequired&&state.verificationFramePresent){
    for(const frame of s.page.frames())if(frame!==s.page.mainFrame()){
-    const flags=await frame.evaluate(()=>{
-     const text=document.body?.innerText??'';
-     return {expired:/二维码.{0,8}(?:失效|过期)|(?:^|\n)\s*(?:刷新二维码|Refresh QR code)\s*(?:\n|$)|QR code.{0,15}expired/i.test(text),
-      scanned:/扫码成功|已扫码|已扫描|请在手机.{0,8}确认|QR code scanned/i.test(text)};
-    }).catch(()=>null);
+    const flags=await frame.evaluate(browserLoginState,{qrFrameOnly:true}).catch(()=>null);
     if(flags?.expired)state.verificationExpired=true;
     if(flags?.scanned)state.verificationScanned=true;
    }
@@ -322,8 +318,31 @@ export class WebsiteBrowser {
   // A refresh mask or confirmation overlay can cover a still-visible canvas.
   const exposed=()=>candidates[0].evaluate(el=>{
    const box=el.getBoundingClientRect();
-   const hit=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
-   return el===hit&&(!(el instanceof HTMLImageElement)||el.complete&&el.naturalWidth>0);
+   if(el instanceof HTMLImageElement&&(!el.complete||!el.naturalWidth))return false;
+   if(el.checkVisibility&&!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;
+   const at=(x,y)=>document.elementFromPoint(box.left+box.width*x,box.top+box.height*y);
+   const hit=at(.5,.5);
+   if(hit===el)return true;
+   // An identity provider can center a small brand image on a QR canvas.
+   // Allow transparent layout wrappers around this one small image only.
+   if(!(el instanceof HTMLCanvasElement)||!(hit instanceof HTMLImageElement)||
+     !el.parentElement?.contains(hit)||!hit.complete||!hit.naturalWidth||
+     hit.closest('button,a,[role=button]'))return false;
+   const clear=(x,y)=>{
+    const stack=document.elementsFromPoint(box.left+box.width*x,box.top+box.height*y);
+    const end=stack.indexOf(el);
+    return end>=0&&stack.slice(0,end).every(layer=>{
+     if(layer===hit)return true;
+     if(!layer.contains(hit)||layer.children.length!==1||layer.innerText?.trim())return false;
+     const style=getComputedStyle(layer);
+     return style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.backgroundImage==='none'&&
+      style.filter==='none'&&style.backdropFilter==='none';
+    });
+   };
+   const logo=hit.getBoundingClientRect();
+   return logo.width<=box.width*.5&&logo.height<=box.height*.5&&
+    logo.left>=box.left&&logo.right<=box.right&&logo.top>=box.top&&logo.bottom<=box.bottom&&
+    clear(.5,.5)&&[.16,.84].every(x=>[.16,.84].every(y=>clear(x,y)));
   }).catch(()=>false);
   if(!await exposed())return null;
   const buffer=await candidates[0].screenshot({type:'png',timeout:3500});

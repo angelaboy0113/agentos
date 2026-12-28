@@ -24,8 +24,35 @@ export function browserLoginState(target, policy){
  })());
  const interactivePrompt=loginControl&&/欢迎登录|扫码登录|请使用.{0,20}微信.{0,20}扫码验证/.test(text);
  const qrInstructions=/扫码登录|请使用.{0,30}扫码|scan.{0,20}(?:QR|code)/i.test(text);
- const expired=/二维码.{0,8}(?:失效|过期)|(?:^|\n)\s*(?:刷新二维码|Refresh QR code)\s*(?:\n|$)|QR code.{0,15}expired/i.test(text);
- const scanned=/(?:^|\n)\s*(?:扫码成功|已扫码|已扫描|请在手机(?:上|端)?(?:点击)?确认|请在(?:手机)?飞书(?:上|客户端)?确认|QR code scanned|confirm (?:on|in) (?:your )?(?:mobile|phone))[^\n]{0,48}(?:\n|$)/i.test(text);
+ const expiryPattern=/二维码.{0,8}(?:失效|过期)|(?:^|\n)\s*(?:刷新二维码|Refresh QR code)\s*(?:\n|$)|QR code.{0,15}expired/i;
+ const scanPattern=/(?:^|\n)\s*(?:扫码成功|已扫码|已扫描|请在手机(?:上|端)?(?:点击)?确认|请在(?:手机)?飞书(?:上|客户端)?确认|QR code scanned|confirm (?:on|in) (?:your )?(?:mobile|phone))[^\n]{0,48}(?:\n|$)/i;
+ // Some login screens permanently render the scan-success label at opacity
+ // zero and only fade it in after scanning. innerText alone includes that label.
+ const visiblePrompt=pattern=>{
+  if(!pattern.test(text))return false;
+  if(!document.createTreeWalker||!document.body)return true;
+  const walk=document.createTreeWalker(document.body,4); // SHOW_TEXT
+  let line='',block;
+  for(let node=walk.nextNode();node;node=walk.nextNode()){
+   if(!node.textContent.trim())continue;
+   const el=node.parentElement;
+   if(!el||!visible(el))continue;
+   if(el.checkVisibility&&!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))continue;
+   let hidden=false;
+   for(let a=el;a;a=a.parentElement)if(getComputedStyle(a).opacity==='0'){hidden=true;break;}
+   if(hidden)continue;
+   if(pattern.test(node.textContent.trim()))return true;
+   // A prompt may span styled inline elements within a single line.
+   let parent=el;
+   while(parent.parentElement&&getComputedStyle(parent).display==='inline')parent=parent.parentElement;
+   line=(parent===block?line:'')+node.textContent;
+   block=parent;
+   if(pattern.test(line.trim()))return true;
+  }
+  return false;
+ };
+ const expired=visiblePrompt(expiryPattern),scanned=visiblePrompt(scanPattern);
+ if(target?.qrFrameOnly===true)return {expired,scanned};
  const verification=challenge||!passwords.length&&(interactivePrompt&&/扫码/.test(text)||authPath&&(qrInstructions||scanned||expired));
  const loginRequired=!!(passwords.length||authPath||passwordChange||verification||denied&&loginControl||interactivePrompt||privateLoginRequired);
  const accessDenied=!loginRequired&&(

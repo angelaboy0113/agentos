@@ -1,6 +1,6 @@
 # Private remote login verification
 
-Version 1.181.0. A reviewed website entry may opt into `loginNavigation.remoteQr: true` together with `interactive: true` and its exact reviewed login button steps. See `config/remote-login-qr.example.json`. No new Feishu permission is required if that robot can already send private text/images to its trusted administrator.
+Version 1.181.1. A reviewed website entry may opt into `loginNavigation.remoteQr: true` together with `interactive: true` and its exact reviewed login button steps. See `config/remote-login-qr.example.json`. No new Feishu permission is required if that robot can already send private text/images to its trusted administrator.
 
 When an approved interactive remote-QR site reports an interactive login requirement, the investigator yields its existing checkpoint immediately. It does not wait for public script listing or another planning turn while the code ages. Other public-evidence paths are unchanged.
 
@@ -9,6 +9,10 @@ The normal waiting-login poll renews the original read grant, checks the actual 
 Delivery generation, hash and receipts are persisted in `remoteLoginQr`; challenge bytes and URLs are excluded from runtime state, model context, business screenshots and group cards. Retries use the same generation/idempotency key. Temporary PNGs and the CLI upload copy are removed after delivery attempts. Existing matching challenges are reused; cancelled/withdrawn tasks are cleaned up. Successful authentication retires the private challenge and the existing login continuation queues the same original job, preserving question owner, source commit, tier, saved evidence and approved read scope. No business operation is replayed.
 
 For a private application whose logged-out fallback looks like a normal page, `loginNavigation.privateEntryMarkers` accepts the exact visible lines verified on that fallback. On the application origin and path, the browser requires the exact configured login label together with all configured lines or an explicit prompt to log in or verify access. It enters the normal login wait before attempting to read public scripts. Deployments using Shared Chrome route reviewed remote-QR entries through the existing isolated browser so the challenge and resumed read use the same tab.
+
+## 登录页状态判定
+
+飞书登录页会在扫码前预置隐藏的成功提示。只有实际显示的提示才表示已扫码，透明父容器中的文字不算。已审核登录页的二维码画布可以包含居中小图标。只允许图标位于同一画布容器内且周围为无背景、无文字的透明布局，复核画布四周是否可见。过期蒙层、等待手机确认、未加载完成或多个候选图一律不发。验收时分别复现扫码前、自然过期、刷新完成、等待手机确认，检查新旧图不同，避免在日志或测试结果中保存图片。
 
 ## 扫码过期与私聊续发
 

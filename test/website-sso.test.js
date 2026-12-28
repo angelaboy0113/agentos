@@ -98,3 +98,48 @@ test('a reviewed QR overlay renews in the original tab and phone confirmation is
  assert.equal((await b.refreshLoginQr(j,e)).verificationScanned,true);
  assert.equal(p.url(),page);assert.equal(p.context().pages().length,1);
 });
+
+async function privateCodePage(t){
+ const c=await chromium.launch({headless:true});t.after(()=>c.close());
+ const p=await c.newPage();
+ await p.route('**/*',r=>r.fulfill({contentType:'text/html;charset=utf-8',body:`
+  <h1>扫码登录</h1>
+  <div id="confirmation" style="opacity:0"><span>扫码成功</span></div>
+  <div style="position:relative;width:184px;height:184px">
+   <canvas width="184" height="184"></canvas>
+   <div id="wrapper" style="position:absolute;inset:0"><div><div><img id="logo" style="position:absolute;left:51px;top:66px;width:82px;height:51px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='82' height='51'%3E%3C/svg%3E"></div></div></div>
+   <div id="cover" style="position:absolute;inset:0;display:none"></div>
+  </div>
+  <script>
+   const g=document.querySelector('canvas').getContext('2d');
+   g.fillStyle='white';g.fillRect(0,0,184,184);
+   g.fillStyle='black';g.fillRect(0,0,92,184);
+  </script>`}));
+ await p.goto(page);
+ const b=new WebsiteBrowser('/unused'),e={baseUrl:base,loginNavigation:navigation};
+ b.state=async()=>({page:p,environment:e,initialTarget:base,blockedLoginReads:new Set()});
+ return {p,b,e};
+}
+
+test('hidden success copy is not a scan, including when the expiration prompt becomes visible',async t=>{
+ const {p,b,e}=await privateCodePage(t);
+ assert.ok(!(await b.loginStatusFor({},e)).verificationScanned);
+ await p.evaluate(()=>{cover.style.display='block';cover.textContent='刷新二维码';});
+ const s=await b.loginStatusFor({},e);
+ assert.ok(s.verificationExpired&&!s.verificationScanned);
+ assert.equal(await b.captureLoginQr({},e),null);
+ await p.evaluate(()=>{cover.style.display='none';confirmation.innerHTML='<span>扫码</span><b>成功</b>';confirmation.style.opacity='1';});
+ assert.ok((await b.loginStatusFor({},e)).verificationScanned);
+ assert.equal(await b.captureLoginQr({},e),null);
+});
+test('a small center brand image leaves the code readable but an opaque mask cannot pass',async t=>{
+ const {p,b,e}=await privateCodePage(t);
+ await p.evaluate(()=>confirmation.remove());
+ assert.ok(await b.captureLoginQr({},e));
+ await p.evaluate(()=>{wrapper.style.background='rgba(0,0,0,.45)';});
+ assert.equal(await b.captureLoginQr({},e),null);
+ await p.evaluate(()=>{wrapper.style.background='transparent';cover.style.display='block';cover.style.background='#555';});
+ assert.equal(await b.captureLoginQr({},e),null);
+ await p.evaluate(()=>{cover.style.display='none';logo.style.width='155px';logo.style.height='155px';});
+ assert.equal(await b.captureLoginQr({},e),null);
+});
