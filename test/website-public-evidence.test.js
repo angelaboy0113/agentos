@@ -37,3 +37,18 @@ test('an interactive remote challenge yields before public assets or another mod
  assert.deepEqual(out.checkpoint.steps,['prior']);
  assert.deepEqual(out.checkpoint.results,[prior]);
 });
+
+test('report supplement private read refusal followed by finish checkpoints instead of losing authentication',async()=>{
+ const {cfg,plan}=setup(),calls=[];
+ const steps=[{tool:'browser_assets',arguments:'{"ref":"own-ref"}'},{tool:'browser_snapshot',arguments:'{}'},{tool:'finish',summary:'待登录',complete:false}];
+ const out=await investigateEnvironment(plan,async()=>{},{
+  load:async()=>cfg,
+  tools:async()=>({spec:[{tool:'connection'},{tool:'browser_assets'},{tool:'browser_snapshot'}],run:async(tool,args)=>{
+    calls.push(tool);
+    return tool==='connection'?{loginRequired:true}:args.ref?{text:'public evidence'}:{assets:[{ref:'own-ref'}]};
+  },close:async()=>{}}),
+  planner:async()=>({next:async()=>steps.shift(),close:async()=>{}})
+ });
+ assert.equal(out.loginRequired,true);
+ assert.ok(out.checkpoint);assert.ok(!calls.includes('browser_snapshot'));
+});

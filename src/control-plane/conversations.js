@@ -183,6 +183,16 @@ export class ConversationService {
         const preview={...state,questions:structuredClone(state.questions??{}),conversations:[...(state.conversations??[])]};attachQuestion(preview,turn,event,this.context.projects);const q=preview.questions[turn.questionId];turn.reservedQuestionId=q.id;turn.questionPreview=q;turn.deferredQuestionEvent={reply_to:event.reply_to,root_id:event.root_id};turn.receptionParentQuestionId=state.questions?.[q.id]?q.id:q.parentQuestionId??null;
        }else attachQuestion(state,turn,event,this.context.projects);
       }
+      if (attachReportSupplement(state,turn)) {
+        // An acknowledgement must not re-enter reception and mint a second task.
+        turn.status='ready';
+        turn.displayMode='direct';
+        turn.response='新增的报表要求已并入原任务，交付前会按最新要求核对文件。';
+        turn.decision={action:'reply',intent:'none',replyDisposition:'acknowledgement',reply:turn.response};
+        delete turn.questionPreview;
+        delete turn.reservedQuestionId;
+        delete turn.deferredQuestionEvent;
+      }
       state.conversations.push(turn);
       const merged=coordination??(!requestsPrivateCard(turn.content)?jointInquiryFromAcceptedTurns(state.conversations,turn,this.context.agents,this.context.projects):null);
       if(merged)for(const related of state.conversations)if(related.messageId===turn.messageId&&related.chatId===turn.chatId&&related.senderId&&related.visibility!=='requester'&&related.chatType==='group'&&merged.members.some(m=>m.profile===related.profile&&m.projectId===related.projectId))related.inquiryCoordination=structuredClone(merged);
@@ -804,4 +814,43 @@ export function conversationProject(turn) {
     const key = JSON.parse(turn.sessionKey);
     return Array.isArray(key) && key.length === 5 ? key[4] : undefined;
   } catch { return undefined; }
+}
+
+// Only extend the deliverable on a bound, active, same-author read. This is
+// plain user input, never an authorization, a login or an environment change.
+export function attachReportSupplement(state,turn){
+  const q=state.questions?.[turn.questionId], text=turn.content?.trim();
+  if(!q||!text||turn.chatType!=='group'||turn.botInquiry||turn.ownerStatusChannel||
+     turn.sourceChatId||turn.directoryChannel||turn.inquiryCoordination||turn.attachments?.length||
+     q.withdrawnAt||q.archivedAt||q.closedAt||q.visibility==='requester'||turn.visibility==='requester'||
+     !turn.parentId||!turn.senderId||!turn.feishuThreadId||
+     (q.feishuThreadId?q.feishuThreadId!==turn.feishuThreadId:![q.threadRootId,q.messageId].includes(turn.feishuRootId))||
+     q.profile!==turn.profile||q.senderId!==turn.senderId||q.projectId!==turn.projectId||q.chatId!==turn.chatId)return false;
+  const job=state.jobs?.findLast(x=>x.questionId===q.id);
+  if(!job||!['running','queued'].includes(job.status)||job.taskIntent!=='analysis'||job.stage!=='developer'||
+     !job.continuousInvestigation||job.prd||job.botInquiry||job.cancelReason||
+     job.senderId!==q.senderId||job.chatId!==q.chatId||job.projectId!==q.projectId||
+     (job.originProfile??job.agentProfile)!==q.profile||job.reportSupplements?.some(x=>x.turnId===turn.id))return false;
+  const request=job.currentQuestion||job.originalQuestion||job.instruction||'';
+  if(!job.tabularDelivery&&!/导出|报表|工作表|表格|清单|明细|excel|csv|xlsx/i.test(request))return false;
+  if(!/(?:追加|补充|新增|增加|加上|再加|多加|另加|补上|补一|再给|另附|再按|还要|还需要|再出|再做|改成|改为)/.test(text)||
+     !/sheet|工作表|分表|表格|字段|列|维度|排序|明细|汇总|清单|报表|excel|xlsx|csv/i.test(text)||
+     /取消|撤回|停止任务|新任务|另开|换库|切换环境|生产环境|凭据|密码|令牌|密钥|验证码|授权登录|https?:\/\/|\b(?:prd|prod|uat|sit|token)\b/i.test(text))return false;
+  const note='\n\n原话题追加的交付要求（限原有只读范围）\n'+text;
+  job.currentQuestion=request+note;
+  job.instruction=(job.instruction||request)+note+'\n继续使用已保存的证据，逐项核对新增要求和最终文件。';
+  job.tabularDelivery=true;
+  (job.reportSupplements??=[]).push({turnId:turn.id,at:turn.createdAt});
+  // Keep the original job and question generation for deferred reception.
+  // Immediate reception may already have advanced the card generation.
+  if(job.questionGeneration!=null)job.questionGeneration=q.generation;
+  for(const file of job.reportFiles??[]){
+    if(file.sourceJobId===job.id)file.questionGeneration=q.generation;
+    if(job.reportReviews?.[file.id]?.status?.startsWith('accepted'))
+      job.reportReviews[file.id]={status:'awaiting_review',verificationHash:file.verificationHash};
+  }
+  delete job.reportPartialDeliverySet;
+  delete job.reportDeliverySet;
+  turn.supplementJobId=job.id;
+  return true;
 }

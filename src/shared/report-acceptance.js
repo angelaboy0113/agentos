@@ -73,7 +73,30 @@ export function alignReportHandoff(job,result){
  return {...result,handoff:{...handoff,checks:[...handoff.checks,check]}};
 }
 
+// Compare ordinal sheet requests with the actual inspected delivery, never
+// with a planner's description or unselected earlier drafts.
+export function missingRequestedSheets(job,result){
+ if(!job.reportSupplements?.length)return 0;
+ const matches=currentUserQuestion(job).matchAll(/(?:sheet\s*|第\s*)([1-9]\d{0,2})(?:\s*(?:张表|个?工作表|个?分表)|(?=\s*[:：、，。；,.\s]|$))/ig);
+ let n=0;
+ for(const m of matches)if(/^sheet/i.test(m[0])||/表/.test(m[0]))n=Math.max(n,Number(m[1]));
+ if(!n)return 0;
+ const a=result?.reportAssessment;
+ const selected=a?.deliverables??[{fileId:a?.fileId}];
+ if(!Array.isArray(selected))return n;
+ return selected.some(item=>{
+   const f=job.reportFiles?.find(x=>x.id===item?.fileId);
+   if(!isWorkbook(f))return false;
+   const e=boundReportEvidence(job,f,result.reportInspections);
+   return verifiedWorkbook(f,e)&&e.contentAudit.worksheets.length>=n;
+ })?0:n;
+}
+
 export function assessReportDelivery(job,result){
+ const required=missingRequestedSheets(job,result);
+ if(required&&['deliver','deliver_partial'].includes(result?.reportAssessment?.decision))
+   return {...result,outcome:'partial',reportReviewRequired:true,environmentQuery:null,websiteQuery:null,
+    investigation:{...result.investigation,status:'continue',blocker:null,nextStep:'追加要求至少需要 '+required+' 张工作表。复用已保存数据，补齐工作表并重新核验最终工作簿。'}};
  const explicitFormats=requestedDocumentFormats(currentUserQuestion(job));
  if(explicitFormats.length&&result?.outcome==='ready'&&!result.documentRequests?.length){
   const checked=enforceDocumentOutput(job,result);
@@ -112,6 +135,7 @@ export function assessReportDelivery(job,result){
  return result;
 }
 export function recordReportReview(job,result){
+ if(missingRequestedSheets(job,result))return;
  if(!job.reportReviews||result?.handoffGate?.passed!==true||result.sourceSyncBlocked)return;
  const inspectedDocuments=(job.reportFiles??[]).filter(file=>file.kind==='document'&&(result.reportInspections??[]).some(e=>e.status==='verified'&&e.binding?.fileId===file.id&&e.binding.sha256===file.sha256&&e.binding.verificationHash===file.verificationHash));
  const documents=[...new Map([...inspectedDocuments,...(result.exportFiles??[]).filter(f=>f.kind==='document')].filter(f=>!job.tabularDelivery||!isWorkbook(f)||verifiedWorkbook(f,boundReportEvidence(job,f,result.reportInspections))).map(f=>[job.prd?.inlinePrototypes&&f.format==='png'?f.id:f.format,f])).values()];
@@ -189,4 +213,21 @@ export function pendingPartialReportReview(job,result){
  if(reviewed.reportPartialDeliverySet?.files?.length)return result;
  return {...result,reportReviewRequired:true,environmentQuery:null,websiteQuery:null,environmentSetup:null,
   investigation:{...result.investigation,status:'continue',blocker:null,nextStep:'部分文件交付审核尚未接通；先修正当前文件的review，不重复查询业务。reportAssessment.deliverables必须逐份列出fileId和自身覆盖范围，包含主文件。每份文件须登记且实际核验、hash相符；统计主表还需计算和完整对象范围核验，只有文档结构校验不能替代。复用已有compose_report草稿和finalization资料，finalize_report产生本轮可交付CSV；若用户明确要求其他格式，须补齐该格式实际内容核验。原问题真实历史/外部证据缺口仍保留required_output与partial，不改成已查清。'}};
+}
+
+// A user may explicitly accept labelled unknowns. Keep the failed business
+// check on record. Only independently verified components can leave as partial.
+export function markedUnknownDelivery(job,result){
+ const a=result?.reportAssessment;
+ if(job.taskIntent!=='analysis'||result?.outcome!=='partial'||result.sourceSyncBlocked||
+    result.reportReviewRequired||a?.decision!=='deliver_partial'||a.coverage!=='incomplete'||
+    !Array.isArray(a.issues)||!a.issues.some(i=>i?.kind==='required_output')||
+    !result.investigation?.goals?.some(g=>g.id==='original-question'&&g.required&&g.status==='open')||
+    !/(?:无法核实|确认不了|核实不了|不确定|未核实|不能确认|查不到|未知).{0,20}(?:标[记注明]|注明|待核实)|标[注记].{0,8}待核实/.test(currentUserQuestion(job))||
+    !/待核实|未核实|尚未核实|无法确认/.test(result.finalMessage??''))return false;
+ const trial={...job,reportReviews:{},reportPartialDeliverySet:null};
+ recordReportReview(trial,{...result,handoffGate:{passed:true},reportInspections:[
+   ...(result.reportInspections??[]),job.reportEvidence,...(job.reportEvidence?.relatedReports??[])
+ ].filter(e=>e?.status==='verified')});
+ return Boolean(trial.reportPartialDeliverySet?.files?.length);
 }

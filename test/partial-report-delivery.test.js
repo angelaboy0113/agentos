@@ -37,3 +37,18 @@ test('a PRD revision claimed by the online publisher is not sent as a Markdown a
  await service.enqueue(job);
  assert.equal(Object.values(state.reportDeliveries)[0].item.id,item.id);
 });
+
+test('report supplement allows only hash-verified partial delivery with explicit unknowns',async()=>{
+ const {markedUnknownDelivery}=await import('../src/shared/report-acceptance.js');
+ const {job,result}=fixture();
+ result.finalMessage='审批节点待核实';
+ assert.equal(markedUnknownDelivery(job,result),false);
+ job.currentQuestion='无法核实的数据明确标记';
+ assert.equal(markedUnknownDelivery(job,result),true);
+ assert.equal(markedUnknownDelivery(job,{...result,finalMessage:'完全正常'}),false);
+ result.reportAssessment.issues.push({kind:'current_scope',evidence:'缺少门店'});
+ assert.equal(markedUnknownDelivery(job,result),false);
+ result.reportAssessment.issues.pop();
+ job.reportFiles[0].sha256='f'.repeat(64);
+ assert.equal(markedUnknownDelivery(job,result),false);
+});

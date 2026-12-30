@@ -659,6 +659,7 @@ export class JsonStore {
       if(job.websiteRetry)delete job.websiteRetry.notBefore;
       job.status = 'running';
       job.lease = {
+        ...(job.reportSupplements?.length?{reportRevision:job.reportSupplements.length}:{}),
         id: createId('LEASE'),
         runnerId,
         leasedAt: new Date(now).toISOString(),
@@ -689,6 +690,22 @@ export class JsonStore {
         throw new Error('Task is already terminal');
       }
       const entry = { id: createId('EVT'), at: new Date().toISOString(), ...event };
+      if(event.type==='completed'&&event.leaseId&&job.status==='running'&&job.taskIntent==='analysis'&&
+         !job.environmentAccess&&!event.result?.browserLoginRequired&&!event.result?.executionFailure&&
+         (job.reportSupplements?.length??0)>(job.lease?.reportRevision??0)&&
+         (['ready','partial'].includes(event.result?.outcome)||event.result?.handoffGate?.passed===false)){
+        const q=state.questions?.[job.questionId];
+        if(q&&!q.closedAt&&!q.archivedAt&&!q.withdrawnAt&&state.jobs.findLast(j=>j.questionId===q.id)?.id===job.id){
+          // Preserve registered drafts but never publish a result generated
+          // under an earlier request. One fresh lease consumes all additions.
+          if(event.result.exportFiles?.length)recordReportFiles(job,event.result.exportFiles,q.generation);
+          const queued={id:entry.id,at:entry.at,type:'queued',phase:'report_supplement_review',
+            revision:job.reportSupplements.length,message:'已收到追加要求，沿用原任务数据复核最新文件'};
+          job.events.push(queued);
+          job.status='queued';job.lease=null;job.result=null;job.updatedAt=entry.at;
+          return {job:structuredClone(job),event:queued,nextJob:null};
+        }
+      }
       job.events.push(entry);
       if(event.type==='completed'&&event.processesExited===true&&event.leaseId
         &&event.result?.outcome==='blocked'&&event.result.executionFailure?.code==='TASK_WORKER_MEMORY'

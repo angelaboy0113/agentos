@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {markedUnknownDelivery} from '../shared/report-acceptance.js';
 const CONFIG = fileURLToPath(new URL('../../config/', import.meta.url));
 const roles = ['common', 'owner_intake', 'pm', 'developer', 'qa', 'owner_audit', 'owner_report', 'analysis', 'analysis_report'];
 const digest = (value) => createHash('sha256').update(value).digest('hex');
@@ -149,7 +150,7 @@ export async function validateHandoff(job, result, workspace, {dataDir} = {}) {
     if (!nonempty(check.id) || seen.has(check.id) || typeof check.required !== 'boolean' || !statuses.has(check.status) || !nonempty(check.evidence)) issues.push('验收项需唯一编号、明确状态与非空证据');
     seen.add(check.id);
     if (result.outcome === 'ready' && check.required && check.status !== 'passed') issues.push(`必需验收项未通过：${check.id}`);
-    if (result.outcome === 'partial' && check.required && check.status === 'failed') issues.push(`必需验收项失败：${check.id}`);
+    if (result.outcome === 'partial' && check.required && check.status === 'failed' && !(check.id===QUESTION_GOAL_ID&&markedUnknownDelivery(job,result))) issues.push(`必需验收项失败：${check.id}`);
   }
   if (job.taskIntent === 'analysis' && result.outcome === 'ready'
     && result.investigation?.goals?.some(goal => goal.id === QUESTION_GOAL_ID)

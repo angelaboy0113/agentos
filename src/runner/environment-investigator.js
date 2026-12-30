@@ -171,7 +171,7 @@ export async function investigateEnvironment(plan, emit = async () => {}, adapte
         try{pendingBatch.push(...expandReadBatch(choice,tools.spec));choice=pendingBatch.shift();}
         catch{results.push({tool:'batch_read',error:{code:'TOOL_ARGUMENTS',message:'批次须为1至32项本环境已开放的独立只读工具和完整参数对象；请修正，不重跑已完成步骤。'},executed:false});continue;}
       }
-      if(choice.tool==='wait_for_website_login'&&websiteLogin)return awaitWebsiteLogin();
+      if(websiteLogin&&(choice.tool==='wait_for_website_login'||choice.tool==='finish'&&authenticationRefusals.size))return awaitWebsiteLogin();
       if(websiteLogin&&!(i===0&&choice.tool==='connection')&&!['browser_assets','list_tool_results','read_tool_result','read_source_evidence','finish'].includes(choice.tool)){
         const refused=JSON.stringify([choice.tool,choice.arguments]);if(authenticationRefusals.has(refused))return awaitWebsiteLogin();authenticationRefusals.add(refused);pendingBatch.length=0;
         results.push({tool:choice.tool,error:{code:'WEBSITE_AUTH_REQUIRED',message:'该业务页面操作需要认证，本次未执行。原入口公开部署脚本仍可browser_assets读取；可用已取得公开证据finish交回原问题审阅。只有实际需要登录态数据/页面才wait_for_website_login，不把一次工具选择错误当整个调查受阻。'},executed:false});continue;
