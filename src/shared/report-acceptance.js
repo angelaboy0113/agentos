@@ -151,7 +151,8 @@ export function recordReportReview(job,result){
   const inspections=result.reportInspections??[];
   const files=components.map(x=>job.reportFiles.find(f=>f.id===x.fileId));
   const documentOnly=!job.tabularDelivery&&files.every(f=>f.kind==='document');
-  if(files.some(f=>!f.complete||!inspections.some(e=>e.status==='verified'&&(documentOnly?e.contentAudit?.structure==='passed':verifiedWorkbook(f,e)?e.contentAudit.worksheets.filter(s=>s.role==='data').every(s=>!s.populationAudit||componentScopeReviewed(s.populationAudit,a.scopeReview)):componentScopeReviewed(e.populationAudit,a.scopeReview)&&e.calculationAudit?.status==='passed')&&e.binding?.fileId===f.id
+  const subsets=verifiedSubsetReview(files,inspections,a.scopeReview);
+  if(files.some(f=>!f.complete||!inspections.some(e=>e.status==='verified'&&(documentOnly?e.contentAudit?.structure==='passed':verifiedWorkbook(f,e)?e.contentAudit.worksheets.filter(s=>s.role==='data').every(s=>!s.populationAudit||componentScopeReviewed(s.populationAudit,a.scopeReview)||subsets(s.id,s.populationAudit)):(componentScopeReviewed(e.populationAudit,a.scopeReview)||subsets(f.id,e.populationAudit))&&e.calculationAudit?.status==='passed')&&e.binding?.fileId===f.id
     &&e.binding.verificationHash===f.verificationHash&&e.binding.sha256===f.sha256
     &&e.binding.rowCount===f.rowCount)))return;
   job.reportPartialDeliverySet={files:files.map(f=>({fileId:f.id,verificationHash:f.verificationHash})),
@@ -185,6 +186,42 @@ function validDeliverables(job,requested,primary,transportEvidence=[]){
  if(!Array.isArray(requested)||!requested.length||!requested.some(x=>x.fileId===primary)||new Set(requested.map(x=>x.fileId)).size!==requested.length)return false;
  const evidence=job.reportEvidence?[job.reportEvidence,...(job.reportEvidence.relatedReports??[])]:transportEvidence.filter(e=>e?.status==='verified'&&job.reportFiles?.some(f=>e.binding?.fileId===f.id&&e.binding.sha256===f.sha256&&e.binding.rowCount===f.rowCount&&(!f.sourceJobId||e.binding.sourceJobId===f.sourceJobId)));
  return requested.every(x=>typeof x.evidence==='string'&&x.evidence.trim()&&job.reportFiles?.some(f=>f.id===x.fileId&&proof(f)&&evidence.some(e=>e?.status==='verified'&&e.binding?.fileId===f.id&&e.binding?.verificationHash===f.verificationHash&&(f.kind==='document'?(job.tabularDelivery&&isWorkbook(f)?verifiedWorkbook(f,e):(!job.tabularDelivery||requestedDocumentFormats(currentUserQuestion(job)).includes(f.format))&&e.contentAudit?.structure==='passed'):e.calculationAudit?.status==='passed'))));
+}
+
+// Filtered tabs can be exact for their own audited population while omitting
+// rows of the separately delivered master. Verify both bindings and counts.
+// Never accept undercoverage of the selected population or foreign keys.
+function verifiedSubsetReview(files,inspections,review){
+ const evidence=new Map();
+ for(const f of files){
+  const e=inspections.find(e=>e.status==='verified'&&e.binding?.fileId===f.id&&
+   e.binding.sha256===f.sha256&&e.binding.verificationHash===f.verificationHash&&
+   e.binding.rowCount===f.rowCount&&(!f.sourceJobId||e.binding.sourceJobId===f.sourceJobId));
+  if(e)evidence.set(f.id,e);
+ }
+ const covered=x=>Array.isArray(review?.comparisons)&&review.comparisons.some(r=>
+  r.datasetRef===x.datasetRef&&r.keyColumn===x.keyColumn&&r.decision==='covered'&&r.evidence?.trim());
+ const exact=(s,n)=>s?.selected?.datasetRef&&s.selected.keyColumn&&s.selected.rowCount===n&&
+  covered(s.selected)&&Array.isArray(s.comparisons)&&s.comparisons.some(x=>x.datasetRef===s.selected.datasetRef&&
+   x.keyColumn===s.selected.keyColumn&&x.rowCount===n&&x.onlyFileCount===0&&x.onlyReferenceCount===0);
+ return (id,scope)=>{
+  const child=evidence.get(id),n=child?.binding.rowCount;
+  if(!review?.evidence?.trim()||child?.calculationAudit?.status!=='passed'||!Number.isSafeInteger(n)||
+    !exact(scope,n)||!exact(child.populationAudit,n)||child.populationAudit.selected.datasetRef!==scope.selected.datasetRef)return false;
+  const sameBook=files.filter(f=>verifiedWorkbook(f,evidence.get(f.id))).map(f=>evidence.get(f.id).contentAudit.worksheets);
+  const tab=(s,e)=>s.role==='data'&&s.id===e.binding.fileId&&s.sha256===e.binding.sha256&&
+    s.verificationHash===e.binding.verificationHash&&s.rowCount===e.binding.rowCount;
+  return scope.comparisons.every(x=>{
+   if(x.onlyFileCount!==0)return false;
+   if(x.onlyReferenceCount===0)return true;
+   if(!Number.isSafeInteger(x.onlyReferenceCount)||x.onlyReferenceCount<=0||
+      x.rowCount!==n+x.onlyReferenceCount||!x.datasetRef||!covered(x))return false;
+   return [...evidence.values()].some(parent=>parent!==child&&parent.binding.datasetRef===x.datasetRef&&
+    parent.binding.rowCount===x.rowCount&&parent.calculationAudit?.status==='passed'&&
+    exact(parent.populationAudit,x.rowCount)&&parent.populationAudit.comparisons.every(c=>c.onlyFileCount===0&&c.onlyReferenceCount===0)&&
+    sameBook.some(sheets=>sheets.some(s=>tab(s,child))&&sheets.some(s=>tab(s,parent))));
+  });
+ };
 }
 
 function componentScopeReviewed(scope,review){

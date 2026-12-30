@@ -52,3 +52,31 @@ test('report supplement allows only hash-verified partial delivery with explicit
  job.reportFiles[0].sha256='f'.repeat(64);
  assert.equal(markedUnknownDelivery(job,result),false);
 });
+
+test('report supplement filtered sheet needs matching delivered master, exact target and no extra keys',async()=>{
+ const {markedUnknownDelivery}=await import('../src/shared/report-acceptance.js');
+ const make=()=>{
+  const {job,result}=fixture();
+  job.tabularDelivery=true;job.currentQuestion='无法核实的标记待核实';result.finalMessage='部分待核实';
+  delete job.reportEvidence;
+  const [master,part]=job.reportFiles,[a,b]=result.reportInspections;
+  master.rowCount=a.binding.rowCount=5;
+  a.binding.datasetRef='master';b.binding.datasetRef='child';
+  const cmp=(datasetRef,rowCount)=>({datasetRef,keyColumn:'code',rowCount,onlyReferenceCount:0,onlyFileCount:0});
+  const all=cmp('all',5),selected=cmp('selected',2),other={...cmp('master',5),onlyReferenceCount:3};
+  a.populationAudit={selected:all,comparisons:[all]};
+  b.populationAudit={selected,comparisons:[selected,other]};
+  result.reportAssessment.scopeReview={evidence:'完整主表和风险子表',comparisons:[all,selected,other].map(c=>({...c,decision:'covered',evidence:'独立集合一致'}))};
+  const book={...file('book'),kind:'document',format:'xlsx',rowCount:7};
+  job.reportFiles.push(book);
+  const tabs=[{...master,role:'data',populationAudit:a.populationAudit},{...part,role:'data',populationAudit:b.populationAudit}];
+  result.reportInspections.push({status:'verified',binding:{...book,fileId:'book'},contentAudit:{structure:'passed',worksheets:tabs}});
+  result.reportAssessment.deliverables.push({fileId:'book',evidence:'汇编'});
+  return {job,result,other,tabs,a,b};
+ };
+ const ok=make();assert(markedUnknownDelivery(ok.job,ok.result));
+ for(const change of [o=>o.other.onlyFileCount=1,o=>o.other.onlyReferenceCount=2,o=>o.a.binding.datasetRef='foreign',
+   o=>o.tabs.pop(),o=>o.b.populationAudit.comparisons.shift(),o=>o.result.reportAssessment.scopeReview.comparisons.pop()]){
+  const x=make();change(x);assert.equal(markedUnknownDelivery(x.job,x.result),false);
+ }
+});

@@ -835,7 +835,9 @@ export function attachReportSupplement(state,turn){
   if(!job.tabularDelivery&&!/导出|报表|工作表|表格|清单|明细|excel|csv|xlsx/i.test(request))return false;
   if(!/(?:追加|补充|新增|增加|加上|再加|多加|另加|补上|补一|再给|另附|再按|还要|还需要|再出|再做|改成|改为)/.test(text)||
      !/sheet|工作表|分表|表格|字段|列|维度|排序|明细|汇总|清单|报表|excel|xlsx|csv/i.test(text)||
-     /取消|撤回|停止任务|新任务|另开|换库|切换环境|生产环境|凭据|密码|令牌|密钥|验证码|授权登录|https?:\/\/|\b(?:prd|prod|uat|sit|token)\b/i.test(text))return false;
+     /取消|撤回|停止任务|新任务|另开|换库|切换环境|生产环境|凭据|密码|令牌|密钥|验证码|授权登录|https?:\/\/|\b(?:token)\b/i.test(text))return false;
+  const environments=Array.from(text.matchAll(/\b(prd|prod|uat|sit|dev)\b/ig),m=>m[1].toLowerCase());
+  if(environments.some(env=>env!==job.sourceEnvironment))return false;
   const note='\n\n原话题追加的交付要求（限原有只读范围）\n'+text;
   job.currentQuestion=request+note;
   job.instruction=(job.instruction||request)+note+'\n继续使用已保存的证据，逐项核对新增要求和最终文件。';

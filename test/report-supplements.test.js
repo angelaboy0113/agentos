@@ -10,14 +10,14 @@ import {assessReportDelivery,missingRequestedSheets,recordReportReview} from '..
 function fixture(){
  const q={id:'q',profile:'p',feishuThreadId:'th',senderId:'u',chatId:'c',projectId:'s',generation:1};
  const job={...q,id:'j',originProfile:'p',status:'running',stage:'developer',taskIntent:'analysis',
-   continuousInvestigation:true,originalQuestion:'导出订单Excel',questionId:'q',events:[],context:[]};
- const turn={...q,id:'t',questionId:'q',parentId:'root',chatType:'group',content:'追加提示词：Sheet2：汇总表，Sheet3：未匹配明细'};
+   continuousInvestigation:true,sourceEnvironment:'sit',originalQuestion:'导出订单Excel',questionId:'q',events:[],context:[]};
+ const turn={...q,id:'t',questionId:'q',parentId:'root',chatType:'group',content:'追加提示词：只用 SIT 测试环境。Sheet2：汇总表，Sheet3：未匹配明细'};
  return {job,turn,state:{jobs:[job],questions:{q}}};
 }
 test('report supplement binds only the same active author and thread, once',()=>{
  const {job,turn,state}=fixture();
  for(const change of [{senderId:'other'},{profile:'other'},{projectId:'other'},{feishuThreadId:'other'},
-   {visibility:'requester'},{content:'进度怎么样'},{content:'追加生产环境明细'},{attachments:[{}]}])
+   {visibility:'requester'},{content:'进度怎么样'},{content:'追加生产环境明细'},{content:'再加 UAT 明细'},{attachments:[{}]}])
    assert.equal(attachReportSupplement(state,{...turn,...change}),false);
  assert.equal(attachReportSupplement(state,turn),true);
  assert.equal(attachReportSupplement(state,turn),false);
