@@ -39,6 +39,7 @@ import { prepareWorkspace, runVerification } from './workspace.js';
 import { prepareAnalysisSources, verifyAnalysisSources } from './source-sync.js';
 import { codexEnvironment, codexRuntimeArgs, loadCodexRuntimeSettings, resolveCodexBinary } from '../shared/codex-runtime.js';
 import { ExecutionActivity } from '../shared/execution-activity.js';
+import { reconcileSourceHandoff } from './source-handoff.js';
 import { loadHarness, handoffContext, validateHandoff, enforceHandoff, preserveAnalysisGaps, preserveEnvironmentEvidence } from './harness.js';
 
 const DEFAULT_STAGE_INSTRUCTIONS = {
@@ -156,7 +157,8 @@ export async function executeJob(job, config, emit, adapters = {}) {
     sourceVerificationMs=Date.now()-sourceVerificationStarted;
     await emit({type:'progress',phase:'source_verification_completed',sourceVerificationMs});
   }
-  const documentHandoff=await prepareDocumentHandoff(job,rawResult,workspace,{editorialReview:nativeState?.editorialReview,dataDir:config.dataDir??path.dirname(config.worktreeRoot),emit});
+  const reconciled = await reconcileSourceHandoff(job, rawResult, workspace, sourceSync);
+  const documentHandoff=await prepareDocumentHandoff(job,reconciled.result,workspace,{editorialReview:nativeState?.editorialReview,dataDir:config.dataDir??path.dirname(config.worktreeRoot),emit});
   job=documentHandoff.job;
   let codexResult=documentHandoff.result;
   let definitionReceipts=[];
@@ -178,6 +180,7 @@ export async function executeJob(job, config, emit, adapters = {}) {
   const designReview=job.prd&&nativeState&&codexResult.outcome==='needs_clarification'
     ? await preparePrdDesignReview({dataDir,job,result:codexResult,requests:generated.documentRequests,config,emit},adapters) : null;
   return { ...(designReview?{prdDesignReview:designReview}:{}),...(nativeState?.editorialReview?{prdEditorialReview:nativeState.editorialReview}:{}),...(nativeState?{executionEngine:'native-tools-v1',nativeTiming:nativeState.timing}:{}),...(nativeState&&generated.browserLoginRequired?{browserLoginRequired:true,browserCheckpoint:generated.browserCheckpoint,loginUrl:generated.loginUrl}:{}),...(design.receipts.length?{designSkills:design.receipts}:{}),...(job.artifactWorkspace?{artifactPolicy}:{}),...(codexResult.handoffGate.passed&&codexResult.exportFiles?.length?{exportFiles:codexResult.exportFiles}:{}),...(codexResult.documentFailure?{documentFailure:codexResult.documentFailure}:{}),...(codexResult.reportReviewRequired?{reportReviewRequired:true}:{}),definitionReceipts,sourceHistory:generated.sourceHistory??null,sourceEvidenceReceipts:generated.sourceEvidenceReceipts??[],sourceQuestionId:job.questionId,sourcePreparation, workspace, ledgerEvidence: ledger.map(({ excerpt, ...evidence }) => evidence), ...(sourceSync ? { sourceSync } : {}), threadId: codexResult.threadId, model: codexResult.model ?? null, reasoningEffort: codexResult.reasoningEffort ?? null, outcome: codexResult.outcome, summary: codexResult.summary, finalMessage: codexResult.finalMessage, verification,
+    ...(reconciled.corrections.length ? {sourcePathCorrections:reconciled.corrections} : {}),
     reportInspections:[job.reportEvidence,...(job.reportEvidence?.relatedReports??[])].filter(e=>e?.status==='verified').map(e=>({status:e.status,binding:e.binding,calculationAudit:e.calculationAudit,populationAudit:e.populationAudit,...(e.contentAudit?{contentAudit:e.contentAudit}:{})})),
     reportInspection:job.reportEvidence?.status==='verified'?{binding:job.reportEvidence.binding,calculationAudit:job.reportEvidence.calculationAudit}:null,evidenceAppendix: codexResult.evidenceAppendix ?? null,reportAssessment:codexResult.reportAssessment??null,
     sourceEnvironmentQuery:codexResult.sourceEnvironmentQuery??null,environmentSetup: codexResult.environmentSetup ?? null, investigation: codexResult.investigation ?? null, websiteQuery: codexResult.websiteQuery ?? null, environmentQuery: codexResult.environmentQuery ?? null, harness: harness.metadata, handoff: codexResult.handoff, verifiedArtifacts: codexResult.verifiedArtifacts, handoffGate: codexResult.handoffGate, protocolRepair:codexResult.protocolRepair??null,
